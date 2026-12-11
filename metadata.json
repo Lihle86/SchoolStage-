@@ -1,0 +1,12 @@
+{
+  "name": "SchoolStage",
+  "description": "SchoolStage — The Flag of the Student. A mobile-first South African social, talent showcase, and school heritage web app.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone",
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

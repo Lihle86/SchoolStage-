@@ -1,0 +1,1365 @@
+{
+  "entities": {
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "Non-PII directory profile for registered SchoolStage members used for Name and Same School discovery.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Authentication UID of the profile owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "schoolStageId": {
+          "type": "string",
+          "description": "SchoolStage member or organization ID linked to this Firebase user.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Full display name (First Name and Surname).",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "nameLower": {
+          "type": "string",
+          "description": "Lowercase normalized display name for prefix search.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "username": {
+          "type": "string",
+          "description": "Unique handle on SchoolStage.",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "schoolName": {
+          "type": "string",
+          "description": "Current or previous school name for Same School discovery.",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "schoolLower": {
+          "type": "string",
+          "description": "Lowercase normalized school name.",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "educationLevel": {
+          "type": "string",
+          "description": "Primary education level (Primary School, High School, College, University / Graduates).",
+          "enum": ["Primary School", "High School", "College", "University / Graduates", ""],
+          "maxLength": 32
+        },
+        "graduationYear": {
+          "type": "string",
+          "description": "Primary class or graduation year (e.g. 2015).",
+          "minLength": 0,
+          "maxLength": 8
+        },
+        "educationHistory": {
+          "type": "array",
+          "description": "Bounded list (max 10) of schools and years attended by the member."
+        },
+        "avatarKey": {
+          "type": "string",
+          "description": "Preset avatar identifier or Firebase Storage download URL.",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "role": {
+          "type": "string",
+          "description": "SchoolStage member role.",
+          "enum": [
+            "Public / Parent / Elder",
+            "Verified Learner",
+            "School Admin",
+            "Brand / Scout Partner",
+            "Platform Moderator"
+          ],
+          "maxLength": 40
+        },
+        "accountKind": {
+          "type": "string",
+          "description": "Account category.",
+          "enum": ["public", "org"],
+          "maxLength": 16
+        },
+        "isOnline": {
+          "type": "boolean",
+          "description": "Whether the user is currently active."
+        },
+        "lastSeen": {
+          "type": "string",
+          "description": "Human-readable last seen status.",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "hideOnlineStatus": {
+          "type": "boolean",
+          "description": "Mutual online visibility privacy flag."
+        },
+        "visibility": {
+          "type": "string",
+          "description": "Directory visibility scope.",
+          "enum": ["directory"],
+          "maxLength": 16
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "uid",
+        "schoolStageId",
+        "name",
+        "nameLower",
+        "username",
+        "schoolName",
+        "schoolLower",
+        "avatarKey",
+        "role",
+        "accountKind",
+        "isOnline",
+        "lastSeen",
+        "hideOnlineStatus",
+        "visibility",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PrivateUserRecord": {
+      "title": "PrivateUserRecord",
+      "description": "Owner-only PII record containing strict +27 phone number and optional email.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "schoolStageId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "phone": {
+          "type": "string",
+          "description": "Strict E.164 phone number (+27XXXXXXXXX for SA).",
+          "minLength": 8,
+          "maxLength": 18,
+          "pattern": "^\\+[1-9][0-9]{7,14}$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "schoolName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "educationLevel": {
+          "type": "string",
+          "enum": ["Primary School", "High School", "College", "University / Graduates", ""],
+          "maxLength": 32
+        },
+        "graduationYear": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 8
+        },
+        "educationHistory": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "schoolStageId", "name", "phone", "email", "schoolName", "createdAt", "updatedAt"]
+    },
+    "UserContactEdge": {
+      "title": "UserContactEdge",
+      "description": "Accepted or blocked peer relationship owned by a user.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "peerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "relation": {
+          "type": "string",
+          "enum": ["accepted", "blocked"],
+          "maxLength": 16
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerUid", "peerUid", "relation", "createdAt", "updatedAt"]
+    },
+    "PhoneLookupEntry": {
+      "title": "PhoneLookupEntry",
+      "description": "Hashed E.164 phone index allowing exact lookup without exposing raw phone numbers.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "schoolStageId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "schoolName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "avatarKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "schoolStageId", "name", "schoolName", "avatarKey", "createdAt", "updatedAt"]
+    },
+    "RegisteredPhoneClaim": {
+      "title": "RegisteredPhoneClaim",
+      "description": "Unique normalized E.164 phone registry document (+27XXXXXXXXX) enforcing one SchoolStage account per phone number.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Authentication UID that exclusively owns this phone number.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "schoolStageId": {
+          "type": "string",
+          "description": "SchoolStage member ID linked to this phone number.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "claimed": {
+          "type": "boolean",
+          "description": "Always true while this phone number is actively claimed by one account."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerUid", "schoolStageId", "claimed", "createdAt", "updatedAt"]
+    },
+    "PrivateThread": {
+      "title": "PrivateThread",
+      "description": "1-on-1 chat thread metadata between two authenticated members.",
+      "type": "object",
+      "properties": {
+        "uidA": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "uidB": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "participantUids": {
+          "type": "array",
+          "description": "Sorted tuple of exact length 2 containing uidA and uidB."
+        },
+        "lastMessageText": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "lastMessageAt": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "typingStatus": {
+          "type": "object",
+          "description": "Live per-participant activity status map keyed by uid: 'typing' | 'recording' | null."
+        },
+        "typingUpdatedAt": {
+          "type": "object",
+          "description": "Epoch millisecond map keyed by uid tracking when typingStatus was last updated."
+        },
+        "clearedAtByUid": {
+          "type": "object",
+          "description": "Epoch millisecond map keyed by uid marking when that participant cleared chat history for themselves."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uidA", "uidB", "participantUids", "lastMessageText", "lastMessageAt", "createdAt", "updatedAt"]
+    },
+    "ChatMessageDoc": {
+      "title": "ChatMessageDoc",
+      "description": "Permanent message document inside a private thread or group subcollection with user-controlled soft deletion and sender tombstoning.",
+      "type": "object",
+      "properties": {
+        "senderUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "senderAvatarKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["text", "location", "voice", "image", "video", "audio"],
+          "maxLength": 16
+        },
+        "status": {
+          "type": "string",
+          "enum": ["sent", "delivered", "read"],
+          "maxLength": 16
+        },
+        "text": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2000
+        },
+        "mediaUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2048
+        },
+        "mediaCaption": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200
+        },
+        "location": {
+          "type": "object"
+        },
+        "voiceNote": {
+          "type": "object"
+        },
+        "timestampLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "readByPeer": {
+          "type": "boolean"
+        },
+        "deletedForUids": {
+          "type": "array",
+          "description": "Bounded array (max 2) of participant UIDs who chose Delete for me."
+        },
+        "deletedForEveryone": {
+          "type": "boolean",
+          "description": "True when sender chose Delete for everyone, replacing content with tombstone text."
+        },
+        "deletedAt": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "createdAtMs": {
+          "type": "number",
+          "description": "Client/server epoch ms for comparing against clearedAtByUid."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["senderUid", "senderName", "senderAvatarKey", "kind", "timestampLabel", "readByPeer", "createdAt", "updatedAt"]
+    },
+    "CommunityGroupDoc": {
+      "title": "CommunityGroupDoc",
+      "description": "Moderated community or school group chat.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "schoolName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 300
+        },
+        "adminUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "adminName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "isSchoolApprovedEventGroup": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["name", "schoolName", "description", "adminUid", "adminName", "isSchoolApprovedEventGroup", "createdAt", "updatedAt"]
+    },
+    "GroupMemberDoc": {
+      "title": "GroupMemberDoc",
+      "description": "Membership record controlling access to a group and its messages.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "groupId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "member"],
+          "maxLength": 16
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "groupId", "role", "joinedAt", "updatedAt"]
+    },
+    "StatusDoc": {
+      "title": "StatusDoc",
+      "description": "24-hour photo, video, or text status update.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerType": {
+          "type": "string",
+          "enum": ["user", "school"],
+          "maxLength": 16
+        },
+        "ownerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "ownerAvatarKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "schoolName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["photo", "video", "text"],
+          "maxLength": 16
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "mediaKey": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2048
+        },
+        "bgColor": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 24
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["Friends only", "Public"],
+          "maxLength": 20
+        },
+        "likesCount": {
+          "type": "integer"
+        },
+        "sharesCount": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "ownerType",
+        "ownerName",
+        "ownerAvatarKey",
+        "schoolName",
+        "kind",
+        "text",
+        "mediaKey",
+        "bgColor",
+        "visibility",
+        "likesCount",
+        "sharesCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ContactRequestDoc": {
+      "title": "ContactRequestDoc",
+      "description": "Friend connection request with terminal state locking.",
+      "type": "object",
+      "properties": {
+        "fromUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "toUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "accepted", "declined", "blocked"],
+          "maxLength": 16
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["fromUid", "toUid", "message", "status", "createdAt", "updatedAt"]
+    },
+    "CallSignalDoc": {
+      "title": "CallSignalDoc",
+      "description": "Native-map WebRTC signaling payload for audio and video calls across devices.",
+      "type": "object",
+      "properties": {
+        "fromUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "toUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "callId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "callType": {
+          "type": "string",
+          "enum": ["audio", "video"],
+          "maxLength": 10
+        },
+        "targetType": {
+          "type": "string",
+          "enum": ["private", "group"],
+          "maxLength": 10
+        },
+        "targetId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "signalType": {
+          "type": "string",
+          "enum": ["offer", "answer", "ice", "reject", "hangup"],
+          "maxLength": 16
+        },
+        "fromName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "fromAvatarKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "sdp": {
+          "type": "object"
+        },
+        "candidate": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "fromUid",
+        "toUid",
+        "callId",
+        "callType",
+        "targetType",
+        "targetId",
+        "signalType",
+        "fromName",
+        "fromAvatarKey",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "OfficialPageDoc": {
+      "title": "OfficialPageDoc",
+      "description": "Official School, College/University Department, or Partner Company page that members can follow for real-time updates.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "pageType": {
+          "type": "string",
+          "enum": ["school", "university_department", "company"],
+          "maxLength": 32
+        },
+        "institutionName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "departmentName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "location": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "tagline": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 600
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "followersCount": {
+          "type": "integer"
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["public"],
+          "maxLength": 16
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "name",
+        "pageType",
+        "institutionName",
+        "departmentName",
+        "location",
+        "tagline",
+        "description",
+        "verified",
+        "followersCount",
+        "visibility",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "FollowedPageEdge": {
+      "title": "FollowedPageEdge",
+      "description": "User-owned follow edge linking a member to an official school, university department, or company page.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "pageId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "pageName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "pageType": {
+          "type": "string",
+          "enum": ["school", "university_department", "company"],
+          "maxLength": 32
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerUid", "pageId", "pageName", "pageType", "createdAt"]
+    },
+    "OfficialPagePostDoc": {
+      "title": "OfficialPagePostDoc",
+      "description": "Real-time opportunity, event, or campus announcement published by an official page.",
+      "type": "object",
+      "properties": {
+        "pageId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "pageName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "pageType": {
+          "type": "string",
+          "enum": ["school", "university_department", "company"],
+          "maxLength": 32
+        },
+        "departmentName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "categoryTag": {
+          "type": "string",
+          "enum": [
+            "Upcoming School Event / Celebrity Visit",
+            "Student Achievement / Company Sponsorship",
+            "Department Startup / Student-Led Venture",
+            "Final-Year Graduate Hiring / Internships",
+            "Startup Equipment & Grant Support"
+          ],
+          "maxLength": 80
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "eventDateTime": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "location": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 140
+        },
+        "targetDepartment": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "applicationUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "mediaUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2048
+        },
+        "mediaType": {
+          "type": "string",
+          "enum": ["none", "image", "video"],
+          "maxLength": 16
+        },
+        "authorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "authorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "likesCount": {
+          "type": "integer"
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["public"],
+          "maxLength": 16
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "pageId",
+        "pageName",
+        "pageType",
+        "departmentName",
+        "categoryTag",
+        "title",
+        "body",
+        "eventDateTime",
+        "location",
+        "targetDepartment",
+        "applicationUrl",
+        "mediaUrl",
+        "mediaType",
+        "authorUid",
+        "authorName",
+        "likesCount",
+        "visibility",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CallSessionDoc": {
+      "title": "CallSessionDoc",
+      "description": "Real-time WebRTC audio/video call session document coordinating offer, answer, and call lifecycle state between two authenticated peers.",
+      "type": "object",
+      "properties": {
+        "callerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "calleeUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "participantUids": {
+          "type": "array",
+          "description": "Exact length-2 list containing callerUid and calleeUid."
+        },
+        "threadId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "callType": {
+          "type": "string",
+          "enum": ["audio", "video"],
+          "maxLength": 10
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ringing", "connected", "declined", "ended", "missed"],
+          "maxLength": 16
+        },
+        "callerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "callerAvatarKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "offer": {
+          "type": "object",
+          "description": "WebRTC SDP offer map ({ type, sdp })."
+        },
+        "answer": {
+          "type": "object",
+          "description": "WebRTC SDP answer map ({ type, sdp }) written by callee upon accepting."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "callerUid",
+        "calleeUid",
+        "participantUids",
+        "threadId",
+        "callType",
+        "status",
+        "callerName",
+        "callerAvatarKey",
+        "offer",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CallIceCandidateDoc": {
+      "title": "CallIceCandidateDoc",
+      "description": "Trickled WebRTC ICE candidate document stored under calls/{callId}/callerCandidates or calleeCandidates.",
+      "type": "object",
+      "properties": {
+        "senderUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "candidate": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2000
+        },
+        "sdpMid": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "sdpMLineIndex": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["senderUid", "candidate", "createdAt"]
+    },
+    "YoungStarPageDoc": {
+      "title": "YoungStarPageDoc",
+      "description": "Public Young Star Talent Page created by any registered member and linked directly to the learner's school for official verification, community nudges, and Department of Education escalation.",
+      "type": "object",
+      "properties": {
+        "learnerName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "ageOrGrade": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "talentCategory": {
+          "type": "string",
+          "enum": [
+            "Sports & Football",
+            "Music & Drama",
+            "Coding & Science",
+            "Art & Design",
+            "Academics & Leadership"
+          ],
+          "maxLength": 40
+        },
+        "headline": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "bio": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1500
+        },
+        "achievements": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 600
+        },
+        "mediaUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2048
+        },
+        "mediaType": {
+          "type": "string",
+          "enum": ["none", "image", "video"],
+          "maxLength": 16
+        },
+        "schoolId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "schoolName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "province": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "areaOrTownship": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "creatorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "creatorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "creatorRelation": {
+          "type": "string",
+          "enum": [
+            "Parent / Guardian",
+            "Teacher / Coach",
+            "Neighbor / Community Member",
+            "Alumni",
+            "Student (Self)"
+          ],
+          "maxLength": 40
+        },
+        "guardianSchoolConsentConfirmed": {
+          "type": "boolean"
+        },
+        "verificationStatus": {
+          "type": "string",
+          "enum": [
+            "awaiting_school_verification",
+            "verified_by_school",
+            "escalated_to_doe"
+          ],
+          "maxLength": 36
+        },
+        "verifiedByName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "verifiedByRole": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 60
+        },
+        "verifiedAt": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "doeReferenceNumber": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "doeEscalatedAt": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "doeDistrictOrProvince": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "championsCount": {
+          "type": "integer"
+        },
+        "verificationRequestsCount": {
+          "type": "integer"
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["public"],
+          "maxLength": 16
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "learnerName",
+        "ageOrGrade",
+        "talentCategory",
+        "headline",
+        "bio",
+        "achievements",
+        "mediaUrl",
+        "mediaType",
+        "schoolId",
+        "schoolName",
+        "province",
+        "areaOrTownship",
+        "creatorUid",
+        "creatorName",
+        "creatorRelation",
+        "guardianSchoolConsentConfirmed",
+        "verificationStatus",
+        "championsCount",
+        "verificationRequestsCount",
+        "visibility",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/public_profiles/{profileId}": {
+      "schema": { "$ref": "#/entities/PublicProfile" },
+      "description": "Publicly searchable member directory (no phone or email PII)."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/PrivateUserRecord" },
+      "description": "Owner-only PII record storing strict +27XXXXXXXXX phone and optional email."
+    },
+    "/users/{userId}/contacts/{peerUid}": {
+      "schema": { "$ref": "#/entities/UserContactEdge" },
+      "description": "Owner-managed accepted and blocked relationship edges."
+    },
+    "/users/{userId}/followedPages/{pageId}": {
+      "schema": { "$ref": "#/entities/FollowedPageEdge" },
+      "description": "Owner-managed followed School, University Department, and Company pages for instant feed alerts."
+    },
+    "/phone_lookup/{phoneHash}": {
+      "schema": { "$ref": "#/entities/PhoneLookupEntry" },
+      "description": "Exact-match SHA-256 phone index for friend search and phonebook sync without exposing raw phone numbers."
+    },
+    "/registeredPhones/{phoneId}": {
+      "schema": { "$ref": "#/entities/RegisteredPhoneClaim" },
+      "description": "Unique normalized E.164 phone ownership registry (+27XXXXXXXXX) enforcing one account per phone number."
+    },
+    "/privateThreads/{threadId}": {
+      "schema": { "$ref": "#/entities/PrivateThread" },
+      "description": "1-on-1 private chat thread metadata with live typingStatus and per-user clearedAtByUid."
+    },
+    "/privateThreads/{threadId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessageDoc" },
+      "description": "Permanent private chat messages gated by parent thread membership with user-controlled soft deletion."
+    },
+    "/groups/{groupId}": {
+      "schema": { "$ref": "#/entities/CommunityGroupDoc" },
+      "description": "Moderated community and school groups."
+    },
+    "/groups/{groupId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/GroupMemberDoc" },
+      "description": "Group membership subcollection governing access to group metadata and messages."
+    },
+    "/groups/{groupId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessageDoc" },
+      "description": "Group chat messages gated by group membership subcollection."
+    },
+    "/statuses/{statusId}": {
+      "schema": { "$ref": "#/entities/StatusDoc" },
+      "description": "24-hour photo, video, and text status stories."
+    },
+    "/contactRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/ContactRequestDoc" },
+      "description": "Friend connection requests with terminal outcome locking."
+    },
+    "/callSignals/{signalId}": {
+      "schema": { "$ref": "#/entities/CallSignalDoc" },
+      "description": "Legacy one-shot WebRTC signaling offers, answers, ICE candidates, and call hangup events."
+    },
+    "/calls/{callId}": {
+      "schema": { "$ref": "#/entities/CallSessionDoc" },
+      "description": "Live WebRTC voice and video call sessions with offer/answer SDP and terminal state locking."
+    },
+    "/calls/{callId}/callerCandidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/CallIceCandidateDoc" },
+      "description": "Caller trickled ICE candidates scoped strictly to call participants."
+    },
+    "/calls/{callId}/calleeCandidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/CallIceCandidateDoc" },
+      "description": "Callee trickled ICE candidates scoped strictly to call participants."
+    },
+    "/officialPages/{pageId}": {
+      "schema": { "$ref": "#/entities/OfficialPageDoc" },
+      "description": "Official School, College/University Department, and Partner Company pages."
+    },
+    "/officialPagePosts/{postId}": {
+      "schema": { "$ref": "#/entities/OfficialPagePostDoc" },
+      "description": "Real-time announcements and opportunity posts ordered newest-first."
+    },
+    "/youngStarPages/{starId}": {
+      "schema": { "$ref": "#/entities/YoungStarPageDoc" },
+      "description": "Public Young Star Talent Pages linked to schools for official verification, community nudges, and DoE escalation."
+    }
+  }
+}
