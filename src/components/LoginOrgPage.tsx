@@ -302,12 +302,17 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
 
     const syncProfileBestEffort = (userPayload: PublicAuthSessionPayload['user']) => {
       if (!auth.currentUser) return;
-      const fullName = `${userPayload.firstName} ${userPayload.surname}`.trim() || userPayload.name;
+      const combinedName = `${userPayload.firstName || ''} ${userPayload.surname || ''}`.trim();
+      const candidateName =
+        (combinedName && !combinedName.includes('@') ? combinedName : '') ||
+        (userPayload.name && !userPayload.name.includes('@') ? userPayload.name.trim() : '') ||
+        'SchoolStage Member';
       const profileForCloud: UserProfile = {
         id: userPayload.id,
-        name: userPayload.name || fullName,
-        fullName: userPayload.name || fullName,
-        fullNameLowercase: fullName.toLowerCase(),
+        name: candidateName,
+        fullName: candidateName,
+        displayName: candidateName,
+        fullNameLowercase: candidateName.toLowerCase(),
         username: userPayload.username,
         firstName: userPayload.firstName,
         surname: userPayload.surname,
@@ -357,7 +362,7 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
         biometricEnabled: false,
         role: 'Public / Parent / Elder',
       };
-      await saveLocalMemberAccount(localUser, passwordValue);
+      await saveLocalMemberAccount({ ...localUser, displayName: fullNameInput }, passwordValue);
       syncProfileBestEffort(localUser);
       const localPayload: PublicAuthSessionPayload = {
         token: `local-${localId}-${Date.now()}`,
@@ -525,24 +530,39 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
       existingRecord?: ReturnType<typeof findLocalMemberAccount>
     ) => {
       const cleanEmail = isEmailLogin ? rawIdentifier.toLowerCase() : '';
-      const emailPrefix = cleanEmail
-        ? cleanEmail
-            .split('@')[0]
-            .replace(/[._-]+/g, ' ')
-            .trim()
+      const existingCombined = existingRecord
+        ? `${existingRecord.firstName || ''} ${existingRecord.surname || ''}`.trim()
         : '';
-      const formattedPrefix = emailPrefix
-        ? emailPrefix.charAt(0).toUpperCase() + emailPrefix.slice(1)
-        : 'Member';
+      const existingDisplayName = existingRecord
+        ? (existingCombined && !existingCombined.includes('@') ? existingCombined : '') ||
+          (existingRecord.displayName && !existingRecord.displayName.includes('@')
+            ? existingRecord.displayName.trim()
+            : '') ||
+          (existingRecord.name && !existingRecord.name.includes('@')
+            ? existingRecord.name.trim()
+            : '') ||
+          'SchoolStage Member'
+        : 'SchoolStage Member';
+      const safeExistingFirst =
+        existingRecord?.firstName && !existingRecord.firstName.includes('@')
+          ? existingRecord.firstName.trim()
+          : '';
+      const safeExistingSurname =
+        existingRecord?.surname && !existingRecord.surname.includes('@')
+          ? existingRecord.surname.trim()
+          : '';
       const fallbackId =
         existingRecord?.id || `user-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const localUser: PublicAuthSessionPayload['user'] = existingRecord
         ? {
             id: existingRecord.id,
-            firstName: existingRecord.firstName,
-            surname: existingRecord.surname,
-            name: existingRecord.name,
-            username: existingRecord.username,
+            firstName: safeExistingFirst,
+            surname: safeExistingSurname,
+            name: existingDisplayName,
+            username:
+              existingRecord.username && !existingRecord.username.includes('@')
+                ? existingRecord.username
+                : 'member',
             phone: existingRecord.phone || normalizedPhone,
             phoneNumber: existingRecord.phoneNumber || existingRecord.phone || normalizedPhone,
             phoneVerified: false,
@@ -561,10 +581,10 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
           }
         : {
             id: fallbackId,
-            firstName: formattedPrefix,
+            firstName: '',
             surname: '',
-            name: formattedPrefix,
-            username: formattedPrefix.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'member',
+            name: 'SchoolStage Member',
+            username: 'member',
             phone: normalizedPhone,
             phoneNumber: normalizedPhone,
             phoneVerified: false,
@@ -576,14 +596,17 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
             role: 'Public / Parent / Elder',
           };
 
-      await saveLocalMemberAccount(localUser, passwordValue);
+      await saveLocalMemberAccount({ ...localUser, displayName: localUser.name }, passwordValue);
       if (auth.currentUser) {
-        const fullName = `${localUser.firstName} ${localUser.surname}`.trim() || localUser.name;
+        const fullName =
+          `${localUser.firstName} ${localUser.surname}`.trim() ||
+          (localUser.name && !localUser.name.includes('@') ? localUser.name : 'SchoolStage Member');
         void syncMemberProfileToCloud(
           {
             id: localUser.id,
-            name: localUser.name || fullName,
-            fullName: localUser.name || fullName,
+            name: fullName,
+            fullName,
+            displayName: fullName,
             fullNameLowercase: fullName.toLowerCase(),
             username: localUser.username,
             firstName: localUser.firstName,
@@ -608,7 +631,7 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
             followedPartnerIds: [],
             acceptedContactIds: [],
             blockedUserIds: [],
-            inviteCode: `SS-${localUser.firstName.toUpperCase().slice(0, 5)}`,
+            inviteCode: `SS-${(localUser.firstName || 'MEMB').toUpperCase().slice(0, 5)}`,
           },
           auth.currentUser
         ).catch(() => {});
@@ -648,31 +671,37 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
           error?: string;
         };
         if (res.ok && data.token && data.user) {
-          await saveLocalMemberAccount(data.user, passwordValue);
+          const combinedServerName = `${data.user.firstName || ''} ${data.user.surname || ''}`.trim();
+          const cleanServerName =
+            (combinedServerName && !combinedServerName.includes('@') ? combinedServerName : '') ||
+            (data.user.name && !data.user.name.includes('@') ? data.user.name.trim() : '') ||
+            'SchoolStage Member';
+          const normalizedUser = { ...data.user, name: cleanServerName };
+          await saveLocalMemberAccount({ ...normalizedUser, displayName: cleanServerName }, passwordValue);
           if (auth.currentUser) {
-            const fullName = `${data.user.firstName} ${data.user.surname}`.trim() || data.user.name;
             void syncMemberProfileToCloud(
               {
-                id: data.user.id,
-                name: data.user.name || fullName,
-                fullName: data.user.name || fullName,
-                fullNameLowercase: fullName.toLowerCase(),
-                username: data.user.username,
-                firstName: data.user.firstName,
-                surname: data.user.surname,
+                id: normalizedUser.id,
+                name: cleanServerName,
+                fullName: cleanServerName,
+                displayName: cleanServerName,
+                fullNameLowercase: cleanServerName.toLowerCase(),
+                username: normalizedUser.username,
+                firstName: normalizedUser.firstName,
+                surname: normalizedUser.surname,
                 accountKind: 'public',
-                role: data.user.role || 'Public / Parent / Elder',
-                phone: data.user.phone || normalizedPhone,
-                normalizedPhone: data.user.phone || normalizedPhone,
-                phoneNumber: data.user.phoneNumber || data.user.phone || normalizedPhone,
+                role: normalizedUser.role || 'Public / Parent / Elder',
+                phone: normalizedUser.phone || normalizedPhone,
+                normalizedPhone: normalizedUser.phone || normalizedPhone,
+                phoneNumber: normalizedUser.phoneNumber || normalizedUser.phone || normalizedPhone,
                 phoneVerified: false,
-                email: data.user.recoveryEmail || data.user.email || undefined,
-                authEmail: data.user.authEmail,
-                recoveryEmail: data.user.recoveryEmail,
-                schoolName: data.user.schoolName,
-                educationLevel: data.user.educationLevel,
-                graduationYear: data.user.graduationYear,
-                educationHistory: data.user.educationHistory,
+                email: normalizedUser.recoveryEmail || normalizedUser.email || undefined,
+                authEmail: normalizedUser.authEmail,
+                recoveryEmail: normalizedUser.recoveryEmail,
+                schoolName: normalizedUser.schoolName,
+                educationLevel: normalizedUser.educationLevel,
+                graduationYear: normalizedUser.graduationYear,
+                educationHistory: normalizedUser.educationHistory,
                 avatarKey: 'avatar-parent',
                 isOnline: true,
                 hideOnlineStatus: false,
@@ -680,13 +709,13 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
                 followedPartnerIds: [],
                 acceptedContactIds: [],
                 blockedUserIds: [],
-                inviteCode: `SS-${data.user.firstName.toUpperCase().slice(0, 5)}`,
+                inviteCode: `SS-${(normalizedUser.firstName || 'MEMB').toUpperCase().slice(0, 5)}`,
               },
               auth.currentUser
             ).catch(() => {});
           }
-          onToast(`Welcome back, ${data.user.name}!`);
-          onPublicAuthenticated(data);
+          onToast(`Welcome back, ${cleanServerName}!`);
+          onPublicAuthenticated({ ...data, user: normalizedUser });
           return;
         }
         serverLoginError = data.error || '';

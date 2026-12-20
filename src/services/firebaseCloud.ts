@@ -263,23 +263,36 @@ function sanitizeSchoolsAttended(
   return out.slice(0, 10);
 }
 
+function isEmailLike(value?: string | null): boolean {
+  if (!value) return false;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
+}
+
 function resolveNameParts(
   rawName?: string,
   rawFirstName?: string,
   rawSurname?: string,
   fallbackDisplay?: string | null
 ) {
+  const cleanRawName = clampStr(rawName, 80);
   const explicitFirst = clampStr(rawFirstName, 60);
   const explicitSurname = clampStr(rawSurname, 60);
-  const combinedFromParts = [explicitFirst, explicitSurname].filter(Boolean).join(' ').trim();
+  const safeExplicitFirst = explicitFirst && !isEmailLike(explicitFirst) ? explicitFirst : '';
+  const safeExplicitSurname = explicitSurname && !isEmailLike(explicitSurname) ? explicitSurname : '';
+  const combinedFromParts = [safeExplicitFirst, safeExplicitSurname].filter(Boolean).join(' ').trim();
+  const cleanFallback = clampStr(fallbackDisplay, 80);
+
+  const nonEmailCandidate = [combinedFromParts, cleanRawName, cleanFallback].find(
+    (candidate) => candidate && !isEmailLike(candidate)
+  );
   const fullName = clampStr(
-    rawName || combinedFromParts || fallbackDisplay || 'SchoolStage Member',
+    nonEmailCandidate || cleanRawName || combinedFromParts || cleanFallback || 'SchoolStage Member',
     80
   );
   const parts = fullName.split(/\s+/).filter(Boolean);
-  const firstName = clampStr(explicitFirst || parts[0] || fullName, 60);
+  const firstName = clampStr(safeExplicitFirst || (!isEmailLike(parts[0]) ? parts[0] : '') || fullName, 60);
   const surname = clampStr(
-    explicitSurname || (parts.length > 1 ? parts.slice(1).join(' ') : ''),
+    safeExplicitSurname || (parts.length > 1 ? parts.slice(1).join(' ') : ''),
     60
   );
   return {
@@ -315,9 +328,14 @@ function mapDocToCloudPublicProfile(
     ? String(data.surname ?? data.lastName).trim()
     : '';
   const combinedParts = [firstRaw, surRaw].filter(Boolean).join(' ').trim();
-  const rawName = String(
-    data.fullName || data.displayName || data.name || combinedParts || 'SchoolStage Member'
-  );
+  const nameCandidates = [
+    combinedParts,
+    typeof data.displayName === 'string' ? data.displayName.trim() : '',
+    typeof data.fullName === 'string' ? data.fullName.trim() : '',
+    typeof data.name === 'string' ? data.name.trim() : '',
+  ].filter(Boolean);
+  const rawName =
+    nameCandidates.find((c) => !isEmailLike(c)) || nameCandidates[0] || 'SchoolStage Member';
   const resolved = resolveNameParts(
     rawName,
     firstRaw || undefined,
@@ -363,7 +381,10 @@ function mapDocToCloudPublicProfile(
     schoolStageId: String(data.schoolStageId || docUid),
     name: resolved.fullName,
     fullName: resolved.fullName,
-    displayName: typeof data.displayName === 'string' ? data.displayName : resolved.fullName,
+    displayName:
+      typeof data.displayName === 'string' && !isEmailLike(data.displayName)
+        ? data.displayName
+        : resolved.fullName,
     firstName: resolved.firstName,
     surname: resolved.surname,
     lastName: typeof data.lastName === 'string' ? data.lastName : resolved.surname,
@@ -1116,7 +1137,7 @@ export async function syncMemberProfileToCloud(
   if (!isFirebaseConfigured || !firebaseUser) return {};
   const uid = sanitizeSafeId(firebaseUser.uid);
   const nameMeta = resolveNameParts(
-    profile.name || profile.fullName,
+    profile.fullName || profile.displayName || profile.name,
     profile.firstName,
     profile.surname,
     firebaseUser.displayName
@@ -1385,7 +1406,9 @@ export async function syncMemberProfileToCloud(
           educationHistory,
           schoolsAttended,
           avatarKey,
-          ...(initialFcmTokens.length > 0 ? { fcmTokens: initialFcmTokens } : {}),
+          ...(initialFcmTokens.length > 0
+            ? { fcmToken: initialFcmTokens[0], fcmTokens: initialFcmTokens }
+            : {}),
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -1525,6 +1548,21 @@ export async function syncMemberProfileToCloud(
         educationHistory,
         schoolsAttended,
         avatarKey,
+        ...(typeof window !== 'undefined'
+          ? (() => {
+              try {
+                const cachedToken = (
+                  window.localStorage.getItem('schoolstage_fcm_token_v1') || ''
+                ).trim();
+                if (cachedToken.length >= 20 && cachedToken.length <= 512) {
+                  return { fcmToken: cachedToken, fcmTokens: [cachedToken] };
+                }
+              } catch {
+                // ignore storage errors
+              }
+              return {};
+            })()
+          : {}),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -4493,26 +4531,35 @@ export async function getCloudFirebaseIdToken(): Promise<string | null> {
   }
 }
 
-export async function saveCloudUserFcmToken(fcmToken: string): Promise<boolean> {
+export async function saveCloudUserFcmTokenDetailed(
+  fcmToken: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (!isFirebaseConfigured) {
+    return { ok: false, error: 'Firebase is not configured in this build.' };
+  }
   const user = auth.currentUser;
+  if (!user) {
+    return {
+      ok: false,
+      error:
+        'Not signed in to Firebase Auth yet — sign in with Cloud Sync to save your push token securely.',
+    };
+  }
   const cleanToken = (fcmToken || '').trim();
-  if (
-    !isFirebaseConfigured ||
-    !user ||
-    cleanToken.length < 20 ||
-    cleanToken.length > 512
-  ) {
-    return false;
+  if (cleanToken.length < 20 || cleanToken.length > 512) {
+    return { ok: false, error: 'Generated FCM push token was empty or invalid.' };
   }
 
   const uid = sanitizeSafeId(user.uid);
-  const path = `users/${uid}`;
   const privateRef = doc(db, 'users', uid);
 
   try {
     const snap = await getDoc(privateRef);
     if (!snap.exists()) {
-      return false;
+      return {
+        ok: false,
+        error: `Member profile users/${uid} does not exist in Firestore yet. Save your profile first.`,
+      };
     }
     const existingData = snap.data();
     const currentTokens = Array.isArray(existingData?.fcmTokens)
@@ -4522,7 +4569,7 @@ export async function saveCloudUserFcmToken(fcmToken: string): Promise<boolean> 
       : [];
 
     if (currentTokens.includes(cleanToken) && existingData?.fcmToken === cleanToken) {
-      return true;
+      return { ok: true };
     }
 
     const deduped = [...currentTokens.filter((t) => t !== cleanToken).slice(-9), cleanToken];
@@ -4531,9 +4578,56 @@ export async function saveCloudUserFcmToken(fcmToken: string): Promise<boolean> 
       fcmTokens: deduped,
       updatedAt: serverTimestamp(),
     });
-    return true;
+    return { ok: true };
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    const msg = error instanceof Error ? error.message : String(error);
+    return { ok: false, error: msg };
+  }
+}
+
+export async function saveCloudUserFcmToken(fcmToken: string): Promise<boolean> {
+  const res = await saveCloudUserFcmTokenDetailed(fcmToken);
+  return res.ok;
+}
+
+export async function hasCloudFcmTokenSaved(): Promise<{
+  saved: boolean;
+  token?: string;
+  error?: string;
+}> {
+  if (!isFirebaseConfigured) {
+    return { saved: false, error: 'Firebase is not configured.' };
+  }
+  const user = auth.currentUser;
+  if (!user) {
+    return {
+      saved: false,
+      error: 'No active Firebase Auth session — sign in with Cloud Sync to verify push status.',
+    };
+  }
+  const uid = sanitizeSafeId(user.uid);
+  try {
+    const snap = await getDoc(doc(db, 'users', uid));
+    if (!snap.exists()) {
+      return { saved: false, error: 'Your cloud user profile has not been created yet.' };
+    }
+    const data = snap.data();
+    const singular =
+      typeof data?.fcmToken === 'string' &&
+      data.fcmToken.length >= 20 &&
+      data.fcmToken.length <= 512
+        ? data.fcmToken
+        : '';
+    const arrayTokens = Array.isArray(data?.fcmTokens)
+      ? data.fcmTokens.filter(
+          (t): t is string => typeof t === 'string' && t.length >= 20 && t.length <= 512
+        )
+      : [];
+    const activeToken = singular || arrayTokens[arrayTokens.length - 1] || '';
+    return activeToken ? { saved: true, token: activeToken } : { saved: false };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return { saved: false, error: msg };
   }
 }
 

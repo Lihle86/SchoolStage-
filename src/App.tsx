@@ -4066,11 +4066,18 @@ export default function App() {
     const resolvedId = payload.user.id;
     currentUserIdRef.current = resolvedId;
 
-    const fullName = (payload.user.name || `${payload.user.firstName} ${payload.user.surname}`).trim();
+    const combinedAuthName = `${payload.user.firstName || ''} ${payload.user.surname || ''}`.trim();
+    const rawUserName = (payload.user.name || '').trim();
+    const fullName =
+      (combinedAuthName && !combinedAuthName.includes('@') ? combinedAuthName : '') ||
+      (rawUserName && !rawUserName.includes('@') ? rawUserName : '') ||
+      rawUserName ||
+      'SchoolStage Member';
     const newProfile: UserProfile = {
       id: resolvedId,
       name: fullName,
       fullName,
+      displayName: fullName,
       username: payload.user.username,
       firstName: payload.user.firstName,
       surname: payload.user.surname,
@@ -4810,6 +4817,7 @@ export default function App() {
         ...u,
         name: fullName,
         fullName,
+        displayName: fullName,
         firstName,
         surname,
         searchName: fullName.toLowerCase(),

@@ -204,6 +204,7 @@ export interface UserProfile {
   id: string;
   name: string;
   fullName?: string;
+  displayName?: string;
   username?: string;
   firstName?: string;
   surname?: string;

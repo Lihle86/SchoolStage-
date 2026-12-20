@@ -3,7 +3,7 @@ import { FIREBASE_VAPID_KEY, getFirebaseMessagingSafe } from '../firebase';
 import {
   getCloudFirebaseIdToken,
   getCloudUserFcmTokens,
-  saveCloudUserFcmToken,
+  saveCloudUserFcmTokenDetailed,
   sendPushNotification,
 } from './firebaseCloud';
 import { readSoundPrefs } from '../utils/soundAndVibration';
@@ -129,29 +129,34 @@ export function getNotificationPermissionStatus(): NotificationPermission | 'uns
 export async function syncFcmTokenWithBackend(
   fcmToken: string,
   authSessionToken?: string | null
-): Promise<void> {
+): Promise<{ savedToFirestore: boolean; error?: string }> {
   const cleanToken = (fcmToken || '').trim();
-  if (cleanToken.length < 20 || cleanToken.length > 512) return;
-
-  await saveCloudUserFcmToken(cleanToken).catch(() => false);
-
-  if (!authSessionToken) return;
-  const firebaseIdToken = await getCloudFirebaseIdToken().catch(() => null);
-  try {
-    await fetch('/api/push/register', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${authSessionToken}`,
-      },
-      body: JSON.stringify({
-        fcmToken: cleanToken,
-        ...(firebaseIdToken ? { firebaseIdToken } : {}),
-      }),
-    });
-  } catch {
-    // ignore transient offline error; will sync on next reconnect
+  if (cleanToken.length < 20 || cleanToken.length > 512) {
+    return { savedToFirestore: false, error: 'FCM token was empty or invalid.' };
   }
+
+  const cloudRes = await saveCloudUserFcmTokenDetailed(cleanToken);
+
+  if (authSessionToken) {
+    const firebaseIdToken = await getCloudFirebaseIdToken().catch(() => null);
+    try {
+      await fetch('/api/push/register', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authSessionToken}`,
+        },
+        body: JSON.stringify({
+          fcmToken: cleanToken,
+          ...(firebaseIdToken ? { firebaseIdToken } : {}),
+        }),
+      });
+    } catch {
+      // ignore transient offline error; will sync on next reconnect
+    }
+  }
+
+  return { savedToFirestore: cloudRes.ok, error: cloudRes.error };
 }
 
 export async function dispatchPushAlertViaBackend(params: {
@@ -200,10 +205,19 @@ export async function requestPushNotificationPermission(options?: {
   permission: NotificationPermission | 'unsupported';
   fcmToken: string | null;
   vapidConfigured: boolean;
+  savedToFirestore: boolean;
+  errorMessage?: string;
 }> {
   const vapidConfigured = isUsableVapidKey(FIREBASE_VAPID_KEY);
   if (typeof window === 'undefined' || typeof Notification === 'undefined') {
-    return { granted: false, permission: 'unsupported', fcmToken: null, vapidConfigured };
+    return {
+      granted: false,
+      permission: 'unsupported',
+      fcmToken: null,
+      vapidConfigured,
+      savedToFirestore: false,
+      errorMessage: 'Notifications are not supported in this browser view.',
+    };
   }
 
   let permission: NotificationPermission = Notification.permission;
@@ -217,37 +231,72 @@ export async function requestPushNotificationPermission(options?: {
 
   const granted = permission === 'granted';
   if (!granted) {
-    return { granted: false, permission, fcmToken: null, vapidConfigured };
+    return {
+      granted: false,
+      permission,
+      fcmToken: null,
+      vapidConfigured,
+      savedToFirestore: false,
+      errorMessage:
+        permission === 'denied'
+          ? 'Notifications are blocked in your browser or phone settings.'
+          : 'Notification permission was not granted yet.',
+    };
   }
 
   await ensureRootAppServiceWorker();
   const swReg = await ensurePushServiceWorker();
   let fcmToken: string | null = getStoredFcmToken();
-  try {
-    const messaging = await getFirebaseMessagingSafe();
-    if (messaging && swReg) {
-      const freshToken = await getToken(messaging, {
-        serviceWorkerRegistration: swReg,
-        ...(vapidConfigured ? { vapidKey: FIREBASE_VAPID_KEY } : {}),
-      }).catch(() => null);
-      if (freshToken) {
-        fcmToken = freshToken;
-        try {
-          window.localStorage.setItem(PUSH_TOKEN_STORAGE_KEY, freshToken);
-        } catch {
-          // ignore storage quota errors
+  let tokenError: string | undefined;
+
+  if (!swReg) {
+    tokenError = 'Could not register firebase-messaging-sw.js service worker.';
+  } else {
+    try {
+      const messaging = await getFirebaseMessagingSafe();
+      if (!messaging) {
+        tokenError = 'Firebase Cloud Messaging is not supported in this browser context.';
+      } else {
+        const freshToken = await getToken(messaging, {
+          serviceWorkerRegistration: swReg,
+          ...(vapidConfigured ? { vapidKey: FIREBASE_VAPID_KEY } : {}),
+        });
+        if (freshToken) {
+          fcmToken = freshToken;
+          try {
+            window.localStorage.setItem(PUSH_TOKEN_STORAGE_KEY, freshToken);
+          } catch {
+            // ignore storage quota errors
+          }
+        } else {
+          tokenError = 'Firebase did not return a push token for this device.';
         }
       }
+    } catch (err) {
+      tokenError = err instanceof Error ? err.message : String(err);
     }
-  } catch {
-    // Keep stored token if FCM token fetch is unavailable in embedded preview
   }
 
+  let savedToFirestore = false;
+  let errorMessage = tokenError;
   if (fcmToken) {
-    void syncFcmTokenWithBackend(fcmToken, options?.authSessionToken);
+    const syncRes = await syncFcmTokenWithBackend(fcmToken, options?.authSessionToken);
+    savedToFirestore = syncRes.savedToFirestore;
+    if (!savedToFirestore && syncRes.error) {
+      errorMessage = syncRes.error;
+    } else if (savedToFirestore) {
+      errorMessage = undefined;
+    }
   }
 
-  return { granted, permission, fcmToken, vapidConfigured };
+  return {
+    granted,
+    permission,
+    fcmToken,
+    vapidConfigured,
+    savedToFirestore,
+    ...(errorMessage ? { errorMessage } : {}),
+  };
 }
 
 export async function subscribeForegroundPushMessages(

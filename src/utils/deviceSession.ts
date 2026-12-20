@@ -583,6 +583,7 @@ export interface LocalMemberAccountRecord {
   firstName: string;
   surname: string;
   name: string;
+  displayName?: string;
   username?: string;
   phone: string;
   phoneNumber?: string;
@@ -640,6 +641,7 @@ export async function saveLocalMemberAccount(
     firstName: user.firstName,
     surname: user.surname,
     name: user.name,
+    displayName: (user.displayName || user.name || `${user.firstName} ${user.surname}`).trim(),
     username: user.username,
     phone: normalizedPhone,
     phoneNumber: user.phoneNumber || normalizedPhone,

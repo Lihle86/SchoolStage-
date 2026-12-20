@@ -37,6 +37,7 @@ import {
   getNotificationPermissionStatus,
   requestPushNotificationPermission,
 } from '../services/pushNotifications';
+import { hasCloudFcmTokenSaved } from '../services/firebaseCloud';
 import {
   CommunityStats,
   DiscoveryUser,
@@ -248,6 +249,9 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   const [pushStatus, setPushStatus] = useState<NotificationPermission | 'unsupported'>(() =>
     getNotificationPermissionStatus()
   );
+  const [fcmSavedInFirestore, setFcmSavedInFirestore] = useState<boolean | null>(null);
+  const [pushErrorMsg, setPushErrorMsg] = useState<string | null>(null);
+  const [fixingPush, setFixingPush] = useState(false);
   const pwaInstall = usePWAInstall();
   const [installGuideOpen, setInstallGuideOpen] = useState(false);
 
@@ -305,11 +309,25 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       setPreviewingMessageCustom(false);
       return;
     }
-    setPushStatus(getNotificationPermissionStatus());
+    const nextPermission = getNotificationPermissionStatus();
+    setPushStatus(nextPermission);
     setSoundPrefs(readSoundPrefs());
+    let active = true;
+    void hasCloudFcmTokenSaved().then((res) => {
+      if (!active) return;
+      setFcmSavedInFirestore(res.saved);
+      setPushErrorMsg(res.saved ? null : res.error || null);
+    });
     isPlatformFingerprintAvailable()
-      .then(setBiometricSupported)
-      .catch(() => setBiometricSupported(false));
+      .then((supported) => {
+        if (active) setBiometricSupported(supported);
+      })
+      .catch(() => {
+        if (active) setBiometricSupported(false);
+      });
+    return () => {
+      active = false;
+    };
   }, [visible]);
 
   if (!visible) return null;
@@ -1114,12 +1132,26 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
             >
               <div className="flex items-center justify-between gap-2">
                 <h4 className="text-xs font-bold uppercase tracking-wider text-[#0E1F3D]">
-                  Name &amp; Surname
+                  Edit Name &amp; Surname
                 </h4>
                 <span className="text-[11px] font-semibold text-slate-500">
-                  Used for live People Search
+                  Shown in Chats, Friends &amp; Alerts
                 </span>
               </div>
+              {((currentUser.name || '').includes('@') ||
+                (Boolean(currentUser.email) &&
+                  (currentUser.name || '').trim().toLowerCase() ===
+                    (currentUser.email || '').trim().toLowerCase())) && (
+                <div
+                  role="alert"
+                  className="rounded-xl bg-amber-50 border border-amber-300 p-2.5 flex items-start gap-2 text-xs text-amber-950"
+                >
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <span className="font-semibold">
+                    Your profile name currently shows an email address. Enter your real First Name &amp; Surname below to fix it everywhere.
+                  </span>
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <input
                   type="text"
@@ -1402,6 +1434,76 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
               </span>
             </div>
 
+            {/* Push Status Indicator + Fix / Enable Button */}
+            <div
+              className={`rounded-2xl p-3.5 border space-y-2.5 ${
+                pushStatus === 'granted' && fcmSavedInFirestore === true
+                  ? 'bg-emerald-50 border-emerald-200'
+                  : 'bg-amber-50 border-amber-200'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <p
+                  className={`text-xs sm:text-sm font-bold ${
+                    pushStatus === 'granted' && fcmSavedInFirestore === true
+                      ? 'text-emerald-900'
+                      : 'text-amber-950'
+                  }`}
+                >
+                  {pushStatus === 'granted' && fcmSavedInFirestore === true
+                    ? 'Push Status: Connected ✅'
+                    : fcmSavedInFirestore === null
+                    ? 'Push Status: Checking…'
+                    : 'Push Status: Not Connected'}
+                </p>
+                {pushStatus === 'granted' && fcmSavedInFirestore === true && (
+                  <span className="text-[11px] font-semibold text-emerald-700">
+                    Token saved
+                  </span>
+                )}
+              </div>
+              {pushErrorMsg && (
+                <p
+                  role="alert"
+                  className="text-xs font-medium text-rose-800 bg-rose-50 border border-rose-200 rounded-xl px-2.5 py-2 leading-snug"
+                >
+                  {pushErrorMsg}
+                </p>
+              )}
+              {!(pushStatus === 'granted' && fcmSavedInFirestore === true) && (
+                <button
+                  type="button"
+                  disabled={fixingPush}
+                  onClick={async () => {
+                    setFixingPush(true);
+                    setPushErrorMsg(null);
+                    try {
+                      await unlockAlertsAudioSession();
+                      const res = await requestPushNotificationPermission({ authSessionToken });
+                      setPushStatus(res.permission);
+                      setFcmSavedInFirestore(res.savedToFirestore);
+                      if (res.savedToFirestore) {
+                        setPushErrorMsg(null);
+                        onToast('Push alerts connected and token saved!');
+                      } else {
+                        const msg =
+                          res.errorMessage ||
+                          'Could not save your push token yet. Please try again after signing in.';
+                        setPushErrorMsg(msg);
+                        onToast(msg);
+                      }
+                    } finally {
+                      setFixingPush(false);
+                    }
+                  }}
+                  className="w-full min-h-[42px] px-4 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] disabled:opacity-60 text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+                >
+                  <BellRing className="w-4 h-4 text-[#D4AF37] shrink-0" />
+                  <span>{fixingPush ? 'Connecting Push Alerts…' : 'Fix / Enable Push Alerts'}</span>
+                </button>
+              )}
+            </div>
+
             {/* Top Prominent Button: Test Notification & Unlock Audio */}
             <div className="bg-[#0E1F3D] text-white rounded-2xl p-3.5 space-y-2.5">
               <div className="min-w-0">
@@ -1430,8 +1532,10 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                       vibrationEnabled: true,
                     });
                     setSoundPrefs(next);
-                    const res = await requestPushNotificationPermission();
+                    const res = await requestPushNotificationPermission({ authSessionToken });
                     setPushStatus(res.permission);
+                    setFcmSavedInFirestore(res.savedToFirestore);
+                    setPushErrorMsg(res.savedToFirestore ? null : res.errorMessage || null);
                     void playMessageAlert({ kind: 'message' });
                     if (res.granted) {
                       const sent = await dispatchSchoolStageNotification({
