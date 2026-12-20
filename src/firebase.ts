@@ -3,17 +3,31 @@ import { Auth, browserLocalPersistence, getAuth, GoogleAuthProvider, setPersiste
 import {
   doc,
   Firestore,
+  type FirestoreSettings,
   getDocFromServer,
   getFirestore,
   initializeFirestore,
+  memoryLocalCache,
   persistentLocalCache,
   persistentMultipleTabManager,
   persistentSingleTabManager,
 } from 'firebase/firestore';
+import { getMessaging, isSupported as isMessagingSupported, type Messaging } from 'firebase/messaging';
 import { FirebaseStorage, getStorage } from 'firebase/storage';
 import firebaseAppletConfig from '../firebase-applet-config.json';
 
 const env = import.meta.env;
+
+// Firebase Web Push VAPID public key (overrideable via VITE_FIREBASE_VAPID_KEY in .env)
+// Firebase Console -> Project Settings -> Cloud Messaging -> Web Push certificates
+export const FIREBASE_VAPID_KEY = (
+  env.VITE_FIREBASE_VAPID_KEY ||
+  'BNbZJS-BNCGLAJHSBEWXI5mJc19-w3tGDCCkYXKuCqCEFTocaxZ0ot3h6WOf4YuQ_aj04QQIUp4QvtDCYJD4Y8c'
+).trim();
+
+// Configurable push webhook URL (e.g. free Cloudflare Worker or OneSignal REST API endpoint)
+// Set this here or via VITE_PUSH_WEBHOOK_URL in .env to dispatch FCM pushes without Blaze Cloud Functions
+export const PUSH_WEBHOOK_URL = (env.VITE_PUSH_WEBHOOK_URL || '').trim();
 
 const firebaseConfig = {
   apiKey: env.VITE_FIREBASE_API_KEY || firebaseAppletConfig.apiKey,
@@ -28,6 +42,12 @@ const firebaseConfig = {
 
 export const resolvedFirestoreDatabaseId =
   env.VITE_FIREBASE_DATABASE_ID || firebaseAppletConfig.firestoreDatabaseId || '';
+
+export const firebaseWebPushVapidKey = FIREBASE_VAPID_KEY.includes(
+  'YOUR_FIREBASE_WEB_PUSH_VAPID_KEY'
+)
+  ? ''
+  : FIREBASE_VAPID_KEY;
 
 export const isFirebaseConfigured = Boolean(
   firebaseConfig.apiKey &&
@@ -47,27 +67,60 @@ const isEmbeddedIframe = (() => {
   }
 })();
 
-/* CRITICAL: Pass firestoreDatabaseId to connect to the provisioned named database,
-   with experimentalAutoDetectLongPolling for reliable mobile/iframe connections and
-   IndexedDB offline persistence enabled so messages queue offline and auto-sync. */
-let resolvedDb: Firestore;
-try {
-  const firestoreSettings = {
-    experimentalAutoDetectLongPolling: true,
-    localCache: persistentLocalCache({
-      tabManager: isEmbeddedIframe
-        ? persistentSingleTabManager({ forceOwnership: true })
-        : persistentMultipleTabManager(),
-    }),
+/* CRITICAL: Pass firestoreDatabaseId to connect to the provisioned named database.
+   Use experimentalForceLongPolling (with 25s timeout) so WebChannel streaming never
+   stalls behind preview iframes, VPNs, or mobile buffering proxies, and fall back
+   to memoryLocalCache() if IndexedDB is blocked or unavailable in the browser context. */
+function createFirestoreInstance(): Firestore {
+  const baseSettings: FirestoreSettings = {
+    experimentalForceLongPolling: true,
+    experimentalLongPollingOptions: {
+      timeoutSeconds: 25,
+    },
   };
-  resolvedDb = resolvedFirestoreDatabaseId
-    ? initializeFirestore(app, firestoreSettings, resolvedFirestoreDatabaseId)
-    : initializeFirestore(app, firestoreSettings);
-} catch {
-  resolvedDb = resolvedFirestoreDatabaseId
-    ? getFirestore(app, resolvedFirestoreDatabaseId)
-    : getFirestore(app);
+
+  const canUseIndexedDb = (() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return Boolean(window.indexedDB);
+    } catch {
+      return false;
+    }
+  })();
+
+  const initWithSettings = (settings: FirestoreSettings): Firestore =>
+    resolvedFirestoreDatabaseId
+      ? initializeFirestore(app, settings, resolvedFirestoreDatabaseId)
+      : initializeFirestore(app, settings);
+
+  if (canUseIndexedDb) {
+    try {
+      return initWithSettings({
+        ...baseSettings,
+        localCache: persistentLocalCache({
+          tabManager: isEmbeddedIframe
+            ? persistentSingleTabManager({ forceOwnership: true })
+            : persistentMultipleTabManager(),
+        }),
+      });
+    } catch {
+      // Fall through to in-memory cache if persistent cache is unavailable or already initialized.
+    }
+  }
+
+  try {
+    return initWithSettings({
+      ...baseSettings,
+      localCache: memoryLocalCache(),
+    });
+  } catch {
+    return resolvedFirestoreDatabaseId
+      ? getFirestore(app, resolvedFirestoreDatabaseId)
+      : getFirestore(app);
+  }
 }
+
+const resolvedDb: Firestore = createFirestoreInstance();
 
 export const db: Firestore = resolvedDb;
 
@@ -76,6 +129,18 @@ setPersistence(auth, browserLocalPersistence).catch(() => {});
 export const storage: FirebaseStorage = getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+let messagingPromise: Promise<Messaging | null> | null = null;
+
+export async function getFirebaseMessagingSafe(): Promise<Messaging | null> {
+  if (typeof window === 'undefined' || !isFirebaseConfigured) return null;
+  if (!messagingPromise) {
+    messagingPromise = isMessagingSupported()
+      .then((supported) => (supported ? getMessaging(app) : null))
+      .catch(() => null);
+  }
+  return messagingPromise;
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -129,14 +194,19 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-async function testConnection(retried = false): Promise<void> {
+const CONNECTION_RETRY_DELAYS_MS = [3000, 6000, 10000];
+let onlineListenerAttached = false;
+
+async function testConnection(attempt = 0): Promise<void> {
   if (!isFirebaseConfigured) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    if (typeof window !== 'undefined' && !retried) {
+    if (typeof window !== 'undefined' && !onlineListenerAttached) {
+      onlineListenerAttached = true;
       window.addEventListener(
         'online',
         () => {
-          void testConnection(true);
+          onlineListenerAttached = false;
+          void testConnection(0);
         },
         { once: true }
       );
@@ -150,10 +220,10 @@ async function testConnection(retried = false): Promise<void> {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         return;
       }
-      if (!retried && typeof window !== 'undefined') {
+      if (attempt < CONNECTION_RETRY_DELAYS_MS.length && typeof window !== 'undefined') {
         window.setTimeout(() => {
-          void testConnection(true);
-        }, 2500);
+          void testConnection(attempt + 1);
+        }, CONNECTION_RETRY_DELAYS_MS[attempt]);
         return;
       }
       console.error('Please check your Firebase configuration.');

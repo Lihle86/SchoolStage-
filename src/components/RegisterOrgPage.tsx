@@ -352,6 +352,15 @@ export const RegisterOrgPage: React.FC<RegisterOrgPageProps> = ({
 
           {step === 'details' ? (
             <form onSubmit={handleRequestOtp} className="space-y-4">
+              <div className="rounded-2xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 flex items-start gap-2 text-xs font-semibold text-emerald-950 leading-relaxed">
+                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                <span>
+                  100% Free Forever for Schools &amp; Students — Connect your learners directly to
+                  verified brands, scouts, and community projects with full principal and parental
+                  consent control.
+                </span>
+              </div>
+
               <div>
                 <label
                   htmlFor="reg-fullname"

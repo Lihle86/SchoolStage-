@@ -1,5 +1,14 @@
-import { getMessaging, getToken, isSupported, onMessage, type MessagePayload } from 'firebase/messaging';
-import { app } from '../firebase';
+import { getToken, onMessage, type MessagePayload } from 'firebase/messaging';
+import { FIREBASE_VAPID_KEY, getFirebaseMessagingSafe } from '../firebase';
+import {
+  getCloudFirebaseIdToken,
+  getCloudUserFcmTokens,
+  saveCloudUserFcmToken,
+  sendPushNotification,
+} from './firebaseCloud';
+import { readSoundPrefs } from '../utils/soundAndVibration';
+
+export { getCloudUserFcmTokens, sendPushNotification };
 
 export interface SchoolStagePushPayload {
   title: string;
@@ -7,10 +16,14 @@ export interface SchoolStagePushPayload {
   tag?: string;
   url?: string;
   threadId?: string;
+  chatId?: string;
   pageId?: string;
   callId?: string;
   callType?: 'audio' | 'video';
-  kind?: 'message' | 'call' | 'missed_call' | 'event' | 'page' | 'catchup';
+  senderUid?: string;
+  senderName?: string;
+  senderAvatarKey?: string;
+  kind?: 'message' | 'call' | 'missed_call' | 'event' | 'page' | 'catchup' | 'friend_request';
   requireInteraction?: boolean;
 }
 
@@ -28,16 +41,67 @@ const PUSH_TOKEN_STORAGE_KEY = 'schoolstage_fcm_token_v1';
 const FCM_SW_SCOPE = '/firebase-cloud-messaging-push-scope';
 const BASE_DOCUMENT_TITLE = 'SchoolStage — South African School Heritage & Talent Network';
 
+let rootSwRegistrationPromise: Promise<ServiceWorkerRegistration | null> | null = null;
 let swRegistrationPromise: Promise<ServiceWorkerRegistration | null> | null = null;
+
+function isUsableVapidKey(rawKey: string): boolean {
+  const trimmed = rawKey.trim();
+  return Boolean(trimmed) && !trimmed.includes('YOUR_FIREBASE_WEB_PUSH_VAPID_KEY');
+}
+
+export async function ensureRootAppServiceWorker(): Promise<ServiceWorkerRegistration | null> {
+  if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return null;
+  if (!rootSwRegistrationPromise) {
+    rootSwRegistrationPromise = navigator.serviceWorker
+      .register('/sw.js', { scope: '/' })
+      .then(async (reg) => {
+        if (reg.active) return reg;
+        try {
+          const ready = await Promise.race([
+            navigator.serviceWorker.ready,
+            new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1500)),
+          ]);
+          return ready || reg;
+        } catch {
+          return reg;
+        }
+      })
+      .catch(async () => {
+        try {
+          return (await navigator.serviceWorker.getRegistration('/')) ?? null;
+        } catch {
+          return null;
+        }
+      });
+  }
+  return rootSwRegistrationPromise;
+}
 
 export async function ensurePushServiceWorker(): Promise<ServiceWorkerRegistration | null> {
   if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return null;
+  void ensureRootAppServiceWorker();
   if (!swRegistrationPromise) {
     swRegistrationPromise = navigator.serviceWorker
       .register('/firebase-messaging-sw.js', { scope: FCM_SW_SCOPE })
+      .then(async (reg) => {
+        if (reg.active) return reg;
+        const pending = reg.installing || reg.waiting;
+        if (pending) {
+          await new Promise<void>((resolve) => {
+            const timeout = window.setTimeout(resolve, 2500);
+            pending.addEventListener('statechange', () => {
+              if (pending.state === 'activated' || pending.state === 'redundant') {
+                window.clearTimeout(timeout);
+                resolve();
+              }
+            });
+          });
+        }
+        return reg;
+      })
       .catch(async () => {
         try {
-          return (await navigator.serviceWorker.getRegistration()) ?? null;
+          return (await navigator.serviceWorker.getRegistration(FCM_SW_SCOPE)) ?? null;
         } catch {
           return null;
         }
@@ -62,13 +126,84 @@ export function getNotificationPermissionStatus(): NotificationPermission | 'uns
   return Notification.permission;
 }
 
-export async function requestPushNotificationPermission(): Promise<{
+export async function syncFcmTokenWithBackend(
+  fcmToken: string,
+  authSessionToken?: string | null
+): Promise<void> {
+  const cleanToken = (fcmToken || '').trim();
+  if (cleanToken.length < 20 || cleanToken.length > 512) return;
+
+  await saveCloudUserFcmToken(cleanToken).catch(() => false);
+
+  if (!authSessionToken) return;
+  const firebaseIdToken = await getCloudFirebaseIdToken().catch(() => null);
+  try {
+    await fetch('/api/push/register', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authSessionToken}`,
+      },
+      body: JSON.stringify({
+        fcmToken: cleanToken,
+        ...(firebaseIdToken ? { firebaseIdToken } : {}),
+      }),
+    });
+  } catch {
+    // ignore transient offline error; will sync on next reconnect
+  }
+}
+
+export async function dispatchPushAlertViaBackend(params: {
+  authSessionToken?: string | null;
+  recipientUid: string;
+  title: string;
+  body: string;
+  kind: 'message' | 'call' | 'missed_call' | 'page';
+  threadId?: string;
+  callId?: string;
+  callType?: 'audio' | 'video';
+  pageId?: string;
+  tag?: string;
+  url?: string;
+}): Promise<void> {
+  if (!params.authSessionToken || !params.recipientUid) return;
+  try {
+    await fetch('/api/push/notify', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.authSessionToken}`,
+      },
+      body: JSON.stringify({
+        recipientUid: params.recipientUid,
+        title: params.title,
+        body: params.body,
+        kind: params.kind,
+        threadId: params.threadId,
+        callId: params.callId,
+        callType: params.callType,
+        pageId: params.pageId,
+        tag: params.tag,
+        url: params.url,
+      }),
+    });
+  } catch {
+    // ignore offline errors; Firestore real-time + SW fallback still runs on recipient open
+  }
+}
+
+export async function requestPushNotificationPermission(options?: {
+  authSessionToken?: string | null;
+}): Promise<{
   granted: boolean;
   permission: NotificationPermission | 'unsupported';
   fcmToken: string | null;
+  vapidConfigured: boolean;
 }> {
+  const vapidConfigured = isUsableVapidKey(FIREBASE_VAPID_KEY);
   if (typeof window === 'undefined' || typeof Notification === 'undefined') {
-    return { granted: false, permission: 'unsupported', fcmToken: null };
+    return { granted: false, permission: 'unsupported', fcmToken: null, vapidConfigured };
   }
 
   let permission: NotificationPermission = Notification.permission;
@@ -82,19 +217,18 @@ export async function requestPushNotificationPermission(): Promise<{
 
   const granted = permission === 'granted';
   if (!granted) {
-    return { granted: false, permission, fcmToken: null };
+    return { granted: false, permission, fcmToken: null, vapidConfigured };
   }
 
+  await ensureRootAppServiceWorker();
   const swReg = await ensurePushServiceWorker();
   let fcmToken: string | null = getStoredFcmToken();
   try {
-    const supported = await isSupported();
-    if (supported && swReg) {
-      const messaging = getMessaging(app);
-      const vapidKey = import.meta.env.VITE_FIREBASE_VAPID_KEY;
+    const messaging = await getFirebaseMessagingSafe();
+    if (messaging && swReg) {
       const freshToken = await getToken(messaging, {
         serviceWorkerRegistration: swReg,
-        ...(typeof vapidKey === 'string' && vapidKey.trim() ? { vapidKey: vapidKey.trim() } : {}),
+        ...(vapidConfigured ? { vapidKey: FIREBASE_VAPID_KEY } : {}),
       }).catch(() => null);
       if (freshToken) {
         fcmToken = freshToken;
@@ -106,10 +240,14 @@ export async function requestPushNotificationPermission(): Promise<{
       }
     }
   } catch {
-    // Keep stored token if FCM token fetch is unavailable in preview
+    // Keep stored token if FCM token fetch is unavailable in embedded preview
   }
 
-  return { granted, permission, fcmToken };
+  if (fcmToken) {
+    void syncFcmTokenWithBackend(fcmToken, options?.authSessionToken);
+  }
+
+  return { granted, permission, fcmToken, vapidConfigured };
 }
 
 export async function subscribeForegroundPushMessages(
@@ -119,22 +257,61 @@ export async function subscribeForegroundPushMessages(
   let unsubFcm: (() => void) | null = null;
 
   try {
-    const supported = await isSupported();
-    if (supported) {
-      const messaging = getMessaging(app);
+    const messaging = await getFirebaseMessagingSafe();
+    if (messaging) {
       unsubFcm = onMessage(messaging, (payload: MessagePayload) => {
-        const title = payload.notification?.title || payload.data?.title || 'SchoolStage';
-        const body = payload.notification?.body || payload.data?.body || 'New update on SchoolStage';
-        const kind = (payload.data?.kind as SchoolStagePushPayload['kind']) || 'message';
+        const data = payload.data || {};
+        const rawKind = String(data.kind || data.type || 'message').toLowerCase();
+        const kind: SchoolStagePushPayload['kind'] =
+          rawKind === 'call' || rawKind === 'voice_call' || rawKind === 'video_call'
+            ? 'call'
+            : rawKind === 'missed_call' ||
+              rawKind === 'event' ||
+              rawKind === 'page' ||
+              rawKind === 'catchup' ||
+              rawKind === 'friend_request'
+            ? rawKind
+            : 'message';
+        const callType: 'audio' | 'video' =
+          data.callType === 'video' || rawKind === 'video_call' ? 'video' : 'audio';
+        const chatId = data.threadId || data.chatId || undefined;
+        const title = payload.notification?.title || data.title || data.senderName || 'SchoolStage';
+        const body =
+          payload.notification?.body ||
+          data.body ||
+          (kind === 'call'
+            ? `Incoming ${callType === 'video' ? 'Video' : 'Voice'} Call`
+            : kind === 'friend_request'
+            ? 'Sent you a friend request on SchoolStage'
+            : 'New update on SchoolStage');
+        const resolvedUrl =
+          data.url ||
+          (kind === 'call' && data.callId
+            ? `/?call=${encodeURIComponent(data.callId)}${
+                chatId ? `&chat=${encodeURIComponent(chatId)}` : ''
+              }`
+            : kind === 'friend_request'
+            ? '/find-friends'
+            : chatId
+            ? `/?chat=${encodeURIComponent(chatId)}`
+            : kind === 'page'
+            ? data.pageId
+              ? `/school/${encodeURIComponent(data.pageId)}`
+              : '/updates'
+            : '/chats');
         onPayload({
           title,
           body,
-          tag: payload.data?.tag || payload.data?.callId,
-          url: payload.data?.url || (kind === 'page' ? '/updates' : '/chats'),
-          threadId: payload.data?.threadId,
-          pageId: payload.data?.pageId,
-          callId: payload.data?.callId,
-          callType: payload.data?.callType === 'video' ? 'video' : 'audio',
+          tag: data.tag || data.callId || (chatId ? `msg-${chatId}` : 'schoolstage-alert'),
+          url: resolvedUrl,
+          threadId: chatId,
+          chatId,
+          pageId: data.pageId,
+          callId: data.callId,
+          callType,
+          senderUid: data.senderUid || data.fromUserId || data.callerUid,
+          senderName: data.senderName || title,
+          senderAvatarKey: data.senderAvatarKey,
           kind,
           requireInteraction: kind === 'call' || kind === 'missed_call',
         });
@@ -177,21 +354,27 @@ export function subscribeServiceWorkerNotificationActions(
 
 export async function closeSchoolStageNotification(tag: string): Promise<void> {
   if (typeof window === 'undefined' || !tag) return;
-  const swReg = await ensurePushServiceWorker();
-  const worker = swReg?.active || swReg?.waiting || swReg?.installing;
-  if (worker) {
-    try {
-      worker.postMessage({ type: 'SCHOOLSTAGE_CLOSE_NOTIFICATION', tag });
-    } catch {
-      // ignore
+  const regs = await Promise.all([
+    ensureRootAppServiceWorker(),
+    ensurePushServiceWorker(),
+  ]);
+  for (const swReg of regs) {
+    if (!swReg) continue;
+    const worker = swReg.active || swReg.waiting || swReg.installing;
+    if (worker) {
+      try {
+        worker.postMessage({ type: 'SCHOOLSTAGE_CLOSE_NOTIFICATION', tag });
+      } catch {
+        // ignore
+      }
     }
-  }
-  if (swReg && typeof swReg.getNotifications === 'function') {
-    try {
-      const existing = await swReg.getNotifications({ tag });
-      existing.forEach((n) => n.close());
-    } catch {
-      // ignore
+    if (typeof swReg.getNotifications === 'function') {
+      try {
+        const existing = await swReg.getNotifications({ tag });
+        existing.forEach((n) => n.close());
+      } catch {
+        // ignore
+      }
     }
   }
 }
@@ -223,59 +406,142 @@ export function updateSchoolStageAppBadge(totalCount: number): void {
   }
 }
 
+type ExtendedNotificationOptions = NotificationOptions & {
+  vibrate?: number[];
+  renotify?: boolean;
+  actions?: Array<{ action: string; title: string }>;
+};
+
 export async function dispatchSchoolStageNotification(
   payload: SchoolStagePushPayload,
   options?: { onlyWhenBackgrounded?: boolean }
 ): Promise<boolean> {
   if (typeof window === 'undefined' || typeof Notification === 'undefined') return false;
   if (Notification.permission !== 'granted') return false;
-  if (options?.onlyWhenBackgrounded && document.visibilityState === 'visible') return false;
+  if (
+    options?.onlyWhenBackgrounded &&
+    document.visibilityState === 'visible' &&
+    document.hasFocus()
+  ) {
+    return false;
+  }
 
+  const prefs = readSoundPrefs();
+  const kind = payload.kind || 'message';
+  const displayBody =
+    prefs.showMessagePreview === false
+      ? kind === 'page' || kind === 'event'
+        ? 'New page update — tap to open'
+        : kind === 'call'
+        ? 'Incoming call — tap to answer'
+        : kind === 'missed_call'
+        ? 'Missed call — tap to view'
+        : kind === 'friend_request'
+        ? 'New friend request — tap to open'
+        : 'New message — tap to open'
+      : payload.body;
   const requireInteraction = Boolean(
-    payload.requireInteraction || payload.kind === 'call' || payload.kind === 'missed_call'
+    payload.requireInteraction || kind === 'call' || kind === 'missed_call'
   );
-  const resolvedTag = payload.tag || payload.callId || `ss-${Date.now()}`;
-  const resolvedUrl = payload.url || (payload.kind === 'page' ? '/updates' : '/chats');
+  const resolvedTag = payload.tag || payload.callId || 'schoolstage-alert';
+  const resolvedUrl =
+    payload.url ||
+    (kind === 'call' && payload.callId
+      ? `/?call=${encodeURIComponent(payload.callId)}${
+          payload.threadId ? `&chat=${encodeURIComponent(payload.threadId)}` : ''
+        }`
+      : kind === 'friend_request'
+      ? '/find-friends'
+      : payload.threadId
+      ? `/?chat=${encodeURIComponent(payload.threadId)}`
+      : kind === 'page'
+      ? payload.pageId
+        ? `/school/${encodeURIComponent(payload.pageId)}`
+        : '/updates'
+      : '/chats');
+  const vibrate = !prefs.vibrationEnabled
+    ? []
+    : kind === 'call'
+    ? [500, 200, 500, 200, 500]
+    : kind === 'missed_call'
+    ? [280, 120, 280]
+    : [200, 100, 200];
 
-  const swReg = await ensurePushServiceWorker();
-  const worker = swReg?.active || swReg?.waiting || swReg?.installing;
-  if (worker) {
+  const actions =
+    kind === 'call'
+      ? [
+          { action: 'answer', title: 'Answer' },
+          { action: 'decline', title: 'Decline' },
+        ]
+      : kind === 'missed_call'
+      ? [
+          { action: 'callback', title: 'Call Back' },
+          { action: 'open', title: 'Open Chat' },
+        ]
+      : undefined;
+
+  // Prefer the FCM service worker or root PWA service worker so top-bar status notifications belong to the installed app
+  let swReg: ServiceWorkerRegistration | null = await ensureRootAppServiceWorker();
+  if ((!swReg || typeof swReg.showNotification !== 'function') && 'serviceWorker' in navigator) {
     try {
-      worker.postMessage({
-        type: 'SCHOOLSTAGE_SHOW_NOTIFICATION',
-        title: payload.title,
-        body: payload.body,
-        tag: resolvedTag,
-        url: resolvedUrl,
-        threadId: payload.threadId || '',
-        pageId: payload.pageId || '',
-        callId: payload.callId || '',
-        callType: payload.callType || 'audio',
-        kind: payload.kind || 'message',
-        requireInteraction,
-      });
-      return true;
+      swReg = await Promise.race([
+        navigator.serviceWorker.ready,
+        new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1500)),
+      ]);
     } catch {
-      // fall through to showNotification / Notification API
+      swReg = null;
     }
+  }
+  if (!swReg) {
+    swReg = await ensurePushServiceWorker();
   }
 
   if (swReg && typeof swReg.showNotification === 'function') {
     try {
-      await swReg.showNotification(payload.title, {
-        body: payload.body,
-        icon: '/icons/icon-192.png',
-        badge: '/icons/icon-192.png',
+      const swOptions: ExtendedNotificationOptions = {
+        body: displayBody,
+        icon: '/icon-192.png',
+        badge: '/icon-192.png',
         tag: resolvedTag,
+        renotify: true,
         requireInteraction,
+        silent: !prefs.soundEnabled,
+        ...(prefs.vibrationEnabled ? { vibrate } : {}),
         data: {
           url: resolvedUrl,
           threadId: payload.threadId || '',
           pageId: payload.pageId || '',
           callId: payload.callId || '',
           callType: payload.callType || 'audio',
-          kind: payload.kind || 'message',
+          kind,
         },
+        ...(actions ? { actions } : {}),
+      };
+      await swReg.showNotification(payload.title, swOptions);
+      return true;
+    } catch {
+      // fall through to postMessage / Notification API
+    }
+  }
+
+  const worker = swReg?.active || swReg?.waiting || swReg?.installing;
+  if (worker) {
+    try {
+      worker.postMessage({
+        type: 'SCHOOLSTAGE_SHOW_NOTIFICATION',
+        title: payload.title,
+        body: displayBody,
+        icon: '/icon-192.png',
+        tag: resolvedTag,
+        url: resolvedUrl,
+        threadId: payload.threadId || '',
+        pageId: payload.pageId || '',
+        callId: payload.callId || '',
+        callType: payload.callType || 'audio',
+        kind,
+        requireInteraction,
+        silent: !prefs.soundEnabled,
+        vibrate,
       });
       return true;
     } catch {
@@ -285,13 +551,46 @@ export async function dispatchSchoolStageNotification(
 
   try {
     new Notification(payload.title, {
-      body: payload.body,
-      icon: '/icons/icon-192.png',
+      body: displayBody,
+      icon: '/icon-192.png',
       tag: resolvedTag,
       requireInteraction,
+      silent: !prefs.soundEnabled,
     });
     return true;
   } catch {
     return false;
   }
+}
+
+export async function sendTestPhoneNotification(): Promise<{
+  sent: boolean;
+  permission: NotificationPermission | 'unsupported';
+}> {
+  if (typeof window === 'undefined' || typeof Notification === 'undefined') {
+    return { sent: false, permission: 'unsupported' };
+  }
+
+  let permission: NotificationPermission = Notification.permission;
+  if (permission === 'default') {
+    const req = await requestPushNotificationPermission();
+    permission = req.permission === 'unsupported' ? 'denied' : req.permission;
+  } else if (permission === 'granted') {
+    await ensureRootAppServiceWorker();
+    void ensurePushServiceWorker();
+  }
+
+  if (permission !== 'granted') {
+    return { sent: false, permission };
+  }
+
+  const sent = await dispatchSchoolStageNotification({
+    title: 'SchoolStage Alerts Active',
+    body: 'New messages, friend requests, and calls will pop up here with sound and vibration.',
+    kind: 'message',
+    url: '/chats',
+    tag: `schoolstage-test-${Date.now()}`,
+  });
+
+  return { sent, permission };
 }

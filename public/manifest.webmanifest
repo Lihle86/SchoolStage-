@@ -1,9 +1,12 @@
 {
-  "name": "SchoolStage — The Flag of the Student",
+  "name": "SchoolStage",
   "short_name": "SchoolStage",
   "description": "Your Presence at School is Your Future. Mobile-first South African school heritage, social chat, and verified official school & company pages.",
+  "id": "/",
+  "scope": "/",
   "start_url": "/",
   "display": "standalone",
+  "orientation": "portrait-primary",
   "background_color": "#0E213F",
   "theme_color": "#0E213F",
   "icons": [

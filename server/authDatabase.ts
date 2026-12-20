@@ -11,7 +11,11 @@ export interface StoredAccount {
   username: string;
   phone: string;
   normalizedPhone: string;
+  phoneNumber?: string;
+  phoneVerified?: boolean;
   email?: string;
+  authEmail?: string;
+  recoveryEmail?: string;
   schoolName?: string;
   educationLevel?: EducationLevel;
   graduationYear?: string;

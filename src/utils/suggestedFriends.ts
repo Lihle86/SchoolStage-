@@ -4,6 +4,7 @@ import type {
   MatchedSchoolStageContact,
   PrivateChatThread,
   School,
+  SchoolAttendedEntry,
   SuggestedFriendReason,
   UserProfile,
 } from '../types';
@@ -14,6 +15,9 @@ interface NormalizedSchoolItem {
   normalized: string;
   displayName: string;
   year: string;
+  yearRange: string;
+  startNum: number | null;
+  endNum: number | null;
 }
 
 const SA_LOCATION_HINTS: Array<{ keywords: string[]; community: string; province: string }> = [
@@ -143,26 +147,73 @@ function normalizeSchool(raw?: string): string {
     .replace(/\s+/g, ' ');
 }
 
+function formatYearRangeStr(startStr?: string, endStr?: string): string {
+  const s = (startStr || '').replace(/\D/g, '').slice(0, 4);
+  const e = (endStr || '').replace(/\D/g, '').slice(0, 4);
+  if (s && e && s !== e) return `${s}–${e}`;
+  return e || s;
+}
+
 function collectSchools(input: {
   schoolName?: string;
   graduationYear?: string;
   educationHistory?: EducationEntry[];
+  schoolsAttended?: SchoolAttendedEntry[];
 }): NormalizedSchoolItem[] {
   const out: NormalizedSchoolItem[] = [];
-  if (Array.isArray(input.educationHistory)) {
-    for (const item of input.educationHistory) {
-      const normalized = normalizeSchool(item.schoolName);
+  const parseYearNum = (val?: string): number | null => {
+    const clean = (val || '').replace(/\D/g, '').slice(0, 4);
+    if (clean.length !== 4) return null;
+    const num = Number(clean);
+    return num >= 1900 && num <= 2100 ? num : null;
+  };
+  if (Array.isArray(input.schoolsAttended)) {
+    for (const sa of input.schoolsAttended) {
+      const display = (sa.schoolName || '').trim();
+      const normalized = normalizeSchool(sa.schoolNameLower || display);
       if (normalized.length >= 2) {
+        const startNum = parseYearNum(sa.startYear);
+        const endNum = parseYearNum(sa.endYear);
+        const yearRange = formatYearRangeStr(sa.startYear, sa.endYear);
+        const yearStr = (sa.endYear || sa.startYear || '').replace(/\D/g, '').slice(0, 4);
         out.push({
           normalized,
-          displayName: item.schoolName.trim(),
-          year: (item.year || '').replace(/\D/g, '').slice(0, 4),
+          displayName: display,
+          year: yearStr,
+          yearRange,
+          startNum: startNum ?? endNum,
+          endNum: endNum ?? startNum,
         });
+      }
+    }
+  }
+  if (Array.isArray(input.educationHistory)) {
+    for (const item of input.educationHistory) {
+      const display = (item.institutionName || item.schoolName || '').trim();
+      const normalized = normalizeSchool(item.institutionLower || display);
+      if (normalized.length >= 2) {
+        const startNum = parseYearNum(item.startYear);
+        const endNum = parseYearNum(item.endYear || item.year);
+        const yearRange = formatYearRangeStr(item.startYear, item.endYear || item.year);
+        const yearStr = (item.endYear || item.year || item.startYear || '')
+          .replace(/\D/g, '')
+          .slice(0, 4);
+        if (!out.some((e) => e.normalized === normalized && e.yearRange === yearRange)) {
+          out.push({
+            normalized,
+            displayName: display,
+            year: yearStr,
+            yearRange,
+            startNum: startNum ?? endNum,
+            endNum: endNum ?? startNum,
+          });
+        }
       }
     }
   }
   const primaryNorm = normalizeSchool(input.schoolName);
   const primaryYear = (input.graduationYear || '').replace(/\D/g, '').slice(0, 4);
+  const pNum = parseYearNum(primaryYear);
   if (
     primaryNorm.length >= 2 &&
     !out.some((e) => e.normalized === primaryNorm && e.year === primaryYear)
@@ -171,6 +222,9 @@ function collectSchools(input: {
       normalized: primaryNorm,
       displayName: (input.schoolName || '').trim(),
       year: primaryYear,
+      yearRange: primaryYear,
+      startNum: pNum,
+      endNum: pNum,
     });
   }
   return out;
@@ -289,9 +343,17 @@ export function buildPeopleYouMayKnow(params: BuildPeopleYouMayKnowParams): Disc
   const candidateMap = new Map<string, DiscoveryUser>();
   const directoryById = new Map<string, UserProfile>();
 
+  const myPhoneNorm = currentUser.phone ? normalizePhonePlus27(currentUser.phone) : '';
+  const isSelfCandidate = (id?: string, uid?: string, phone?: string) => {
+    if (id && id === currentUser.id) return true;
+    if (uid && uid === currentUser.id) return true;
+    if (myPhoneNorm && phone && normalizePhonePlus27(phone) === myPhoneNorm) return true;
+    return false;
+  };
+
   for (const u of directoryUsers) {
     directoryById.set(u.id, u);
-    if (u.id === currentUser.id) continue;
+    if (isSelfCandidate(u.id, undefined, u.phone)) continue;
     candidateMap.set(u.id, {
       id: u.id,
       name: u.name,
@@ -305,6 +367,7 @@ export function buildPeopleYouMayKnow(params: BuildPeopleYouMayKnowParams): Disc
       educationLevel: u.educationLevel,
       graduationYear: u.graduationYear,
       educationHistory: u.educationHistory,
+      schoolsAttended: u.schoolsAttended,
       avatarKey: u.avatarKey,
       isUnder18: u.isUnder18,
       isVerifiedAdult: u.isVerifiedAdult,
@@ -314,7 +377,7 @@ export function buildPeopleYouMayKnow(params: BuildPeopleYouMayKnowParams): Disc
   }
 
   for (const m of matchedPhoneContacts) {
-    if (m.user.id === currentUser.id) continue;
+    if (isSelfCandidate(m.user.id, m.user.uid, m.user.phone)) continue;
     const prev = candidateMap.get(m.user.id);
     candidateMap.set(m.user.id, {
       ...prev,
@@ -330,7 +393,7 @@ export function buildPeopleYouMayKnow(params: BuildPeopleYouMayKnowParams): Disc
   }
 
   for (const s of serverSuggestedFriends) {
-    if (s.id === currentUser.id) continue;
+    if (isSelfCandidate(s.id, s.uid, s.phone)) continue;
     const prev = candidateMap.get(s.id);
     candidateMap.set(s.id, {
       ...prev,
@@ -343,6 +406,10 @@ export function buildPeopleYouMayKnow(params: BuildPeopleYouMayKnowParams): Disc
         s.educationHistory && s.educationHistory.length > 0
           ? s.educationHistory
           : prev?.educationHistory,
+      schoolsAttended:
+        s.schoolsAttended && s.schoolsAttended.length > 0
+          ? s.schoolsAttended
+          : prev?.schoolsAttended,
       mutualFriendsCount: Math.max(s.mutualFriendsCount || 0, prev?.mutualFriendsCount || 0),
       mutualFriendNames:
         s.mutualFriendNames && s.mutualFriendNames.length > 0
@@ -384,10 +451,20 @@ export function buildPeopleYouMayKnow(params: BuildPeopleYouMayKnowParams): Disc
           (cs.normalized.includes(vs.normalized) || vs.normalized.includes(cs.normalized));
         if (!exactSchool && !partialSchool) continue;
 
-        const sameYear = Boolean(vs.year && cs.year && vs.year === cs.year);
-        if (sameYear) {
-          if (!exactClassmateMatch || exactSchool) {
-            exactClassmateMatch = { school: cs.displayName || vs.displayName, year: cs.year };
+        const sameExactYear = Boolean(vs.year && cs.year && vs.year === cs.year);
+        const overlapsRange = Boolean(
+          vs.startNum !== null &&
+            vs.endNum !== null &&
+            cs.startNum !== null &&
+            cs.endNum !== null &&
+            Math.max(vs.startNum, cs.startNum) <= Math.min(vs.endNum, cs.endNum)
+        );
+        if (sameExactYear || overlapsRange) {
+          if (!exactClassmateMatch || exactSchool || sameExactYear) {
+            exactClassmateMatch = {
+              school: cs.displayName || vs.displayName,
+              year: cs.yearRange || vs.yearRange || cs.year || vs.year,
+            };
           }
         } else {
           const vYr = Number(vs.year);
@@ -396,7 +473,7 @@ export function buildPeopleYouMayKnow(params: BuildPeopleYouMayKnowParams): Disc
           if (!sameSchoolDiffYear || yearGap < sameSchoolDiffYear.yearGap) {
             sameSchoolDiffYear = {
               school: cs.displayName || vs.displayName,
-              year: cs.year,
+              year: cs.yearRange || cs.year,
               yearGap,
             };
           }
@@ -454,45 +531,10 @@ export function buildPeopleYouMayKnow(params: BuildPeopleYouMayKnowParams): Disc
     let score = 0;
     const secondaryParts: string[] = [];
 
-    if (exactClassmateMatch) {
-      reason = 'classmate';
-      matchBadge = `Classmates • ${exactClassmateMatch.school} (${exactClassmateMatch.year})`;
-      score = 1000;
-      if (mutualFriendsCount > 0) {
-        score += Math.min(mutualFriendsCount, 20) * 5;
-        secondaryParts.push(
-          `${mutualFriendsCount} mutual friend${mutualFriendsCount === 1 ? '' : 's'}`
-        );
-      }
-      if (isSyncedContact) {
-        score += 30;
-        secondaryParts.push('In your phone contacts');
-      }
-      if (matchedSearchQuery) {
-        score += 15;
-      }
-    } else if (mutualFriendsCount > 0) {
-      reason = 'mutual';
-      matchBadge = `${mutualFriendsCount} mutual friend${mutualFriendsCount === 1 ? '' : 's'}`;
-      score = 700 + Math.min(mutualFriendsCount, 50) * 10;
-      if (isSyncedContact) {
-        score += 40;
-        secondaryParts.push('In your phone contacts');
-      }
-      if (sameSchoolDiffYear) {
-        score += 35;
-        secondaryParts.push(
-          `Same School • ${sameSchoolDiffYear.school}${sameSchoolDiffYear.year ? ` (${sameSchoolDiffYear.year})` : ''}`
-        );
-      } else if (sameCommunity) {
-        secondaryParts.push(
-          candLoc.province ? `${candLoc.community} · ${candLoc.province}` : candLoc.community
-        );
-      }
-    } else if (isSyncedContact) {
+    if (isSyncedContact) {
       reason = 'contact';
-      matchBadge = 'In your phone contacts';
-      score = 600;
+      matchBadge = 'In Your Contacts';
+      score = 1200;
       const savedContactName = contactNameByUserId.get(candidate.id);
       if (
         savedContactName &&
@@ -501,10 +543,36 @@ export function buildPeopleYouMayKnow(params: BuildPeopleYouMayKnowParams): Disc
       ) {
         secondaryParts.push(`Saved as ${savedContactName}`);
       }
+      if (exactClassmateMatch) {
+        score += 60;
+        secondaryParts.push(`Same School • ${exactClassmateMatch.school}`);
+      } else if (sameSchoolDiffYear) {
+        score += 35;
+        secondaryParts.push(`Same School • ${sameSchoolDiffYear.school}`);
+      }
+    } else if (exactClassmateMatch) {
+      reason = 'classmate';
+      matchBadge = `Same School • ${exactClassmateMatch.school}`;
+      score = 1000;
+      if (mutualFriendsCount > 0) {
+        score += Math.min(mutualFriendsCount, 20) * 5;
+        secondaryParts.push(
+          `${mutualFriendsCount} mutual friend${mutualFriendsCount === 1 ? '' : 's'}`
+        );
+      }
+      if (matchedSearchQuery) {
+        score += 15;
+      }
+    } else if (mutualFriendsCount > 0) {
+      reason = 'mutual';
+      matchBadge = `${mutualFriendsCount} mutual friend${mutualFriendsCount === 1 ? '' : 's'}`;
+      score = 700 + Math.min(mutualFriendsCount, 50) * 10;
       if (sameSchoolDiffYear) {
         score += 35;
+        secondaryParts.push(`Same School • ${sameSchoolDiffYear.school}`);
+      } else if (sameCommunity) {
         secondaryParts.push(
-          `Same School • ${sameSchoolDiffYear.school}${sameSchoolDiffYear.year ? ` (${sameSchoolDiffYear.year})` : ''}`
+          candLoc.province ? `${candLoc.community} · ${candLoc.province}` : candLoc.community
         );
       }
     } else if (matchedSearchQuery) {
@@ -523,9 +591,7 @@ export function buildPeopleYouMayKnow(params: BuildPeopleYouMayKnowParams): Disc
       }
     } else if (sameSchoolDiffYear) {
       reason = 'same-school';
-      matchBadge = sameSchoolDiffYear.year
-        ? `Same School • ${sameSchoolDiffYear.school} (${sameSchoolDiffYear.year})`
-        : `Same School • ${sameSchoolDiffYear.school}`;
+      matchBadge = `Same School • ${sameSchoolDiffYear.school}`;
       const proximityBonus =
         sameSchoolDiffYear.yearGap <= 2 ? 40 : sameSchoolDiffYear.yearGap <= 5 ? 20 : 0;
       score = 400 + proximityBonus;
@@ -552,6 +618,7 @@ export function buildPeopleYouMayKnow(params: BuildPeopleYouMayKnowParams): Disc
     if (reason && score > 0) {
       ranked.push({
         ...candidate,
+        isPhoneContact: isSyncedContact,
         community: candidate.community || candLoc.community || undefined,
         province: candidate.province || candLoc.province || undefined,
         matchBadge,

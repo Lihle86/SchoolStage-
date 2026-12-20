@@ -12,9 +12,13 @@ import type {
 } from '../src/types.ts';
 
 const VALID_EDUCATION_LEVELS = new Set<EducationLevel>([
+  'Primary',
   'Primary School',
   'High School',
+  'Special Needs',
+  'TVET',
   'College',
+  'University',
   'University / Graduates',
 ]);
 
@@ -27,13 +31,38 @@ export function sanitizeEducationHistory(raw: unknown): EducationEntry[] {
       const level: EducationLevel = VALID_EDUCATION_LEVELS.has(levelRaw as EducationLevel)
         ? (levelRaw as EducationLevel)
         : 'High School';
-      const schoolName =
-        typeof entry.schoolName === 'string' ? entry.schoolName.trim().slice(0, 120) : '';
-      const year =
-        typeof entry.year === 'string'
-          ? entry.year.replace(/\D/g, '').slice(0, 4)
+      const schoolName = (
+        typeof entry.schoolName === 'string'
+          ? entry.schoolName
+          : typeof entry.institutionName === 'string'
+          ? entry.institutionName
+          : ''
+      )
+        .trim()
+        .slice(0, 120);
+      const startYear =
+        typeof entry.startYear === 'string'
+          ? entry.startYear.replace(/\D/g, '').slice(0, 4)
           : '';
-      return { level, schoolName, year };
+      const endYear =
+        typeof entry.endYear === 'string'
+          ? entry.endYear.replace(/\D/g, '').slice(0, 4)
+          : typeof entry.graduationYear === 'string'
+          ? entry.graduationYear.replace(/\D/g, '').slice(0, 4)
+          : '';
+      const year =
+        (typeof entry.year === 'string'
+          ? entry.year.replace(/\D/g, '').slice(0, 4)
+          : '') || endYear || startYear;
+      return {
+        level,
+        schoolName,
+        institutionName: schoolName,
+        institutionLower: schoolName.toLowerCase(),
+        year,
+        ...(startYear ? { startYear } : {}),
+        ...(endYear || year ? { endYear: endYear || year } : {}),
+      };
     })
     .filter((entry) => entry.schoolName.length > 0)
     .slice(0, 10);
@@ -110,12 +139,12 @@ export const SA_PHONE_HELPER_ERROR = 'Enter 9 digits without the leading 0 (e.g.
 
 export function normalizePhonePlus27(raw: string): string {
   if (typeof raw !== 'string') return '';
-  let digits = raw.replace(/\s+/g, '').replace(/\D/g, '');
+  let digits = raw.replace(/[\s\-().]+/g, '').replace(/\D/g, '');
   if (!digits) return '';
   if (digits.startsWith('00')) {
     digits = digits.slice(2);
   }
-  // Map South African local phonebook format (e.g. 084 123 4567 -> +27841234567)
+  // Map South African local phonebook format (e.g. "062 236 5136" -> "+27622365136")
   if (digits.startsWith('0') && digits.length === 10) {
     digits = `27${digits.slice(1)}`;
   } else if (digits.startsWith('270') && digits.length === 12) {
@@ -142,8 +171,17 @@ export function validateStrictPhoneSubmission(params: {
     const code = (countryCode || '+27').startsWith('+')
       ? countryCode || '+27'
       : `+${countryCode.replace(/\D/g, '')}`;
-    const cleanDigits = localDigitsRaw.replace(/\s+/g, '').replace(/\D/g, '');
+    const cleanDigits = localDigitsRaw.replace(/[\s\-().]+/g, '').replace(/\D/g, '');
     if (code === '+27') {
+      if (/^0[1-9]\d{8}$/.test(cleanDigits)) {
+        return { valid: true, e164: `+27${cleanDigits.slice(1)}` };
+      }
+      if (/^270[1-9]\d{8}$/.test(cleanDigits)) {
+        return { valid: true, e164: `+27${cleanDigits.slice(3)}` };
+      }
+      if (/^27[1-9]\d{8}$/.test(cleanDigits)) {
+        return { valid: true, e164: `+27${cleanDigits.slice(2)}` };
+      }
       if (cleanDigits.startsWith('0')) {
         return { valid: false, e164: '', error: LEADING_ZERO_PHONE_ERROR };
       }
@@ -165,9 +203,13 @@ export function validateStrictPhoneSubmission(params: {
     return { valid: true, e164: `${code}${cleanDigits}` };
   }
 
-  const stripped = phoneRaw.replace(/\s+/g, '').trim();
+  const stripped = phoneRaw.replace(/[\s\-().]+/g, '').trim();
   if (!stripped) {
     return { valid: false, e164: '', error: SA_PHONE_HELPER_ERROR };
+  }
+  const normalizedFallback = normalizePhonePlus27(stripped);
+  if (normalizedFallback) {
+    return { valid: true, e164: normalizedFallback };
   }
   if (stripped.startsWith('0')) {
     return { valid: false, e164: '', error: LEADING_ZERO_PHONE_ERROR };
@@ -370,21 +412,10 @@ export function toDiscoveryUser(
   };
 }
 
-export function generateUniqueUsername(baseName: string, excludeUserId?: string): string {
-  const db = ensureDatabaseLoaded();
-  const base = normalizeUsername(baseName) || 'member';
-  const taken = new Set(
-    db.users
-      .filter((u) => u.id !== excludeUserId)
-      .map((u) => normalizeUsername(u.username))
-      .filter(Boolean)
-  );
-  if (!taken.has(base)) return base;
-  let counter = 2;
-  while (taken.has(`${base}.${counter}`)) {
-    counter += 1;
-  }
-  return `${base}.${counter}`;
+export function generateUniqueUsername(baseName: string, _excludeUserId?: string): string {
+  // Never append numeric suffixes (like ".2" or "2") to people's real names or handles;
+  // unique identity is enforced by normalized phone number (+27XXXXXXXXX), not altered names.
+  return normalizeUsername(baseName) || 'member';
 }
 
 export function isUsernameTaken(rawUsername: string, excludeUserId?: string): boolean {
@@ -454,12 +485,11 @@ export function upsertSharedUser(input: UpsertSharedUserInput): SharedDirectoryR
 
   const existing = existingIdx >= 0 ? db.users[existingIdx] : undefined;
 
-  let resolvedUsername = normalizeUsername(input.username || '');
-  if (!resolvedUsername) {
-    resolvedUsername = existing?.username || generateUniqueUsername(input.name, existing?.id || input.id);
-  } else if (isUsernameTaken(resolvedUsername, existing?.id || input.id)) {
-    resolvedUsername = generateUniqueUsername(resolvedUsername, existing?.id || input.id);
-  }
+  const resolvedUsername =
+    normalizeUsername(input.username || '') ||
+    existing?.username ||
+    normalizeUsername(input.name) ||
+    'member';
 
   const nextPhone =
     normalizedPhone || (existing?.phone ? normalizePhonePlus27(existing.phone) || existing.phone : '');
@@ -571,6 +601,7 @@ export function findUserByNormalizedPhone(
 export function updateUserProfileInDb(
   userId: string,
   patch: {
+    name?: string;
     phone?: string;
     schoolName?: string;
     community?: string;
@@ -586,6 +617,9 @@ export function updateUserProfileInDb(
   const db = ensureDatabaseLoaded();
   const user = db.users.find((u) => u.id === userId);
   if (!user) return undefined;
+  if (typeof patch.name === 'string' && patch.name.trim()) {
+    user.name = patch.name.trim().slice(0, 80);
+  }
   if (typeof patch.phone === 'string' && patch.phone.trim()) {
     const normalized = normalizePhonePlus27(patch.phone);
     if (normalized) {
@@ -1149,8 +1183,15 @@ export function searchSharedUsers(
     return candidates
       .filter((u) => {
         const lowerName = u.name.toLowerCase();
+        const schoolsCombined = [
+          u.schoolName || '',
+          ...(Array.isArray(u.educationHistory) ? u.educationHistory.map((e) => e.schoolName) : []),
+        ]
+          .join(' ')
+          .toLowerCase();
+        const combinedHaystack = `${lowerName} ${schoolsCombined}`;
         const tokenMatch =
-          tokens.length > 0 && tokens.every((tok) => lowerName.includes(tok));
+          tokens.length > 0 && tokens.every((tok) => combinedHaystack.includes(tok));
         const handleMatch = cleanHandleQuery
           ? u.username.toLowerCase().includes(cleanHandleQuery)
           : false;
@@ -1160,7 +1201,20 @@ export function searchSharedUsers(
         const schoolMatch = u.schoolName ? u.schoolName.toLowerCase().includes(raw) : false;
         return tokenMatch || handleMatch || eduMatch || schoolMatch;
       })
-      .slice(0, 30)
+      .sort((a, b) => {
+        const scoreUser = (u: SharedDirectoryRecord) => {
+          const lower = u.name.toLowerCase();
+          const parts = lower.split(/\s+/).filter(Boolean);
+          const first = parts[0] || '';
+          const surname = parts.length > 1 ? parts[parts.length - 1] : '';
+          if (lower === raw) return 100;
+          if (lower.startsWith(raw) || first.startsWith(raw) || surname.startsWith(raw)) return 60;
+          if (tokens.length > 0 && tokens.every((tok) => parts.some((p) => p.startsWith(tok)))) return 40;
+          return 10;
+        };
+        return scoreUser(b) - scoreUser(a) || a.name.localeCompare(b.name);
+      })
+      .slice(0, 50)
       .map((u) => toDiscoveryUser(u, excludeUserId));
   }
 

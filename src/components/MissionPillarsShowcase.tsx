@@ -137,8 +137,8 @@ export const MissionHeroCard: React.FC<MissionHeroCardProps> = ({
               <span>Verified Official Pages</span>
             </div>
             <p className="text-slate-300 leading-relaxed">
-              Building QR + official domain checks keep School, Department &amp; Partner Pages
-              authentic.
+              Building QR + official domain checks keep Verified School Pages authentic while
+              companies send offers straight to school coordinators.
             </p>
           </div>
         </div>
@@ -162,7 +162,7 @@ export const MissionHeroCard: React.FC<MissionHeroCardProps> = ({
             className="flex-1 min-h-[44px] px-4 rounded-2xl bg-white/10 hover:bg-white/15 border border-white/20 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
           >
             <QrCode className="w-4 h-4 text-[#D4AF37] shrink-0" />
-            <span>Register School / Partner</span>
+            <span>Register Verified School</span>
           </button>
         )}
       </div>

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Ban,
@@ -57,6 +57,12 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
 }) => {
   const [drawerTab, setDrawerTab] = useState<'headlines' | 'alerts'>('headlines');
   const [categoryFilter, setCategoryFilter] = useState<'All' | HeadlineNewsCategory>('All');
+
+  useEffect(() => {
+    if (isOpen && alerts.some((a) => !a.read)) {
+      setDrawerTab('alerts');
+    }
+  }, [isOpen, alerts]);
 
   if (!isOpen) return null;
 

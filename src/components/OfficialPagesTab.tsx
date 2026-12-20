@@ -36,6 +36,8 @@ import {
   OfficialPageNotification,
   OfficialPagePost,
   OpportunityPostTag,
+  SCHOOL_INSTITUTION_CATEGORIES,
+  SchoolInstitutionCategory,
   UserProfile,
   YOUNG_STAR_TALENT_CATEGORIES,
   YoungStarInquiryType,
@@ -45,6 +47,8 @@ import {
 } from '../types';
 import { ShowcaseMedia } from './MediaArtwork';
 import { CreateYoungStarModal, CreateYoungStarPayload } from './CreateYoungStarModal';
+import { SchoolShowcasePanel } from './SchoolShowcasePanel';
+import { SendOpportunityModal } from './SendOpportunityModal';
 import { YoungStarCard } from './YoungStarCard';
 import {
   createCloudOfficialPage,
@@ -67,6 +71,11 @@ interface OfficialPagesTabProps {
   cloudPosts?: OfficialPagePost[];
   cloudYoungStars?: YoungStarPage[];
   cloudFollowedPageIds?: string[];
+  requestedPageId?: string | null;
+  onClearRequestedPage?: () => void;
+  directoryUsers?: UserProfile[];
+  onMessageAlumni?: (user: UserProfile) => void;
+  onSchoolGroupUpdated?: (group: any) => void;
   onNotificationsSync?: (notifications: OfficialPageNotification[]) => void;
   onNavigate: (path: string) => void;
   onToast: (msg: string) => void;
@@ -101,14 +110,16 @@ function getTagIcon(tag?: OpportunityPostTag) {
   }
 }
 
-function getPageTypeLabel(page: Pick<OfficialPage, 'type' | 'pageType'>): string {
+function getPageTypeLabel(
+  page: Pick<OfficialPage, 'type' | 'pageType' | 'institutionCategory'>
+): string {
+  if (page.institutionCategory) {
+    return page.institutionCategory;
+  }
   if (page.pageType === 'university_department' || page.type === 'University / College') {
-    return 'University / College Dept';
+    return 'University';
   }
-  if (page.pageType === 'company' || page.type === 'Company') {
-    return 'Partner Company';
-  }
-  return 'School';
+  return 'High School';
 }
 
 function formatEventCountdown(eventDateTime: string | undefined, nowMs: number): {
@@ -187,6 +198,11 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
   cloudPosts = [],
   cloudYoungStars = [],
   cloudFollowedPageIds = [],
+  requestedPageId = null,
+  onClearRequestedPage,
+  directoryUsers = [],
+  onMessageAlumni,
+  onSchoolGroupUpdated,
   onNotificationsSync,
   onToast,
 }) => {
@@ -200,14 +216,20 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
   // Feed filters
   const [feedMode, setFeedMode] = useState<'all' | 'following' | 'rising-stars' | 'directory'>('all');
   const [categoryFilter, setCategoryFilter] = useState<
-    'all' | 'school' | 'university_department' | 'company'
+    'all' | SchoolInstitutionCategory
   >('all');
   const [tagFilter, setTagFilter] = useState<'all' | OpportunityPostTag>('all');
   const [starCategoryFilter, setStarCategoryFilter] = useState<'all' | YoungStarTalentCategory>('all');
   const [starStatusFilter, setStarStatusFilter] = useState<'all' | YoungStarVerificationStatus>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [focusedPageId, setFocusedPageId] = useState<string | null>(null);
-  const [focusedSchoolSubTab, setFocusedSchoolSubTab] = useState<'updates' | 'rising-stars'>('updates');
+  const [focusedSchoolSubTab, setFocusedSchoolSubTab] = useState<
+    'partnerships' | 'talent' | 'alumni' | 'outreach'
+  >('partnerships');
+
+  // Lightweight Send Opportunity Modal state (replaces Company Profile Pages)
+  const [sendOpportunityOpen, setSendOpportunityOpen] = useState(false);
+  const [sendOpportunitySchoolId, setSendOpportunitySchoolId] = useState<string | null>(null);
 
   // Create Page Studio modal state
   const [createPageOpen, setCreatePageOpen] = useState(false);
@@ -218,6 +240,10 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
   const [localCloudChampioned, setLocalCloudChampioned] = useState<Record<string, boolean>>({});
   const [localCloudRequested, setLocalCloudRequested] = useState<Record<string, boolean>>({});
   const [newPageCategory, setNewPageCategory] = useState<OfficialPageCategory>('school');
+  const [newPageInstitutionCategory, setNewPageInstitutionCategory] =
+    useState<SchoolInstitutionCategory>('High School');
+  const [newPageCountry, setNewPageCountry] = useState('South Africa');
+  const [newPageProvinceCity, setNewPageProvinceCity] = useState('');
   const [newPageName, setNewPageName] = useState('');
   const [newPageInstitution, setNewPageInstitution] = useState('');
   const [newPageDepartment, setNewPageDepartment] = useState('');
@@ -308,23 +334,35 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
     void fetchPagesAndNotifications();
   }, [authSessionToken, currentUser.id, pagesRefreshTick]);
 
-  // Merge server pages + cloud Firestore pages
+  // Deep-link to a specific School Page when arriving from a notification or /school/<id>
+  useEffect(() => {
+    if (!requestedPageId) return;
+    setFeedMode('all');
+    setFocusedPageId(requestedPageId);
+    setFocusedSchoolSubTab('partnerships');
+    onClearRequestedPage?.();
+  }, [requestedPageId, onClearRequestedPage]);
+
+  // Merge server pages + cloud Firestore pages (strictly Schools & University Departments only; never Company profiles)
   const allPages = useMemo<OfficialPage[]>(() => {
     const cloudFollowSet = new Set(cloudFollowedPageIds);
     const byId = new Map<string, OfficialPage>();
     const seenNameLower = new Set<string>();
 
     for (const sp of serverPages) {
+      if (sp.pageType === 'company' || sp.type === 'Company') continue;
       const pageType: OfficialPageCategory =
-        sp.pageType ||
-        (sp.type === 'University / College'
+        sp.pageType === 'university_department' || sp.type === 'University / College'
           ? 'university_department'
-          : sp.type === 'Company'
-          ? 'company'
-          : 'school');
+          : 'school';
       byId.set(sp.id, {
         ...sp,
         pageType,
+        institutionCategory:
+          sp.institutionCategory ||
+          (pageType === 'university_department' ? 'University' : 'High School'),
+        country: sp.country || 'South Africa',
+        provinceCity: sp.provinceCity || sp.location || 'South Africa',
         source: 'server',
         followedByCurrentUser: Boolean(sp.followedByCurrentUser) || cloudFollowSet.has(sp.id),
       });
@@ -332,8 +370,8 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
     }
 
     for (const cp of cloudPages) {
+      if (cp.pageType === 'company' || cp.type === 'Company') continue;
       if (byId.has(cp.id)) continue;
-      // If a cloud page mirrors an existing server page by exact name, attach its posts without duplicating the directory entry
       const nameKey = cp.name.trim().toLowerCase();
       if (seenNameLower.has(nameKey)) {
         const match = Array.from(byId.values()).find(
@@ -373,7 +411,7 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
     const map = new Map<string, OfficialPage>();
     for (const p of allPages) map.set(p.id, p);
     for (const cp of cloudPages) {
-      if (!map.has(cp.id)) map.set(cp.id, cp);
+      if (cp.pageType !== 'company' && !map.has(cp.id)) map.set(cp.id, cp);
     }
     return map;
   }, [allPages, cloudPages]);
@@ -394,19 +432,15 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
     const byId = new Map<string, OfficialPagePost>();
     const dedupeFingerprints = new Set<string>();
 
-    // Server posts first (they carry server like state & official replies)
     for (const pg of serverPages) {
+      if (pg.pageType === 'company' || pg.type === 'Company') continue;
       for (const post of pg.posts || []) {
         const normalized: OfficialPagePost = {
           ...post,
           pageType:
-            post.pageType ||
-            pg.pageType ||
-            (pg.type === 'University / College'
+            post.pageType === 'university_department' || pg.type === 'University / College'
               ? 'university_department'
-              : pg.type === 'Company'
-              ? 'company'
-              : 'school'),
+              : 'school',
           departmentName: post.departmentName || pg.departmentName,
           source: 'server',
         };
@@ -417,8 +451,8 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
       }
     }
 
-    // Cloud Firestore posts (real-time across devices)
     for (const cp of cloudPosts) {
+      if (cp.pageType === 'company' || cp.organizationType === 'Company') continue;
       const fp = `${(cp.organizationName || '').trim().toLowerCase()}|${(cp.title || '').trim().toLowerCase()}|${cp.text.trim().slice(0, 60).toLowerCase()}`;
       if (byId.has(cp.id) || dedupeFingerprints.has(fp)) continue;
       byId.set(cp.id, {
@@ -451,14 +485,11 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
         if (!isFollowing) return false;
       }
       if (categoryFilter !== 'all') {
-        const pt: OfficialPageCategory =
-          post.pageType ||
-          (post.organizationType === 'University / College'
-            ? 'university_department'
-            : post.organizationType === 'Company'
-            ? 'company'
-            : 'school');
-        if (pt !== categoryFilter) return false;
+        const pageMatch = pageById.get(post.pageId);
+        const cat =
+          pageMatch?.institutionCategory ||
+          (post.pageType === 'university_department' ? 'University' : 'High School');
+        if (cat !== categoryFilter) return false;
       }
       if (tagFilter !== 'all' && post.categoryTag !== tagFilter) {
         return false;
@@ -494,10 +525,18 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
   const filteredDirectoryPages = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return allPages.filter((pg) => {
-      if (categoryFilter !== 'all' && pg.pageType !== categoryFilter) return false;
+      if (categoryFilter !== 'all') {
+        const cat =
+          pg.institutionCategory ||
+          (pg.pageType === 'university_department' ? 'University' : 'High School');
+        if (cat !== categoryFilter) return false;
+      }
       if (q) {
         const hay = [
           pg.name,
+          pg.institutionCategory,
+          pg.country,
+          pg.provinceCity,
           pg.institutionName,
           pg.departmentName,
           pg.location,
@@ -515,10 +554,7 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
   const unreadNotificationsCount = notifications.filter((n) => !n.read).length;
   const focusedPage = focusedPageId ? pageById.get(focusedPageId) || null : null;
 
-  const schoolPages = useMemo(
-    () => allPages.filter((p) => p.pageType === 'school' || p.type === 'School'),
-    [allPages]
-  );
+  const schoolPages = useMemo(() => allPages, [allPages]);
 
   // Merge Server + Cloud Firestore Young Star Talent Pages (deduplicated)
   const allYoungStars = useMemo<YoungStarPage[]>(() => {
@@ -593,17 +629,13 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
     );
   }, [focusedPage, allYoungStars]);
 
-  const isFocusedSchoolPage = Boolean(
-    focusedPage && (focusedPage.pageType === 'school' || focusedPage.type === 'School')
-  );
-
   const openSchoolRisingStars = (schoolId: string, schoolName: string) => {
     const target =
       pageById.get(schoolId) ||
       allPages.find((p) => p.name.trim().toLowerCase() === schoolName.trim().toLowerCase());
     if (target) {
       setFocusedPageId(target.id);
-      setFocusedSchoolSubTab('rising-stars');
+      setFocusedSchoolSubTab('talent');
       setFeedMode('all');
     } else {
       onToast(`Showing rising stars linked to ${schoolName}.`);
@@ -1112,9 +1144,11 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
     e.preventDefault();
     const trimmedName = newPageName.trim();
     if (!trimmedName) {
-      onToast('Please enter a name for the School, University Department, or Company page.');
+      onToast('Please enter a name for the Official School or Department page.');
       return;
     }
+    const resolvedProvinceCity =
+      newPageProvinceCity.trim() || newPageLocation.trim() || 'South Africa';
     setSavingPage(true);
     try {
       let createdServerPage: OfficialPage | null = null;
@@ -1128,10 +1162,13 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
           body: JSON.stringify({
             name: trimmedName,
             pageType: newPageCategory,
+            institutionCategory: newPageInstitutionCategory,
+            country: newPageCountry.trim() || 'South Africa',
+            provinceCity: resolvedProvinceCity,
             institutionName: newPageInstitution.trim() || trimmedName,
             departmentName:
               newPageCategory === 'university_department' ? newPageDepartment.trim() : undefined,
-            location: newPageLocation.trim() || 'South Africa',
+            location: resolvedProvinceCity,
             tagline: newPageTagline.trim() || undefined,
             description: newPageDescription.trim() || undefined,
           }),
@@ -1156,17 +1193,20 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
         cloudPageId = await createCloudOfficialPage({
           name: trimmedName,
           pageType: newPageCategory,
+          institutionCategory: newPageInstitutionCategory,
+          country: newPageCountry.trim() || 'South Africa',
+          provinceCity: resolvedProvinceCity,
           institutionName: newPageInstitution.trim() || trimmedName,
           departmentName:
             newPageCategory === 'university_department' ? newPageDepartment.trim() : undefined,
-          location: newPageLocation.trim() || 'South Africa',
+          location: resolvedProvinceCity,
           tagline: newPageTagline.trim() || undefined,
           description: newPageDescription.trim() || undefined,
         }).catch(() => null);
       }
 
       if (!createdServerPage && !cloudPageId) {
-        onToast('Could not create Official Page. Please check your connection.');
+        onToast('Could not create Official School Page. Please check your connection.');
         return;
       }
 
@@ -1175,12 +1215,13 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
       setNewPageInstitution('');
       setNewPageDepartment('');
       setNewPageLocation('');
+      setNewPageProvinceCity('');
       setNewPageTagline('');
       setNewPageDescription('');
       setCreatePageOpen(false);
-      onToast(`Official Page created for ${trimmedName}. Members can now follow it.`);
+      onToast(`Official School Page created for ${trimmedName}. Members can now follow it.`);
     } catch {
-      onToast('Network error creating Official Page.');
+      onToast('Network error creating Official School Page.');
     } finally {
       setSavingPage(false);
     }
@@ -1448,11 +1489,7 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
             className="flex items-start gap-3 text-left min-w-0 group"
           >
             <div className="w-10 h-10 rounded-2xl bg-[#0E1F3D] text-[#D4AF37] flex items-center justify-center shrink-0">
-              {post.pageType === 'company' || post.organizationType === 'Company' ? (
-                <Building2 className="w-5 h-5" />
-              ) : (
-                <GraduationCap className="w-5 h-5" />
-              )}
+              <GraduationCap className="w-5 h-5" />
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 flex-wrap">
@@ -1748,14 +1785,26 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
             <span>Real-Time School &amp; Opportunity Feed</span>
           </div>
           <h1 className="font-display text-xl sm:text-2xl font-bold text-white leading-tight">
-            Updates, Events &amp; Career Opportunities
+            Official Schools, Partnerships &amp; Rising Stars
           </h1>
           <p className="text-xs sm:text-sm text-slate-200 max-w-2xl">
-            Follow schools, university departments, and partner companies for instant before-it-starts event alerts, graduate hiring, student startups, and equipment grants.
+            Explore verified school pages, approved corporate partnerships, student talent, and alumni cohorts. Companies can send opportunity offers directly to school coordinators.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setSendOpportunitySchoolId(focusedPage?.id || null);
+              setSendOpportunityOpen(true);
+            }}
+            className="min-h-[44px] px-4 rounded-2xl bg-white text-[#0E1F3D] hover:bg-slate-100 font-bold text-xs inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+          >
+            <Building2 className="w-4 h-4 text-[#9A7814]" />
+            <span>Send Opportunity to Schools</span>
+          </button>
+
           <button
             type="button"
             onClick={() => {
@@ -1836,7 +1885,7 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
 
           {notifications.length === 0 ? (
             <p className="text-xs text-slate-600 py-2">
-              No followed-page alerts yet. Tap <strong>Follow</strong> on your school, university department, or a partner company to receive instant alerts whenever they publish.
+              No followed-page alerts yet. Tap <strong>Follow</strong> on any verified school or university department to receive instant alerts whenever they publish.
             </p>
           ) : (
             <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
@@ -1882,8 +1931,15 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
         </section>
       )}
 
-      {/* Primary Controls: Feed Mode Toggle + Search + Category & Opportunity Filters */}
+      {/* Primary Controls: Welcome Banner + Feed Mode Toggle + Search + Category & Opportunity Filters */}
       <section className="bg-white rounded-3xl border border-slate-200 p-3.5 sm:p-4 space-y-3 shadow-sm">
+        {/* Welcome Banner above Search Your Favorite School */}
+        <div className="rounded-2xl bg-[#F8FAFC] border border-[#D4AF37]/40 px-3.5 py-2.5 text-xs text-[#0E1F3D] leading-relaxed">
+          Welcome to SchoolStage — The Flag of the Student. Search and follow your favorite school,
+          college, or university to stay updated on verified brand partnerships, weekend student
+          jobs, sports scouting, and community opportunities.
+        </div>
+
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
           <div className="flex items-center gap-1.5 flex-wrap">
             {(
@@ -1912,16 +1968,17 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
             ))}
           </div>
 
-          <div className="relative sm:w-64">
+          <div className="relative sm:w-72">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="search"
+              aria-label="Search Your Favorite School"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder={
                 feedMode === 'rising-stars'
                   ? 'Search learners, schools, townships...'
-                  : 'Search schools, depts, grants...'
+                  : 'Search Your Favorite School...'
               }
               className="w-full min-h-[42px] pl-9 pr-3 rounded-xl border border-slate-200 bg-[#F8FAFC] text-xs text-[#0E1F3D] focus:border-[#0E1F3D] focus:bg-white focus:outline-none"
             />
@@ -1986,25 +2043,29 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
         ) : (
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5 pt-2 border-t border-slate-100">
             <div className="flex items-center gap-1.5 flex-wrap">
-              {(
-                [
-                  { id: 'all', label: 'All Categories' },
-                  { id: 'school', label: 'Schools' },
-                  { id: 'university_department', label: 'University / College Depts' },
-                  { id: 'company', label: 'Companies' },
-                ] as const
-              ).map((cat) => (
+              <button
+                type="button"
+                onClick={() => setCategoryFilter('all')}
+                className={`min-h-[36px] px-3 rounded-lg text-[11px] font-bold transition-colors whitespace-nowrap ${
+                  categoryFilter === 'all'
+                    ? 'bg-[#D4AF37] text-[#0E1F3D]'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                All Schools
+              </button>
+              {SCHOOL_INSTITUTION_CATEGORIES.map((cat) => (
                 <button
-                  key={cat.id}
+                  key={cat}
                   type="button"
-                  onClick={() => setCategoryFilter(cat.id)}
+                  onClick={() => setCategoryFilter(cat)}
                   className={`min-h-[36px] px-3 rounded-lg text-[11px] font-bold transition-colors whitespace-nowrap ${
-                    categoryFilter === cat.id
+                    categoryFilter === cat
                       ? 'bg-[#D4AF37] text-[#0E1F3D]'
                       : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                   }`}
                 >
-                  {cat.label}
+                  {cat}
                 </button>
               ))}
             </div>
@@ -2121,16 +2182,27 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
         </section>
       ) : feedMode === 'directory' && !focusedPage ? (
         <section className="space-y-3">
-          <div className="flex items-center justify-between px-1">
+          <div className="flex items-center justify-between px-1 flex-wrap gap-2">
             <h2 className="font-display font-bold text-base text-[#0E1F3D]">
-              Official Schools, University Departments &amp; Partner Companies ({filteredDirectoryPages.length})
+              Verified Official Schools &amp; University Departments ({filteredDirectoryPages.length})
             </h2>
+            <button
+              type="button"
+              onClick={() => {
+                setSendOpportunitySchoolId(null);
+                setSendOpportunityOpen(true);
+              }}
+              className="min-h-[38px] px-3.5 rounded-xl bg-[#0E1F3D] text-[#D4AF37] text-xs font-bold inline-flex items-center gap-1.5"
+            >
+              <Building2 className="w-3.5 h-3.5" />
+              <span>Companies: Send Opportunity to Schools</span>
+            </button>
           </div>
           {filteredDirectoryPages.length === 0 ? (
             <div className="bg-white rounded-3xl border border-slate-200 p-8 text-center space-y-3">
-              <Building2 className="w-8 h-8 text-[#D4AF37] mx-auto" />
+              <GraduationCap className="w-8 h-8 text-[#D4AF37] mx-auto" />
               <p className="font-display font-bold text-base text-[#0E1F3D]">
-                No matching Official Pages yet
+                No matching Official School Pages yet
               </p>
               <button
                 type="button"
@@ -2138,7 +2210,7 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
                 className="min-h-[44px] px-4 rounded-xl bg-[#0E1F3D] text-[#D4AF37] text-xs font-bold inline-flex items-center gap-1.5"
               >
                 <Plus className="w-4 h-4" />
-                <span>Create Official Page</span>
+                <span>Create Official School Page</span>
               </button>
             </div>
           ) : (
@@ -2149,177 +2221,63 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
         </section>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* Primary Live Feed Column (8 cols on desktop) */}
+          {/* Primary Live Feed OR Focused Official School Showcase (8 cols on desktop) */}
           <div className="lg:col-span-8 space-y-4">
-            {focusedPage && (
-              <div className="bg-white rounded-3xl border border-[#0E1F3D]/20 p-4 sm:p-5 space-y-3 shadow-sm">
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <button
-                    type="button"
-                    onClick={() => setFocusedPageId(null)}
-                    className="min-h-[38px] px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-bold text-[#0E1F3D] inline-flex items-center gap-1.5"
-                  >
-                    <ArrowLeft className="w-3.5 h-3.5" />
-                    <span>Back to Live Feed</span>
-                  </button>
-
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setComposerPageId(focusedPage.id);
-                        setComposerOpen(true);
-                      }}
-                      className="min-h-[38px] px-3.5 rounded-xl bg-[#D4AF37] text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5"
-                    >
-                      <Send className="w-3.5 h-3.5" />
-                      <span>Post to Page</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={followingPageId === focusedPage.id}
-                      onClick={(e) => handleToggleFollow(focusedPage, e)}
-                      className={`min-h-[38px] px-3.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 ${
-                        Boolean(focusedPage.followedByCurrentUser) ||
-                        followedPageIdSet.has(focusedPage.id)
-                          ? 'bg-emerald-50 border border-emerald-200 text-emerald-800'
-                          : 'bg-[#0E1F3D] text-[#D4AF37]'
-                      }`}
-                    >
-                      {Boolean(focusedPage.followedByCurrentUser) ||
-                      followedPageIdSet.has(focusedPage.id) ? (
-                        <>
-                          <Check className="w-3.5 h-3.5" />
-                          <span>Following</span>
-                        </>
-                      ) : (
-                        <>
-                          <UserPlus className="w-3.5 h-3.5" />
-                          <span>Follow Page</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-                </div>
-
-                <div>
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <h2 className="font-display font-bold text-lg text-[#0E1F3D]">
-                      {focusedPage.name}
-                    </h2>
-                    <CheckCircle2 className="w-4 h-4 text-[#D4AF37]" />
-                  </div>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    {[
-                      getPageTypeLabel(focusedPage),
-                      focusedPage.departmentName,
-                      focusedPage.location,
-                      `${focusedPage.followersCount.toLocaleString()} followers`,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </p>
-                  <p className="text-sm text-slate-700 mt-2">{focusedPage.description}</p>
-                </div>
-
-                {/* School Accountability Sub-Tabs: Announcements vs Our Rising Stars */}
-                {isFocusedSchoolPage && (
-                  <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2 flex-wrap">
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setFocusedSchoolSubTab('updates')}
-                        className={`min-h-[40px] px-3.5 rounded-xl text-xs font-bold transition-colors whitespace-nowrap ${
-                          focusedSchoolSubTab === 'updates'
-                            ? 'bg-[#0E1F3D] text-[#D4AF37]'
-                            : 'bg-[#F8FAFC] border border-slate-200 text-[#0E1F3D]'
-                        }`}
-                      >
-                        Updates &amp; Events ({filteredPosts.length})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setFocusedSchoolSubTab('rising-stars')}
-                        className={`min-h-[40px] px-3.5 rounded-xl text-xs font-bold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
-                          focusedSchoolSubTab === 'rising-stars'
-                            ? 'bg-[#0E1F3D] text-[#D4AF37]'
-                            : 'bg-[#F8FAFC] border border-slate-200 text-[#0E1F3D]'
-                        }`}
-                      >
-                        <Sparkles className="w-3.5 h-3.5" />
-                        <span>Our Rising Stars ({focusedSchoolStars.length})</span>
-                      </button>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setYoungStarDefaultSchool(focusedPage);
-                        setCreateYoungStarOpen(true);
-                      }}
-                      className="min-h-[40px] px-3.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 hover:bg-amber-100 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>Nominate Young Star</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {isFocusedSchoolPage && focusedSchoolSubTab === 'rising-stars' ? (
-              focusedSchoolStars.length === 0 ? (
-                <div className="bg-white rounded-3xl border border-slate-200 p-8 text-center space-y-3 shadow-sm">
-                  <Sparkles className="w-8 h-8 text-[#D4AF37] mx-auto" />
-                  <h3 className="font-display font-bold text-base text-[#0E1F3D]">
-                    No nominated Young Stars at {focusedPage?.name} yet
-                  </h3>
-                  <p className="text-xs sm:text-sm text-slate-600 max-w-md mx-auto">
-                    Parents, teachers, coaches, neighbors, alumni, or students can nominate a gifted learner from {focusedPage?.name} for official school verification.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setYoungStarDefaultSchool(focusedPage);
-                      setCreateYoungStarOpen(true);
-                    }}
-                    className="min-h-[44px] px-5 rounded-xl bg-[#0E1F3D] text-[#D4AF37] text-xs font-bold inline-flex items-center gap-1.5"
-                  >
-                    <Plus className="w-4 h-4" />
-                    <span>+ Create Young Star Page</span>
-                  </button>
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  {focusedSchoolStars.map((star) => (
-                    <YoungStarCard
-                      key={star.id}
-                      star={star}
-                      canVerifyAsSchool={canVerifyYoungStarAsSchool}
-                      busyAction={starBusyAction}
-                      onOpenSchoolPage={openSchoolRisingStars}
-                      onToggleChampion={handleToggleChampionYoungStar}
-                      onRequestSchoolVerification={handleRequestSchoolVerification}
-                      onVerifyBySchool={handleVerifyYoungStarBySchool}
-                      onEscalateToDoE={handleEscalateYoungStarToDoE}
-                      onSendSafeInquiry={handleSendSafeYoungStarInquiry}
-                      onShare={handleShareYoungStar}
-                    />
-                  ))}
-                </div>
-              )
+            {focusedPage ? (
+              <SchoolShowcasePanel
+                page={focusedPage}
+                currentUser={currentUser}
+                authSessionToken={authSessionToken}
+                cloudConnected={cloudConnected}
+                isFollowed={
+                  Boolean(focusedPage.followedByCurrentUser) ||
+                  followedPageIdSet.has(focusedPage.id)
+                }
+                followingBusy={followingPageId === focusedPage.id}
+                initialSubTab={focusedSchoolSubTab}
+                posts={filteredPosts}
+                youngStars={focusedSchoolStars}
+                directoryUsers={directoryUsers}
+                canVerifyYoungStarAsSchool={canVerifyYoungStarAsSchool}
+                starBusyAction={starBusyAction}
+                renderPostCard={renderPostCard}
+                onBack={() => setFocusedPageId(null)}
+                onToggleFollow={handleToggleFollow}
+                onOpenPostComposer={() => {
+                  setComposerPageId(focusedPage.id);
+                  setComposerOpen(true);
+                }}
+                onOpenSendOpportunity={(sid) => {
+                  setSendOpportunitySchoolId(sid);
+                  setSendOpportunityOpen(true);
+                }}
+                onNominateYoungStar={() => {
+                  setYoungStarDefaultSchool(focusedPage);
+                  setCreateYoungStarOpen(true);
+                }}
+                onToggleChampionYoungStar={handleToggleChampionYoungStar}
+                onRequestSchoolVerification={handleRequestSchoolVerification}
+                onVerifyBySchool={handleVerifyYoungStarBySchool}
+                onEscalateToDoE={handleEscalateYoungStarToDoE}
+                onSendSafeYoungStarInquiry={handleSendSafeYoungStarInquiry}
+                onShareYoungStar={handleShareYoungStar}
+                onOpenSchoolRisingStars={openSchoolRisingStars}
+                onMessageAlumni={onMessageAlumni}
+                onSchoolGroupUpdated={onSchoolGroupUpdated}
+                onToast={onToast}
+              />
             ) : filteredPosts.length === 0 ? (
               <div className="bg-white rounded-3xl border border-slate-200 p-8 text-center space-y-3 shadow-sm">
                 <BellRing className="w-8 h-8 text-[#D4AF37] mx-auto" />
                 <h2 className="font-display font-bold text-base text-[#0E1F3D]">
                   {feedMode === 'following'
-                    ? 'No updates from your followed pages yet'
+                    ? 'No updates from your followed schools yet'
                     : 'No matching announcements right now'}
                 </h2>
                 <p className="text-xs sm:text-sm text-slate-600 max-w-md mx-auto">
                   {feedMode === 'following'
-                    ? 'Follow schools, university departments, or partner companies in the directory to receive instant updates here.'
-                    : 'Try clearing your filters or publish a new school event, startup launch, or graduate opportunity.'}
+                    ? 'Follow verified schools or university departments in the directory to receive instant updates here.'
+                    : 'Try clearing your filters or publish a new school event, tournament, or partnership announcement.'}
                 </p>
                 <div className="flex items-center justify-center gap-2 flex-wrap pt-1">
                   {feedMode === 'following' && (
@@ -2378,7 +2336,7 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
                   Page Studio
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Create a Young Star Talent Page or an Official School / Dept / Company Page
+                  Create a Young Star Talent Page or an Official Verified School / Department Page
                 </p>
               </div>
               <button
@@ -2422,22 +2380,37 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
             </div>
 
             <form onSubmit={handleCreateOfficialPage} className="p-5 space-y-4">
+              <div className="rounded-2xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 flex items-start gap-2 text-xs font-semibold text-emerald-950 leading-relaxed">
+                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                <span>
+                  100% Free Forever for Schools &amp; Students — Connect your learners directly to
+                  verified brands, scouts, and community projects with full principal and parental
+                  consent control.
+                </span>
+              </div>
+
               <div>
                 <label className="block text-xs font-bold text-[#0E1F3D] mb-1.5">
-                  Or Create an Institutional Official Page
+                  Create an Official School Page
                 </label>
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-2 gap-2">
                   {(
                     [
-                      { id: 'school', label: 'School' },
+                      { id: 'school', label: 'School / College' },
                       { id: 'university_department', label: 'University Dept' },
-                      { id: 'company', label: 'Company' },
                     ] as const
                   ).map((opt) => (
                     <button
                       key={opt.id}
                       type="button"
-                      onClick={() => setNewPageCategory(opt.id)}
+                      onClick={() => {
+                        setNewPageCategory(opt.id);
+                        if (opt.id === 'university_department') {
+                          setNewPageInstitutionCategory('University');
+                        } else if (newPageInstitutionCategory === 'University') {
+                          setNewPageInstitutionCategory('High School');
+                        }
+                      }}
                       className={`min-h-[42px] px-2.5 rounded-xl text-xs font-bold border transition-colors ${
                         newPageCategory === opt.id
                           ? 'bg-[#0E1F3D] text-[#D4AF37] border-[#0E1F3D]'
@@ -2450,9 +2423,43 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
                 </div>
               </div>
 
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-[#0E1F3D] mb-1">
+                    Institution Category *
+                  </label>
+                  <select
+                    value={newPageInstitutionCategory}
+                    onChange={(e) =>
+                      setNewPageInstitutionCategory(e.target.value as SchoolInstitutionCategory)
+                    }
+                    className="w-full min-h-[44px] px-3 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-[#0E1F3D] focus:border-[#0E1F3D] focus:outline-none"
+                  >
+                    {SCHOOL_INSTITUTION_CATEGORIES.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-[#0E1F3D] mb-1">
+                    Country *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={newPageCountry}
+                    onChange={(e) => setNewPageCountry(e.target.value)}
+                    placeholder="e.g. South Africa"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm focus:border-[#0E1F3D] focus:outline-none"
+                  />
+                </div>
+              </div>
+
               <div>
                 <label className="block text-xs font-bold text-[#0E1F3D] mb-1">
-                  Page Name *
+                  School / Department Name *
                 </label>
                 <input
                   type="text"
@@ -2462,8 +2469,6 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
                   placeholder={
                     newPageCategory === 'university_department'
                       ? 'e.g. UCT Computer Science & Engineering'
-                      : newPageCategory === 'company'
-                      ? 'e.g. Mzansi Tech & Cloud Partners'
                       : 'e.g. Orlando High School'
                   }
                   className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm focus:border-[#0E1F3D] focus:outline-none"
@@ -2501,13 +2506,17 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
 
               <div>
                 <label className="block text-xs font-bold text-[#0E1F3D] mb-1">
-                  City / Campus Location
+                  Province / City *
                 </label>
                 <input
                   type="text"
-                  value={newPageLocation}
-                  onChange={(e) => setNewPageLocation(e.target.value)}
-                  placeholder="e.g. Soweto, Johannesburg"
+                  required
+                  value={newPageProvinceCity}
+                  onChange={(e) => {
+                    setNewPageProvinceCity(e.target.value);
+                    setNewPageLocation(e.target.value);
+                  }}
+                  placeholder="e.g. Gauteng · Soweto, Johannesburg"
                   className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm focus:border-[#0E1F3D] focus:outline-none"
                 />
               </div>
@@ -2796,6 +2805,22 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
         defaultUserSchoolName={currentUser.schoolName}
         saving={savingYoungStar}
         onSubmit={handleCreateYoungStar}
+        onToast={onToast}
+      />
+
+      {/* Lightweight Send Opportunity to Schools Modal (No Company Profile Created) */}
+      <SendOpportunityModal
+        isOpen={sendOpportunityOpen}
+        onClose={() => {
+          setSendOpportunityOpen(false);
+          setSendOpportunitySchoolId(null);
+        }}
+        schools={allPages}
+        preselectedSchoolId={sendOpportunitySchoolId}
+        cloudConnected={cloudConnected}
+        onSubmitted={() => {
+          void fetchPagesAndNotifications();
+        }}
         onToast={onToast}
       />
     </div>

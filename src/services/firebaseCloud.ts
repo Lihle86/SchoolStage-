@@ -1,4 +1,16 @@
-import { signInWithPopup, signOut, onAuthStateChanged, User } from 'firebase/auth';
+import {
+  browserLocalPersistence,
+  createUserWithEmailAndPassword,
+  deleteUser,
+  onAuthStateChanged,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  setPersistence,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  User,
+} from 'firebase/auth';
 import {
   addDoc,
   arrayUnion,
@@ -28,6 +40,7 @@ import {
   handleFirestoreError,
   isFirebaseConfigured,
   OperationType,
+  PUSH_WEBHOOK_URL,
   storage,
 } from '../firebase';
 import type {
@@ -44,7 +57,13 @@ import type {
   OfficialPagePost,
   OpportunityPostTag,
   OrganizationType,
+  OutreachApplicationStatus,
   PrivateChatThread,
+  SchoolInstitutionCategory,
+  SchoolAttendedEntry,
+  SchoolOutreachApplication,
+  SchoolPartnershipCard,
+  SchoolPartnershipInterest,
   StatusUpdate,
   TypingActivityStatus,
   UserProfile,
@@ -55,6 +74,7 @@ import type {
 } from '../types';
 import {
   DUPLICATE_PHONE_CHANGE_ERROR,
+  DUPLICATE_PHONE_SIGNUP_ERROR,
   normalizePhonePlus27,
   STRICT_SA_PHONE_REGEX,
 } from '../utils/phone';
@@ -140,9 +160,13 @@ function sanitizeAvatarKey(avatarKey?: string): string {
 }
 
 const VALID_EDU_LEVELS = new Set<EducationLevel>([
+  'Primary',
   'Primary School',
   'High School',
+  'Special Needs',
+  'TVET',
   'College',
+  'University',
   'University / Graduates',
 ]);
 
@@ -153,16 +177,223 @@ function normalizeEduLevel(val?: string): EducationLevel | '' {
   return '';
 }
 
+function normalizeSchoolToken(raw?: string): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().toLowerCase().replace(/['’.,]/g, '').replace(/\s+/g, ' ');
+}
+
 function sanitizeEducationHistory(list?: EducationEntry[]): EducationEntry[] {
   if (!Array.isArray(list)) return [];
   return list
-    .filter((e) => e && typeof e.schoolName === 'string' && e.schoolName.trim())
+    .filter((e) => e && typeof (e.schoolName || e.institutionName) === 'string' && (e.schoolName || e.institutionName || '').trim())
     .slice(0, 10)
-    .map((e) => ({
-      level: normalizeEduLevel(e.level) || 'High School',
-      schoolName: clampStr(e.schoolName, 120),
-      year: clampStr(e.year || '', 8),
-    }));
+    .map((e) => {
+      const schoolName = clampStr(e.schoolName || e.institutionName || '', 120);
+      const startYear = clampStr((e.startYear || '').replace(/\D/g, ''), 4);
+      const endYear = clampStr((e.endYear || '').replace(/\D/g, ''), 4);
+      const year = clampStr((e.year || '').replace(/\D/g, ''), 4) || endYear || startYear;
+      const entry: EducationEntry = {
+        level: normalizeEduLevel(e.level) || 'High School',
+        schoolName,
+        institutionName: schoolName,
+        institutionLower: normalizeSchoolToken(schoolName).slice(0, 120),
+        year,
+      };
+      if (startYear) entry.startYear = startYear;
+      if (endYear || year) entry.endYear = endYear || year;
+      return entry;
+    });
+}
+
+function sanitizeSchoolsAttended(
+  educationHistory: EducationEntry[],
+  rawSchools?: SchoolAttendedEntry[],
+  fallbackSchoolName?: string,
+  fallbackLevel?: EducationLevel | '',
+  fallbackYear?: string
+): SchoolAttendedEntry[] {
+  const source: Array<{
+    schoolName?: string;
+    schoolNameLower?: string;
+    institutionName?: string;
+    institutionLower?: string;
+    level?: EducationLevel;
+    startYear?: string;
+    endYear?: string;
+    year?: string;
+  }> =
+    Array.isArray(rawSchools) && rawSchools.length > 0
+      ? rawSchools
+      : educationHistory;
+  const out: SchoolAttendedEntry[] = [];
+  const seen = new Set<string>();
+  for (const item of source.slice(0, 10)) {
+    const cleanSchool = clampStr(item.schoolName || item.institutionName || '', 120);
+    if (!cleanSchool) continue;
+    const schoolNameLower = normalizeSchoolToken(
+      item.schoolNameLower || item.institutionLower || cleanSchool
+    ).slice(0, 120);
+    if (!schoolNameLower) continue;
+    const startYear = clampStr((item.startYear || '').replace(/\D/g, ''), 4);
+    const endYear = clampStr((item.endYear || item.year || '').replace(/\D/g, ''), 4);
+    const key = `${schoolNameLower}|${startYear}|${endYear}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      schoolName: cleanSchool,
+      schoolNameLower,
+      level: normalizeEduLevel(item.level) || 'High School',
+      startYear,
+      endYear,
+    });
+  }
+  if (out.length === 0 && fallbackSchoolName && fallbackSchoolName.trim()) {
+    const cleanSchool = clampStr(fallbackSchoolName, 120);
+    const schoolNameLower = normalizeSchoolToken(cleanSchool).slice(0, 120);
+    if (schoolNameLower) {
+      out.push({
+        schoolName: cleanSchool,
+        schoolNameLower,
+        level: normalizeEduLevel(fallbackLevel) || 'High School',
+        startYear: '',
+        endYear: clampStr((fallbackYear || '').replace(/\D/g, ''), 4),
+      });
+    }
+  }
+  return out.slice(0, 10);
+}
+
+function resolveNameParts(
+  rawName?: string,
+  rawFirstName?: string,
+  rawSurname?: string,
+  fallbackDisplay?: string | null
+) {
+  const explicitFirst = clampStr(rawFirstName, 60);
+  const explicitSurname = clampStr(rawSurname, 60);
+  const combinedFromParts = [explicitFirst, explicitSurname].filter(Boolean).join(' ').trim();
+  const fullName = clampStr(
+    rawName || combinedFromParts || fallbackDisplay || 'SchoolStage Member',
+    80
+  );
+  const parts = fullName.split(/\s+/).filter(Boolean);
+  const firstName = clampStr(explicitFirst || parts[0] || fullName, 60);
+  const surname = clampStr(
+    explicitSurname || (parts.length > 1 ? parts.slice(1).join(' ') : ''),
+    60
+  );
+  return {
+    fullName,
+    firstName,
+    surname,
+    searchName: fullName.toLowerCase().slice(0, 80),
+    searchFirstName: firstName.toLowerCase().slice(0, 60),
+    searchSurname: surname.toLowerCase().slice(0, 60),
+  };
+}
+
+function buildInstitutionLowers(
+  schoolName: string,
+  educationHistory: EducationEntry[]
+): string[] {
+  const set = new Set<string>();
+  const primaryNorm = normalizeSchoolToken(schoolName);
+  if (primaryNorm) set.add(primaryNorm.slice(0, 120));
+  for (const item of educationHistory) {
+    const norm = normalizeSchoolToken(item.institutionLower || item.schoolName);
+    if (norm) set.add(norm.slice(0, 120));
+  }
+  return Array.from(set).slice(0, 10);
+}
+
+function mapDocToCloudPublicProfile(
+  id: string,
+  data: Record<string, unknown>
+): CloudPublicProfile {
+  const firstRaw = typeof data.firstName === 'string' ? data.firstName.trim() : '';
+  const surRaw = typeof (data.surname ?? data.lastName) === 'string'
+    ? String(data.surname ?? data.lastName).trim()
+    : '';
+  const combinedParts = [firstRaw, surRaw].filter(Boolean).join(' ').trim();
+  const rawName = String(
+    data.fullName || data.displayName || data.name || combinedParts || 'SchoolStage Member'
+  );
+  const resolved = resolveNameParts(
+    rawName,
+    firstRaw || undefined,
+    surRaw || undefined,
+    typeof data.displayName === 'string' ? data.displayName : undefined
+  );
+  const eduHistory = sanitizeEducationHistory(data.educationHistory as EducationEntry[]);
+  const schoolName = data.schoolName ? String(data.schoolName) : undefined;
+  const schoolsAttended = sanitizeSchoolsAttended(
+    eduHistory,
+    data.schoolsAttended as SchoolAttendedEntry[],
+    schoolName,
+    typeof data.educationLevel === 'string' ? normalizeEduLevel(data.educationLevel) : '',
+    data.graduationYear ? String(data.graduationYear) : ''
+  );
+  const institutionLowers = Array.isArray(data.institutionLowers)
+    ? data.institutionLowers
+        .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        .map((s) => normalizeSchoolToken(s))
+    : Array.from(
+        new Set([
+          ...buildInstitutionLowers(schoolName || '', eduHistory),
+          ...schoolsAttended.map((s) => s.schoolNameLower),
+        ])
+      ).slice(0, 10);
+  const docUid = typeof data.uid === 'string' && data.uid.trim() ? data.uid.trim() : id;
+  const photoUrl =
+    typeof data.photoUrl === 'string' && data.photoUrl.trim()
+      ? data.photoUrl.trim()
+      : typeof data.photoURL === 'string' && data.photoURL.trim()
+      ? data.photoURL.trim()
+      : undefined;
+  const avatarKey = String(data.avatarKey || photoUrl || 'avatar-parent');
+  const rawPhone =
+    typeof (data.phoneNumber ?? data.normalizedPhone ?? data.phone) === 'string'
+      ? String(data.phoneNumber ?? data.normalizedPhone ?? data.phone).trim()
+      : '';
+
+  return {
+    id: docUid,
+    uid: docUid,
+    firebaseUid: docUid,
+    schoolStageId: String(data.schoolStageId || docUid),
+    name: resolved.fullName,
+    fullName: resolved.fullName,
+    displayName: typeof data.displayName === 'string' ? data.displayName : resolved.fullName,
+    firstName: resolved.firstName,
+    surname: resolved.surname,
+    lastName: typeof data.lastName === 'string' ? data.lastName : resolved.surname,
+    nameLower: String(data.nameLower || resolved.searchName),
+    searchName: String(data.searchName || data.nameLower || resolved.searchName),
+    searchFirstName: String(data.searchFirstName || resolved.searchFirstName),
+    searchSurname: String(data.searchSurname || resolved.searchSurname),
+    fullNameLowercase: String(
+      data.fullNameLowercase || resolved.searchName || resolved.fullName.toLowerCase()
+    ),
+    username: String(data.username || docUid.slice(0, 8)),
+    phone: rawPhone || undefined,
+    accountKind: data.accountKind === 'org' ? 'org' : 'public',
+    role: (data.role as DiscoveryUser['role']) || 'Public / Parent / Elder',
+    schoolName,
+    schoolLower: String(data.schoolLower || normalizeSchoolToken(schoolName || '')),
+    institutionLowers,
+    educationLevel: normalizeEduLevel(
+      typeof data.educationLevel === 'string' ? data.educationLevel : undefined
+    ) || undefined,
+    graduationYear: data.graduationYear ? String(data.graduationYear) : undefined,
+    educationHistory: eduHistory,
+    schoolsAttended,
+    avatarKey,
+    photoUrl,
+    isCloudUser: true,
+    isOnline: Boolean(data.isOnline),
+    lastSeen: String(data.lastSeen || 'Last seen recently'),
+    hideOnlineStatus: Boolean(data.hideOnlineStatus),
+  };
 }
 
 export function makeCloudThreadId(uid1: string, uid2: string): string {
@@ -250,12 +481,13 @@ export async function uploadVoiceNoteToFirebaseStorage(
     throw new Error('Recorded voice note is empty.');
   }
   const resolvedMime = mimeType || blob.type || 'audio/webm';
-  const ext = inferAudioExt(resolvedMime);
+  const cleanContentType = resolvedMime.split(';')[0].trim().toLowerCase() || 'audio/webm';
+  const ext = inferAudioExt(cleanContentType);
   const safeThreadId = sanitizeSafeId(threadId || uid, 'thread');
   const safeMessageId = sanitizeSafeId(messageId || `vn_${Date.now()}`, `vn_${Date.now()}`);
   const objectRef = ref(storage, `voiceNotes/${safeThreadId}/${safeMessageId}.${ext}`);
   await uploadBytes(objectRef, blob, {
-    contentType: resolvedMime,
+    contentType: cleanContentType,
   });
   return await getDownloadURL(objectRef);
 }
@@ -297,11 +529,12 @@ export interface CloudPhoneAvailabilityResult {
   normalizedPhone: string;
   takenByUid?: string;
   takenBySchoolStageId?: string;
+  error?: string;
 }
 
 /**
- * Checks Cloud Firestore (`registeredPhones/{normalizedPhone}` and `phone_lookup/{phoneHash}`)
- * to enforce one SchoolStage account per normalized E.164 phone number (+27XXXXXXXXX).
+ * Checks Cloud Firestore (`phoneRegistry/{normalizedPhone}`, `users` where `normalizedPhone === inputNormalizedPhone`,
+ * and verified `registeredPhones`/`phone_lookup`) to enforce one SchoolStage account per phone number.
  */
 export async function checkCloudPhoneAvailability(
   rawPhone: string,
@@ -313,43 +546,46 @@ export async function checkCloudPhoneAvailability(
     return { checked: false, available: false, normalizedPhone: '' };
   }
   const currentFbUser = auth.currentUser;
-  if (!isFirebaseConfigured || !currentFbUser?.emailVerified) {
-    return { checked: false, available: true, normalizedPhone };
-  }
-
   const matchesExcludedOwner = (ownerUid?: string, schoolStageId?: string): boolean => {
     if (excludeOwnerUid && ownerUid && ownerUid === excludeOwnerUid) return true;
     if (excludeSchoolStageId && schoolStageId && schoolStageId === excludeSchoolStageId) return true;
     return false;
   };
-
-  try {
-    const regRef = doc(db, 'registeredPhones', normalizedPhone);
-    const regSnap = await getDoc(regRef);
-    if (regSnap.exists()) {
-      const data = regSnap.data();
-      const ownerUid = typeof data.ownerUid === 'string' ? data.ownerUid : '';
-      const schoolStageId = typeof data.schoolStageId === 'string' ? data.schoolStageId : '';
-      if (!matchesExcludedOwner(ownerUid, schoolStageId)) {
-        return {
-          checked: true,
-          available: false,
-          normalizedPhone,
-          takenByUid: ownerUid || undefined,
-          takenBySchoolStageId: schoolStageId || undefined,
-        };
+  // 1. Instant lookup in lightweight phoneRegistry/{normalizedPhone} (works signed-out or signed-in)
+  if (isFirebaseConfigured) {
+    try {
+      const registrySnap = await getDoc(doc(db, 'phoneRegistry', normalizedPhone));
+      if (registrySnap.exists()) {
+        const data = registrySnap.data();
+        const ownerUid = typeof data.uid === 'string' ? data.uid : '';
+        if (!matchesExcludedOwner(ownerUid, ownerUid)) {
+          return {
+            checked: true,
+            available: false,
+            normalizedPhone,
+            takenByUid: ownerUid || undefined,
+            error: DUPLICATE_PHONE_SIGNUP_ERROR,
+          };
+        }
       }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, `phoneRegistry/${normalizedPhone}`);
     }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, `registeredPhones/${normalizedPhone}`);
   }
 
-  const phoneHash = await hashPhoneE164(normalizedPhone);
+  if (!isFirebaseConfigured || !currentFbUser) {
+    return { checked: isFirebaseConfigured, available: true, normalizedPhone };
+  }
+
+  // 2. Query 'users' collection directly where normalizedPhone or phoneNumber === inputNormalizedPhone
   try {
-    const lookupSnap = await getDoc(doc(db, 'phone_lookup', phoneHash));
-    if (lookupSnap.exists()) {
-      const data = lookupSnap.data();
-      const ownerUid = typeof data.uid === 'string' ? data.uid : '';
+    const [normSnap, phoneNumSnap] = await Promise.all([
+      getDocs(query(collection(db, 'users'), where('normalizedPhone', '==', normalizedPhone), limit(5))),
+      getDocs(query(collection(db, 'users'), where('phoneNumber', '==', normalizedPhone), limit(5))),
+    ]);
+    for (const userDoc of [...normSnap.docs, ...phoneNumSnap.docs]) {
+      const data = userDoc.data();
+      const ownerUid = typeof data.uid === 'string' && data.uid ? data.uid : userDoc.id;
       const schoolStageId = typeof data.schoolStageId === 'string' ? data.schoolStageId : '';
       if (!matchesExcludedOwner(ownerUid, schoolStageId)) {
         return {
@@ -358,14 +594,514 @@ export async function checkCloudPhoneAvailability(
           normalizedPhone,
           takenByUid: ownerUid || undefined,
           takenBySchoolStageId: schoolStageId || undefined,
+          error: DUPLICATE_PHONE_SIGNUP_ERROR,
         };
       }
     }
   } catch (error) {
-    handleFirestoreError(error, OperationType.GET, `phone_lookup/${phoneHash}`);
+    handleFirestoreError(error, OperationType.LIST, 'users');
+  }
+
+  // 3. Verified collections fallback (`registeredPhones` and `phone_lookup`)
+  if (currentFbUser.emailVerified) {
+    try {
+      const regRef = doc(db, 'registeredPhones', normalizedPhone);
+      const regSnap = await getDoc(regRef);
+      if (regSnap.exists()) {
+        const data = regSnap.data();
+        const ownerUid = typeof data.ownerUid === 'string' ? data.ownerUid : '';
+        const schoolStageId = typeof data.schoolStageId === 'string' ? data.schoolStageId : '';
+        if (!matchesExcludedOwner(ownerUid, schoolStageId)) {
+          return {
+            checked: true,
+            available: false,
+            normalizedPhone,
+            takenByUid: ownerUid || undefined,
+            takenBySchoolStageId: schoolStageId || undefined,
+            error: DUPLICATE_PHONE_SIGNUP_ERROR,
+          };
+        }
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, `registeredPhones/${normalizedPhone}`);
+    }
+
+    const phoneHash = await hashPhoneE164(normalizedPhone);
+    try {
+      const lookupSnap = await getDoc(doc(db, 'phone_lookup', phoneHash));
+      if (lookupSnap.exists()) {
+        const data = lookupSnap.data();
+        const ownerUid = typeof data.uid === 'string' ? data.uid : '';
+        const schoolStageId = typeof data.schoolStageId === 'string' ? data.schoolStageId : '';
+        if (!matchesExcludedOwner(ownerUid, schoolStageId)) {
+          return {
+            checked: true,
+            available: false,
+            normalizedPhone,
+            takenByUid: ownerUid || undefined,
+            takenBySchoolStageId: schoolStageId || undefined,
+            error: DUPLICATE_PHONE_SIGNUP_ERROR,
+          };
+        }
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, `phone_lookup/${phoneHash}`);
+    }
   }
 
   return { checked: true, available: true, normalizedPhone };
+}
+
+export function buildSyntheticPhoneAuthEmail(rawPhone: string): string {
+  const normalizedPhone = normalizePhonePlus27(rawPhone) || rawPhone.trim();
+  return `${normalizedPhone}@schoolstages.org`.toLowerCase();
+}
+
+export function formatFirebaseEmailAuthError(err: unknown): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  switch (code) {
+    case 'auth/email-already-in-use':
+      return DUPLICATE_PHONE_SIGNUP_ERROR;
+    case 'auth/invalid-email':
+      return 'Please enter a valid email address.';
+    case 'auth/weak-password':
+      return 'Password must be at least 6 characters.';
+    case 'auth/invalid-credential':
+    case 'auth/wrong-password':
+    case 'auth/user-not-found':
+      return 'Phone number / email or password did not match. Try again or tap "Forgot Password?".';
+    case 'auth/too-many-requests':
+      return 'Too many attempts. Please wait a moment and try again.';
+    case 'auth/network-request-failed':
+      return 'Network error. Please check your internet connection and try again.';
+    case 'auth/operation-not-allowed':
+      return 'Could not complete sign-in with cloud auth. Please try again.';
+    default: {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not complete sign-in. Please try again.';
+      return msg;
+    }
+  }
+}
+
+export interface CloudPhoneAuthLookup {
+  exists: boolean;
+  normalizedPhone: string;
+  uid?: string;
+  authEmail?: string;
+  recoveryEmail?: string;
+}
+
+export async function lookupCloudPhoneAuthRecord(
+  rawPhone: string
+): Promise<CloudPhoneAuthLookup> {
+  const normalizedPhone = normalizePhonePlus27(rawPhone) || rawPhone.trim();
+  if (!normalizedPhone || !isValidStrictE164(normalizedPhone)) {
+    return { exists: false, normalizedPhone: '' };
+  }
+
+  if (isFirebaseConfigured) {
+    try {
+      const snap = await getDoc(doc(db, 'phoneRegistry', normalizedPhone));
+      if (snap.exists()) {
+        const data = snap.data();
+        const uid = typeof data.uid === 'string' ? data.uid : undefined;
+        const recoveryEmail =
+          typeof data.recoveryEmail === 'string' ? data.recoveryEmail.trim().toLowerCase() : '';
+        const authEmail =
+          typeof data.authEmail === 'string' && data.authEmail.trim()
+            ? data.authEmail.trim().toLowerCase()
+            : recoveryEmail || buildSyntheticPhoneAuthEmail(normalizedPhone);
+        return {
+          exists: true,
+          normalizedPhone,
+          uid,
+          authEmail,
+          recoveryEmail: recoveryEmail && !recoveryEmail.endsWith('@schoolstages.org') ? recoveryEmail : '',
+        };
+      }
+    } catch {
+      // Fall back to server lookup below if needed
+    }
+
+    if (auth.currentUser) {
+      try {
+        const [normSnap, phoneNumSnap] = await Promise.all([
+          getDocs(query(collection(db, 'users'), where('normalizedPhone', '==', normalizedPhone), limit(3))),
+          getDocs(query(collection(db, 'users'), where('phoneNumber', '==', normalizedPhone), limit(3))),
+        ]);
+        const found = [...normSnap.docs, ...phoneNumSnap.docs][0];
+        if (found) {
+          const data = found.data();
+          const recoveryEmail =
+            typeof data.recoveryEmail === 'string' && data.recoveryEmail.trim()
+              ? data.recoveryEmail.trim().toLowerCase()
+              : typeof data.email === 'string' && !data.email.endsWith('@schoolstages.org')
+              ? data.email.trim().toLowerCase()
+              : '';
+          const authEmail =
+            typeof data.authEmail === 'string' && data.authEmail.trim()
+              ? data.authEmail.trim().toLowerCase()
+              : recoveryEmail || buildSyntheticPhoneAuthEmail(normalizedPhone);
+          return {
+            exists: true,
+            normalizedPhone,
+            uid: typeof data.uid === 'string' ? data.uid : found.id,
+            authEmail,
+            recoveryEmail,
+          };
+        }
+      } catch {
+        // ignore and try server fallback
+      }
+    }
+  }
+
+  try {
+    const res = await fetch(`/api/auth/lookup-phone?phone=${encodeURIComponent(normalizedPhone)}`);
+    if (res.ok) {
+      const data = (await res.json()) as {
+        registered?: boolean;
+        authEmail?: string;
+        recoveryEmail?: string;
+      };
+      if (data.registered) {
+        return {
+          exists: true,
+          normalizedPhone,
+          authEmail: data.authEmail || buildSyntheticPhoneAuthEmail(normalizedPhone),
+          recoveryEmail: data.recoveryEmail || '',
+        };
+      }
+    }
+  } catch {
+    // ignore offline errors
+  }
+
+  return { exists: false, normalizedPhone };
+}
+
+export async function registerCloudAccountWithPhoneAndPassword(input: {
+  firstName: string;
+  surname: string;
+  phone: string;
+  recoveryEmail?: string;
+  password: string;
+  schoolName: string;
+  educationLevel?: EducationLevel;
+  graduationYear?: string;
+  educationHistory?: EducationEntry[];
+}): Promise<
+  | {
+      ok: true;
+      user: User;
+      idToken: string;
+      normalizedPhone: string;
+      authEmail: string;
+      recoveryEmail: string;
+      verificationEmailSent: boolean;
+    }
+  | {
+      ok: false;
+      alreadyRegistered?: boolean;
+      errorCode?: string;
+      error: string;
+    }
+> {
+  if (!isFirebaseConfigured) {
+    return {
+      ok: false,
+      errorCode: 'not-configured',
+      error: 'Could not reach cloud sign-up.',
+    };
+  }
+  const normalizedPhone = normalizePhonePlus27(input.phone) || input.phone.trim();
+  if (!normalizedPhone || !isValidStrictE164(normalizedPhone)) {
+    return {
+      ok: false,
+      error: 'Please enter a valid South African phone number (e.g. 0821234567 -> +27821234567).',
+    };
+  }
+  const password = (input.password || '').trim();
+  if (password.length < 6) {
+    return { ok: false, error: 'Password must be at least 6 characters.' };
+  }
+
+  const recoveryEmail = (input.recoveryEmail || '').trim().toLowerCase();
+  const realRecoveryEmail =
+    recoveryEmail && !recoveryEmail.endsWith('@schoolstages.org') ? recoveryEmail : '';
+  const authEmail = realRecoveryEmail || buildSyntheticPhoneAuthEmail(normalizedPhone);
+
+  // 1. Pre-check phoneRegistry/{normalizedPhone} before creating Auth account
+  const existingPhone = await lookupCloudPhoneAuthRecord(normalizedPhone);
+  if (existingPhone.exists) {
+    return {
+      ok: false,
+      alreadyRegistered: true,
+      error: DUPLICATE_PHONE_SIGNUP_ERROR,
+    };
+  }
+
+  try {
+    await setPersistence(auth, browserLocalPersistence).catch(() => {});
+    const cred = await createUserWithEmailAndPassword(auth, authEmail, password);
+    const fbUser = cred.user;
+
+    // 2. Now signed in: double-check Firestore 'users' collection for any legacy duplicate phone number
+    try {
+      const [normSnap, phoneNumSnap] = await Promise.all([
+        getDocs(query(collection(db, 'users'), where('normalizedPhone', '==', normalizedPhone), limit(5))),
+        getDocs(query(collection(db, 'users'), where('phoneNumber', '==', normalizedPhone), limit(5))),
+      ]);
+      const conflictDoc = [...normSnap.docs, ...phoneNumSnap.docs].find((d) => {
+        const data = d.data();
+        const ownerUid = typeof data.uid === 'string' && data.uid ? data.uid : d.id;
+        return ownerUid !== fbUser.uid;
+      });
+      if (conflictDoc) {
+        await deleteUser(fbUser).catch(() => signOut(auth).catch(() => {}));
+        return {
+          ok: false,
+          alreadyRegistered: true,
+          error: DUPLICATE_PHONE_SIGNUP_ERROR,
+        };
+      }
+    } catch {
+      // Proceed safely if query fails transiently
+    }
+
+    let verificationEmailSent = false;
+    if (realRecoveryEmail) {
+      try {
+        await sendEmailVerification(fbUser);
+        verificationEmailSent = true;
+      } catch {
+        verificationEmailSent = false;
+      }
+    }
+
+    const idToken = await fbUser.getIdToken(true);
+    return {
+      ok: true,
+      user: fbUser,
+      idToken,
+      normalizedPhone,
+      authEmail,
+      recoveryEmail: realRecoveryEmail,
+      verificationEmailSent,
+    };
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    return {
+      ok: false,
+      alreadyRegistered: code === 'auth/email-already-in-use',
+      errorCode: code || 'unknown',
+      error: formatFirebaseEmailAuthError(err),
+    };
+  }
+}
+
+export async function signInCloudWithPhoneOrEmail(
+  identifier: string,
+  password: string
+): Promise<
+  | {
+      ok: true;
+      user: User;
+      idToken: string;
+      authEmail: string;
+      normalizedPhone: string;
+      profileData: Record<string, unknown> | null;
+    }
+  | {
+      ok: false;
+      errorCode?: string;
+      error: string;
+    }
+> {
+  if (!isFirebaseConfigured) {
+    return {
+      ok: false,
+      errorCode: 'not-configured',
+      error: 'Could not reach cloud sign-in.',
+    };
+  }
+  const cleanId = (identifier || '').trim();
+  const cleanPass = (password || '').trim();
+  if (!cleanId || !cleanPass) {
+    return { ok: false, error: 'Enter your phone number or email address and password.' };
+  }
+
+  let authEmail = '';
+  let normalizedPhone = '';
+  if (cleanId.includes('@')) {
+    authEmail = cleanId.toLowerCase();
+  } else {
+    normalizedPhone = normalizePhonePlus27(cleanId) || '';
+    if (!normalizedPhone || !isValidStrictE164(normalizedPhone)) {
+      return {
+        ok: false,
+        error: 'Enter a valid South African phone number (e.g. 0821234567) or email address.',
+      };
+    }
+    const lookup = await lookupCloudPhoneAuthRecord(normalizedPhone);
+    authEmail = lookup.authEmail || buildSyntheticPhoneAuthEmail(normalizedPhone);
+  }
+
+  try {
+    await setPersistence(auth, browserLocalPersistence).catch(() => {});
+    const cred = await signInWithEmailAndPassword(auth, authEmail, cleanPass);
+    const fbUser = cred.user;
+    const idToken = await fbUser.getIdToken(true);
+    let profileData: Record<string, unknown> | null = null;
+    try {
+      const userSnap = await getDoc(doc(db, 'users', fbUser.uid));
+      if (userSnap.exists()) {
+        profileData = userSnap.data() as Record<string, unknown>;
+        if (!normalizedPhone) {
+          const pRaw = String(
+            profileData.normalizedPhone || profileData.phoneNumber || profileData.phone || ''
+          );
+          normalizedPhone = normalizePhonePlus27(pRaw) || pRaw;
+        }
+      }
+    } catch {
+      // ignore read failure and hydrate from session
+    }
+    return {
+      ok: true,
+      user: fbUser,
+      idToken,
+      authEmail,
+      normalizedPhone,
+      profileData,
+    };
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    return {
+      ok: false,
+      errorCode: code || 'unknown',
+      error: formatFirebaseEmailAuthError(err),
+    };
+  }
+}
+
+export async function sendCloudFreePasswordReset(
+  identifier: string
+): Promise<{ ok: boolean; message: string; recoveryEmail?: string }> {
+  if (!isFirebaseConfigured) {
+    return { ok: false, message: 'Firebase Authentication is not configured on this app.' };
+  }
+  const cleanId = (identifier || '').trim();
+  if (!cleanId) {
+    return { ok: false, message: 'Enter your registered phone number or email address.' };
+  }
+
+  let targetEmail = '';
+  if (cleanId.includes('@')) {
+    targetEmail = cleanId.toLowerCase();
+  } else {
+    const normalizedPhone = normalizePhonePlus27(cleanId) || '';
+    if (!normalizedPhone || !isValidStrictE164(normalizedPhone)) {
+      return {
+        ok: false,
+        message: 'Enter a valid South African phone number (e.g. 0821234567) or email address.',
+      };
+    }
+    const lookup = await lookupCloudPhoneAuthRecord(normalizedPhone);
+    if (!lookup.exists) {
+      return {
+        ok: false,
+        message: 'No account was found for that phone number. Please check it or sign up.',
+      };
+    }
+    if (!lookup.recoveryEmail) {
+      return {
+        ok: false,
+        message:
+          'No recovery email is linked to this phone number yet. Add a recovery email in Profile Settings once logged in.',
+      };
+    }
+    targetEmail = lookup.recoveryEmail;
+  }
+
+  try {
+    await sendPasswordResetEmail(auth, targetEmail);
+    const [localPart, domain] = targetEmail.split('@');
+    const masked =
+      localPart && domain
+        ? `${localPart.slice(0, Math.min(2, localPart.length))}***@${domain}`
+        : targetEmail;
+    return {
+      ok: true,
+      recoveryEmail: targetEmail,
+      message: `Password reset link sent to ${masked}. Check your inbox (and spam folder).`,
+    };
+  } catch (err) {
+    return { ok: false, message: formatFirebaseEmailAuthError(err) };
+  }
+}
+
+export async function hashPinOrPasswordForCloud(pinOrPassword: string): Promise<string> {
+  const secret = (pinOrPassword || '').trim();
+  const encoder = new TextEncoder();
+  const saltBytes = crypto.getRandomValues(new Uint8Array(16));
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const derivedBits = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt: saltBytes,
+      iterations: 100000,
+      hash: 'SHA-256',
+    },
+    keyMaterial,
+    256
+  );
+  const toHex = (bytes: Uint8Array) =>
+    Array.from(bytes)
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  return `pbkdf2$100000$${toHex(saltBytes)}$${toHex(new Uint8Array(derivedBits))}`;
+}
+
+/**
+ * Stores a salted PBKDF2-SHA256 pinOrPasswordHash in the strictly owner-only
+ * `users/{uid}/security/credentials` subcollection so it is never readable by other users.
+ */
+export async function saveCloudSecurityPinHash(
+  firebaseUser: User,
+  pinOrPassword: string
+): Promise<void> {
+  if (!isFirebaseConfigured || !firebaseUser?.uid) return;
+  const trimmed = (pinOrPassword || '').trim();
+  if (trimmed.length < 4) return;
+  const uid = sanitizeSafeId(firebaseUser.uid);
+  const hash = await hashPinOrPasswordForCloud(trimmed);
+  try {
+    await setDoc(doc(db, 'users', uid, 'security', 'credentials'), {
+      pinOrPasswordHash: hash,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/security/credentials`);
+  }
 }
 
 /**
@@ -377,16 +1113,42 @@ export async function syncMemberProfileToCloud(
   profile: UserProfile,
   firebaseUser: User
 ): Promise<{ phoneConflict?: boolean }> {
-  if (!isFirebaseConfigured || !firebaseUser?.emailVerified) return {};
+  if (!isFirebaseConfigured || !firebaseUser) return {};
   const uid = sanitizeSafeId(firebaseUser.uid);
-  const name = clampStr(profile.name || firebaseUser.displayName || 'SchoolStage Member', 80);
-  const nameLower = name.toLowerCase().slice(0, 80);
+  const nameMeta = resolveNameParts(
+    profile.name || profile.fullName,
+    profile.firstName,
+    profile.surname,
+    firebaseUser.displayName
+  );
+  const name = nameMeta.fullName;
+  const nameLower = nameMeta.searchName;
   const username = clampStr(
     profile.username || name.toLowerCase().replace(/[^a-z0-9_]/g, '') || uid.slice(0, 12),
     60
   );
-  const schoolName = clampStr(profile.schoolName || profile.organizationName || '', 120);
-  const schoolLower = schoolName.toLowerCase().slice(0, 120);
+  const educationHistory = sanitizeEducationHistory(profile.educationHistory);
+  const primaryEdu = educationHistory[0];
+  const schoolName = clampStr(
+    profile.schoolName || profile.organizationName || primaryEdu?.schoolName || '',
+    120
+  );
+  const schoolLower = normalizeSchoolToken(schoolName).slice(0, 120);
+  const educationLevel = normalizeEduLevel(profile.educationLevel || primaryEdu?.level) || '';
+  const graduationYear = clampStr(profile.graduationYear || primaryEdu?.endYear || primaryEdu?.year || '', 8);
+  const schoolsAttended = sanitizeSchoolsAttended(
+    educationHistory,
+    profile.schoolsAttended,
+    schoolName,
+    educationLevel,
+    graduationYear
+  );
+  const institutionLowers = Array.from(
+    new Set([
+      ...buildInstitutionLowers(schoolName, educationHistory),
+      ...schoolsAttended.map((s) => s.schoolNameLower),
+    ])
+  ).slice(0, 10);
   const avatarKey = sanitizeAvatarKey(profile.avatarKey);
   const schoolStageId = sanitizeSafeId(profile.id || uid, uid);
   const accountKind = profile.accountKind === 'org' ? 'org' : 'public';
@@ -401,51 +1163,80 @@ export async function syncMemberProfileToCloud(
   const privatePath = `users/${uid}`;
   const privateRef = doc(db, 'users', uid);
 
+  const canWriteVerifiedCollections = Boolean(firebaseUser.emailVerified);
   let existingPublic = false;
-  try {
-    const snap = await getDoc(publicRef);
-    existingPublic = snap.exists();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, publicPath);
+  if (canWriteVerifiedCollections) {
+    try {
+      const snap = await getDoc(publicRef);
+      existingPublic = snap.exists();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, publicPath);
+    }
   }
 
   let existingPrivate = false;
   let previousPhone = '';
+  let existingPhoneVerified = false;
+  let existingPhoneNumber = '';
   try {
     const snap = await getDoc(privateRef);
     existingPrivate = snap.exists();
     if (snap.exists()) {
-      const prevRaw = snap.data()?.phone;
+      const prevData = snap.data();
+      const prevRaw = prevData?.phoneNumber || prevData?.normalizedPhone || prevData?.phone;
       if (typeof prevRaw === 'string') {
         previousPhone = normalizePhonePlus27(prevRaw) || prevRaw.trim();
       }
+      existingPhoneVerified = Boolean(prevData?.phoneVerified);
+      existingPhoneNumber =
+        typeof prevData?.phoneNumber === 'string' ? prevData.phoneNumber.trim() : '';
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, privatePath);
   }
 
-  const normalizedPhone = normalizePhonePlus27(profile.phone || '');
+  const normalizedPhone = normalizePhonePlus27(profile.phone || profile.normalizedPhone || '');
   const hasValidPhone = isValidStrictE164(normalizedPhone);
-  const emailVal = clampStr(profile.email || profile.verifiedOrgEmail || firebaseUser.email || '', 120);
-  const educationHistory = sanitizeEducationHistory(profile.educationHistory);
-  const primaryEdu = educationHistory[0];
-  const educationLevel = normalizeEduLevel(profile.educationLevel || primaryEdu?.level) || '';
-  const graduationYear = clampStr(profile.graduationYear || primaryEdu?.year || '', 8);
+  const rawRecoveryVal = clampStr(
+    profile.recoveryEmail ||
+      (profile.email && !profile.email.endsWith('@schoolstages.org') ? profile.email : '') ||
+      '',
+    160
+  ).toLowerCase();
+  const authEmailVal = clampStr(
+    profile.authEmail ||
+      firebaseUser.email ||
+      rawRecoveryVal ||
+      (hasValidPhone ? buildSyntheticPhoneAuthEmail(normalizedPhone) : ''),
+    160
+  ).toLowerCase();
+  const emailVal = clampStr(
+    rawRecoveryVal || profile.verifiedOrgEmail || authEmailVal || '',
+    120
+  );
 
   const batch = writeBatch(db);
 
-  if (!existingPublic) {
+  if (canWriteVerifiedCollections && !existingPublic) {
     batch.set(publicRef, {
       uid,
       schoolStageId,
       name,
+      fullName: nameMeta.fullName,
+      firstName: nameMeta.firstName,
+      surname: nameMeta.surname,
       nameLower,
+      searchName: nameMeta.searchName,
+      searchFirstName: nameMeta.searchFirstName,
+      searchSurname: nameMeta.searchSurname,
       username,
       schoolName,
       schoolLower,
+      institutionLowers,
       educationLevel,
       graduationYear,
       educationHistory,
+      schoolsAttended,
       avatarKey,
       role: cloudRole,
       accountKind,
@@ -456,136 +1247,307 @@ export async function syncMemberProfileToCloud(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-  } else {
+  } else if (canWriteVerifiedCollections) {
     batch.update(publicRef, {
       name,
+      fullName: nameMeta.fullName,
+      firstName: nameMeta.firstName,
+      surname: nameMeta.surname,
       nameLower,
+      searchName: nameMeta.searchName,
+      searchFirstName: nameMeta.searchFirstName,
+      searchSurname: nameMeta.searchSurname,
       username,
       schoolName,
       schoolLower,
+      institutionLowers,
       educationLevel,
       graduationYear,
       educationHistory,
+      schoolsAttended,
       avatarKey,
       updatedAt: serverTimestamp(),
     });
   }
 
   let phoneConflict = false;
+  let syncedPrivateUser = false;
 
   if (hasValidPhone) {
-    const phoneHash = await hashPhoneE164(normalizedPhone);
-    const lookupRef = doc(db, 'phone_lookup', phoneHash);
-    const regPhoneRef = doc(db, 'registeredPhones', normalizedPhone);
+    const phoneRegistryRef = doc(db, 'phoneRegistry', normalizedPhone);
+    let existingRegistryExists = false;
+    let existingRegistryOwnerUid = '';
+    try {
+      const regSnap = await getDoc(phoneRegistryRef);
+      existingRegistryExists = regSnap.exists();
+      if (regSnap.exists()) {
+        existingRegistryOwnerUid = String(regSnap.data()?.uid || '');
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, `phoneRegistry/${normalizedPhone}`);
+    }
+
+    let ownedByOtherInUsers = false;
+    try {
+      const usersSnap = await getDocs(
+        query(collection(db, 'users'), where('normalizedPhone', '==', normalizedPhone), limit(5))
+      );
+      for (const uDoc of usersSnap.docs) {
+        const uData = uDoc.data();
+        const uUid = typeof uData.uid === 'string' && uData.uid ? uData.uid : uDoc.id;
+        const uSsId = typeof uData.schoolStageId === 'string' ? uData.schoolStageId : '';
+        if (uUid !== uid && uSsId !== schoolStageId) {
+          ownedByOtherInUsers = true;
+          break;
+        }
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, 'users');
+    }
 
     let existingRegExists = false;
     let existingRegOwnerUid = '';
-    try {
-      const rSnap = await getDoc(regPhoneRef);
-      existingRegExists = rSnap.exists();
-      if (rSnap.exists()) {
-        existingRegOwnerUid = String(rSnap.data()?.ownerUid || '');
-      }
-    } catch (error) {
-      handleFirestoreError(error, OperationType.GET, `registeredPhones/${normalizedPhone}`);
-    }
-
     let existingLookupExists = false;
     let existingLookupOwnerUid = '';
-    try {
-      const lSnap = await getDoc(lookupRef);
-      existingLookupExists = lSnap.exists();
-      if (lSnap.exists()) {
-        existingLookupOwnerUid = String(lSnap.data()?.uid || '');
+    const phoneHash = canWriteVerifiedCollections ? await hashPhoneE164(normalizedPhone) : '';
+    const lookupRef = phoneHash ? doc(db, 'phone_lookup', phoneHash) : null;
+    const regPhoneRef = canWriteVerifiedCollections ? doc(db, 'registeredPhones', normalizedPhone) : null;
+
+    if (canWriteVerifiedCollections && regPhoneRef && lookupRef) {
+      try {
+        const rSnap = await getDoc(regPhoneRef);
+        existingRegExists = rSnap.exists();
+        if (rSnap.exists()) {
+          existingRegOwnerUid = String(rSnap.data()?.ownerUid || '');
+        }
+      } catch (error) {
+        handleFirestoreError(error, OperationType.GET, `registeredPhones/${normalizedPhone}`);
       }
-    } catch (error) {
-      handleFirestoreError(error, OperationType.GET, `phone_lookup/${phoneHash}`);
+
+      try {
+        const lSnap = await getDoc(lookupRef);
+        existingLookupExists = lSnap.exists();
+        if (lSnap.exists()) {
+          existingLookupOwnerUid = String(lSnap.data()?.uid || '');
+        }
+      } catch (error) {
+        handleFirestoreError(error, OperationType.GET, `phone_lookup/${phoneHash}`);
+      }
     }
 
+    const ownedByOtherInRegistry = existingRegistryExists && existingRegistryOwnerUid !== uid;
     const ownedByOtherInReg = existingRegExists && existingRegOwnerUid !== uid;
     const ownedByOtherInLookup = existingLookupExists && existingLookupOwnerUid !== uid;
 
-    if (ownedByOtherInReg || ownedByOtherInLookup) {
+    if (ownedByOtherInRegistry || ownedByOtherInUsers || ownedByOtherInReg || ownedByOtherInLookup) {
       phoneConflict = true;
     } else {
+      syncedPrivateUser = true;
+      const fbVerifiedPhone = normalizePhonePlus27(firebaseUser.phoneNumber || '') || '';
+      const isPhoneVerifiedForDoc =
+        Boolean(fbVerifiedPhone && fbVerifiedPhone === normalizedPhone) ||
+        Boolean(existingPhoneVerified && existingPhoneNumber === normalizedPhone);
       if (!existingPrivate) {
+        let initialFcmTokens: string[] = [];
+        if (typeof window !== 'undefined') {
+          try {
+            const cachedToken = (window.localStorage.getItem('schoolstage_fcm_token_v1') || '').trim();
+            if (cachedToken.length >= 20 && cachedToken.length <= 512) {
+              initialFcmTokens = [cachedToken];
+            }
+          } catch {
+            // ignore storage errors
+          }
+        }
         batch.set(privateRef, {
           uid,
           schoolStageId,
           name,
+          fullName: nameMeta.fullName,
+          displayName: nameMeta.fullName,
+          firstName: nameMeta.firstName,
+          surname: nameMeta.surname,
+          lastName: nameMeta.surname,
+          searchName: nameMeta.searchName,
+          searchFirstName: nameMeta.searchFirstName,
+          searchSurname: nameMeta.searchSurname,
+          fullNameLowercase: nameMeta.searchName.slice(0, 120),
           phone: normalizedPhone,
+          normalizedPhone,
+          phoneNumber: normalizedPhone,
+          phoneVerified: isPhoneVerifiedForDoc,
           email: emailVal,
+          authEmail: authEmailVal,
+          recoveryEmail: rawRecoveryVal,
           schoolName,
           educationLevel,
           graduationYear,
           educationHistory,
+          schoolsAttended,
+          avatarKey,
+          ...(initialFcmTokens.length > 0 ? { fcmTokens: initialFcmTokens } : {}),
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
       } else {
         batch.update(privateRef, {
           name,
+          fullName: nameMeta.fullName,
+          displayName: nameMeta.fullName,
+          firstName: nameMeta.firstName,
+          surname: nameMeta.surname,
+          lastName: nameMeta.surname,
+          searchName: nameMeta.searchName,
+          searchFirstName: nameMeta.searchFirstName,
+          searchSurname: nameMeta.searchSurname,
+          fullNameLowercase: nameMeta.searchName.slice(0, 120),
           phone: normalizedPhone,
+          normalizedPhone,
+          phoneNumber: normalizedPhone,
+          phoneVerified: isPhoneVerifiedForDoc,
           email: emailVal,
+          authEmail: authEmailVal,
+          recoveryEmail: rawRecoveryVal,
           schoolName,
           educationLevel,
           graduationYear,
           educationHistory,
+          schoolsAttended,
+          avatarKey,
           updatedAt: serverTimestamp(),
         });
       }
 
-      // Release old phone claim and lookup index atomically if the user changed numbers
+      // Release old phoneRegistry and verified claims atomically if the user changed numbers
       if (previousPhone && previousPhone !== normalizedPhone && isValidStrictE164(previousPhone)) {
-        const oldRegRef = doc(db, 'registeredPhones', previousPhone);
+        const oldRegistryRef = doc(db, 'phoneRegistry', previousPhone);
         try {
-          const oldRegSnap = await getDoc(oldRegRef);
-          if (oldRegSnap.exists() && String(oldRegSnap.data()?.ownerUid || '') === uid) {
-            batch.delete(oldRegRef);
+          const oldRegistrySnap = await getDoc(oldRegistryRef);
+          if (oldRegistrySnap.exists() && String(oldRegistrySnap.data()?.uid || '') === uid) {
+            batch.delete(oldRegistryRef);
           }
         } catch {
-          // Ignore transient check failure for old claim
+          // Ignore transient check failure for old phoneRegistry claim
         }
-        const oldPhoneHash = await hashPhoneE164(previousPhone);
-        const oldLookupRef = doc(db, 'phone_lookup', oldPhoneHash);
-        try {
-          const oldLookupSnap = await getDoc(oldLookupRef);
-          if (oldLookupSnap.exists() && String(oldLookupSnap.data()?.uid || '') === uid) {
-            batch.delete(oldLookupRef);
+        if (canWriteVerifiedCollections) {
+          const oldRegRef = doc(db, 'registeredPhones', previousPhone);
+          try {
+            const oldRegSnap = await getDoc(oldRegRef);
+            if (oldRegSnap.exists() && String(oldRegSnap.data()?.ownerUid || '') === uid) {
+              batch.delete(oldRegRef);
+            }
+          } catch {
+            // Ignore transient check failure for old claim
           }
-        } catch {
-          // Ignore transient check failure for old lookup
+          const oldPhoneHash = await hashPhoneE164(previousPhone);
+          const oldLookupRef = doc(db, 'phone_lookup', oldPhoneHash);
+          try {
+            const oldLookupSnap = await getDoc(oldLookupRef);
+            if (oldLookupSnap.exists() && String(oldLookupSnap.data()?.uid || '') === uid) {
+              batch.delete(oldLookupRef);
+            }
+          } catch {
+            // Ignore transient check failure for old lookup
+          }
         }
       }
 
-      if (!existingRegExists) {
-        batch.set(regPhoneRef, {
-          ownerUid: uid,
-          schoolStageId,
-          claimed: true,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      if (!existingLookupExists) {
-        batch.set(lookupRef, {
+      if (!existingRegistryExists) {
+        batch.set(phoneRegistryRef, {
           uid,
-          schoolStageId,
-          name,
-          schoolName,
-          avatarKey,
+          authEmail: authEmailVal,
+          recoveryEmail: rawRecoveryVal,
           createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
         });
-      } else {
-        batch.update(lookupRef, {
-          name,
-          schoolName,
-          avatarKey,
-          updatedAt: serverTimestamp(),
+      } else if (existingRegistryOwnerUid === uid) {
+        batch.update(phoneRegistryRef, {
+          authEmail: authEmailVal,
+          recoveryEmail: rawRecoveryVal,
         });
       }
+
+      if (canWriteVerifiedCollections && regPhoneRef && lookupRef) {
+        if (!existingRegExists) {
+          batch.set(regPhoneRef, {
+            ownerUid: uid,
+            schoolStageId,
+            claimed: true,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        if (!existingLookupExists) {
+          batch.set(lookupRef, {
+            uid,
+            schoolStageId,
+            name,
+            schoolName,
+            avatarKey,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.update(lookupRef, {
+            name,
+            schoolName,
+            avatarKey,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+    }
+  }
+
+  // Always ensure the user exists in the `users` collection even before a phone number is added (or if phone conflicted, leave phone empty/unchanged)
+  if (!syncedPrivateUser) {
+    if (!existingPrivate) {
+      batch.set(privateRef, {
+        uid,
+        schoolStageId,
+        name,
+        fullName: nameMeta.fullName,
+        displayName: nameMeta.fullName,
+        firstName: nameMeta.firstName,
+        surname: nameMeta.surname,
+        lastName: nameMeta.surname,
+        searchName: nameMeta.searchName,
+        searchFirstName: nameMeta.searchFirstName,
+        searchSurname: nameMeta.searchSurname,
+        phone: '',
+        normalizedPhone: '',
+        phoneNumber: '',
+        phoneVerified: false,
+        email: emailVal,
+        schoolName,
+        educationLevel,
+        graduationYear,
+        educationHistory,
+        schoolsAttended,
+        avatarKey,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.update(privateRef, {
+        name,
+        fullName: nameMeta.fullName,
+        displayName: nameMeta.fullName,
+        firstName: nameMeta.firstName,
+        surname: nameMeta.surname,
+        lastName: nameMeta.surname,
+        searchName: nameMeta.searchName,
+        searchFirstName: nameMeta.searchFirstName,
+        searchSurname: nameMeta.searchSurname,
+        email: emailVal,
+        schoolName,
+        educationLevel,
+        graduationYear,
+        educationHistory,
+        schoolsAttended,
+        avatarKey,
+        updatedAt: serverTimestamp(),
+      });
     }
   }
 
@@ -599,8 +1561,8 @@ export async function syncMemberProfileToCloud(
 }
 
 /**
- * Validates uniqueness in Cloud Firestore and atomically transfers the member's
- * registered phone number claim and phone lookup index when editing phone in Profile Settings.
+ * Validates uniqueness in Cloud Firestore (`phoneRegistry` & `users`) and atomically transfers the member's
+ * registered phone number claim and lookup index when editing phone in Profile Settings.
  */
 export async function updateCloudMemberPhoneNumber(
   newRawPhone: string,
@@ -614,7 +1576,7 @@ export async function updateCloudMemberPhoneNumber(
       error: 'Enter a valid phone number in +27XXXXXXXXX format (no leading 0).',
     };
   }
-  if (!isFirebaseConfigured || !firebaseUser?.emailVerified) {
+  if (!isFirebaseConfigured || !firebaseUser) {
     return { ok: true, normalizedPhone };
   }
 
@@ -629,7 +1591,7 @@ export async function updateCloudMemberPhoneNumber(
     };
   }
 
-  const syncRes = await syncMemberProfileToCloud({ ...profile, phone: normalizedPhone }, firebaseUser);
+  const syncRes = await syncMemberProfileToCloud({ ...profile, phone: normalizedPhone, normalizedPhone }, firebaseUser);
   if (syncRes.phoneConflict) {
     return {
       ok: false,
@@ -664,78 +1626,461 @@ export async function updateCloudPresence(
   }
 }
 
-export async function fetchCloudDirectoryProfiles(
-  maxCount = 60
-): Promise<CloudPublicProfile[]> {
-  const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified) return [];
-  const path = 'public_profiles';
+export interface DirectCloudUsersResult {
+  users: CloudPublicProfile[];
+  permissionError: boolean;
+  errorMessage: string | null;
+}
+
+function isFirestorePermissionError(err: unknown): boolean {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return (
+    code === 'permission-denied' ||
+    msg.toLowerCase().includes('permission-denied') ||
+    msg.toLowerCase().includes('missing or insufficient permissions')
+  );
+}
+
+/**
+ * Fetches all registered user documents directly from Firestore `users` (and `public_profiles`)
+ * without strict `.where()` filters so newly registered accounts on any phone always appear.
+ */
+export async function fetchAllCloudUsersDirect(): Promise<DirectCloudUsersResult> {
+  if (!isFirebaseConfigured || !auth.currentUser) {
+    return { users: [], permissionError: false, errorMessage: null };
+  }
+  const myUid = auth.currentUser.uid;
+  const merged = new Map<string, CloudPublicProfile>();
+  let permissionError = false;
+  let errorMessage: string | null = null;
+
   try {
-    const q = query(
-      collection(db, path),
-      where('visibility', '==', 'directory'),
-      limit(Math.min(maxCount, 100))
+    const usersSnap = await getDocs(collection(db, 'users'));
+    usersSnap.docs.forEach((d) => {
+      const mapped = mapDocToCloudPublicProfile(d.id, d.data());
+      if (mapped.uid !== myUid && mapped.id !== myUid) {
+        merged.set(mapped.id, mapped);
+      }
+    });
+  } catch (err) {
+    if (isFirestorePermissionError(err)) {
+      permissionError = true;
+      errorMessage = 'Database permission error: check Firestore rules for users collection';
+    }
+  }
+
+  try {
+    const publicSnap = await getDocs(collection(db, 'public_profiles'));
+    publicSnap.docs.forEach((d) => {
+      const mapped = mapDocToCloudPublicProfile(d.id, d.data());
+      if (mapped.uid !== myUid && mapped.id !== myUid && !merged.has(mapped.id)) {
+        merged.set(mapped.id, mapped);
+      }
+    });
+  } catch {
+    // non-fatal if users already returned
+  }
+
+  return {
+    users: Array.from(merged.values()),
+    permissionError,
+    errorMessage,
+  };
+}
+
+export function subscribeAllCloudUsersDirect(
+  onUsers: (users: CloudPublicProfile[]) => void,
+  onPermissionError?: (message: string | null) => void
+): Unsubscribe {
+  const user = auth.currentUser;
+  if (!isFirebaseConfigured || !user) {
+    onPermissionError?.(null);
+    return () => {};
+  }
+  const myUid = user.uid;
+  try {
+    return onSnapshot(
+      collection(db, 'users'),
+      (snapshot) => {
+        onPermissionError?.(null);
+        const list: CloudPublicProfile[] = [];
+        snapshot.docs.forEach((d) => {
+          const mapped = mapDocToCloudPublicProfile(d.id, d.data());
+          if (mapped.uid !== myUid && mapped.id !== myUid) {
+            list.push(mapped);
+          }
+        });
+        onUsers(list);
+      },
+      (err) => {
+        if (isFirestorePermissionError(err)) {
+          onPermissionError?.(
+            'Database permission error: check Firestore rules for users collection'
+          );
+        }
+      }
     );
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        id: d.id,
-        firebaseUid: d.id,
-        schoolStageId: String(data.schoolStageId || d.id),
-        name: String(data.name || 'SchoolStage Member'),
-        nameLower: String(data.nameLower || ''),
-        username: String(data.username || d.id.slice(0, 8)),
-        accountKind: data.accountKind === 'org' ? 'org' : 'public',
-        role: (data.role as DiscoveryUser['role']) || 'Public / Parent / Elder',
-        schoolName: data.schoolName ? String(data.schoolName) : undefined,
-        educationLevel: normalizeEduLevel(data.educationLevel) || undefined,
-        graduationYear: data.graduationYear ? String(data.graduationYear) : undefined,
-        educationHistory: sanitizeEducationHistory(data.educationHistory as EducationEntry[]),
-        schoolLower: String(data.schoolLower || ''),
-        avatarKey: String(data.avatarKey || 'avatar-parent'),
-        isOnline: Boolean(data.isOnline),
-        lastSeen: String(data.lastSeen || 'Online'),
-        hideOnlineStatus: Boolean(data.hideOnlineStatus),
-      };
+  } catch (err) {
+    if (isFirestorePermissionError(err)) {
+      onPermissionError?.(
+        'Database permission error: check Firestore rules for users collection'
+      );
+    }
+    return () => {};
+  }
+}
+
+export async function fetchCloudDirectoryProfiles(
+  _maxCount = 60
+): Promise<CloudPublicProfile[]> {
+  if (!isFirebaseConfigured || !auth.currentUser) return [];
+  const merged = new Map<string, CloudPublicProfile>();
+  try {
+    const usersSnap = await getDocs(collection(db, 'users'));
+    usersSnap.docs.forEach((d) => {
+      const mapped = mapDocToCloudPublicProfile(d.id, d.data());
+      merged.set(mapped.id, mapped);
+    });
+  } catch {
+    // ignore and also read public_profiles
+  }
+  try {
+    const snap = await getDocs(collection(db, 'public_profiles'));
+    snap.docs.forEach((d) => {
+      const mapped = mapDocToCloudPublicProfile(d.id, d.data());
+      if (!merged.has(mapped.id)) {
+        merged.set(mapped.id, mapped);
+      }
     });
   } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
+    if (merged.size === 0) {
+      handleFirestoreError(error, OperationType.LIST, 'public_profiles');
+    }
   }
+  return Array.from(merged.values());
+}
+
+export interface CloudOwnAccountProfile {
+  uid: string;
+  schoolStageId: string;
+  name: string;
+  fullName: string;
+  firstName: string;
+  surname: string;
+  searchName: string;
+  searchFirstName: string;
+  searchSurname: string;
+  username?: string;
+  phone?: string;
+  normalizedPhone?: string;
+  phoneNumber?: string;
+  phoneVerified?: boolean;
+  email?: string;
+  schoolName?: string;
+  educationLevel?: EducationLevel;
+  graduationYear?: string;
+  educationHistory?: EducationEntry[];
+  schoolsAttended?: SchoolAttendedEntry[];
+  avatarKey?: string;
+  role?: UserProfile['role'];
+  accountKind?: 'public' | 'org';
+}
+
+export async function fetchCloudOwnAccountProfile(
+  firebaseUser?: User | null
+): Promise<CloudOwnAccountProfile | null> {
+  const user = firebaseUser || auth.currentUser;
+  if (!isFirebaseConfigured || !user?.emailVerified) return null;
+  const uid = sanitizeSafeId(user.uid);
+  try {
+    const [privateSnap, publicSnap] = await Promise.all([
+      getDoc(doc(db, 'users', uid)).catch(() => null),
+      getDoc(doc(db, 'public_profiles', uid)).catch(() => null),
+    ]);
+    const priv = privateSnap?.exists() ? privateSnap.data() : null;
+    const pub = publicSnap?.exists() ? publicSnap.data() : null;
+    if (!priv && !pub) return null;
+
+    const resolvedName = resolveNameParts(
+      String(priv?.fullName || priv?.name || pub?.fullName || pub?.name || user.displayName || 'SchoolStage Member'),
+      typeof (priv?.firstName ?? pub?.firstName) === 'string'
+        ? String(priv?.firstName ?? pub?.firstName)
+        : undefined,
+      typeof (priv?.surname ?? pub?.surname) === 'string'
+        ? String(priv?.surname ?? pub?.surname)
+        : undefined,
+      user.displayName
+    );
+    const rawPhone =
+      typeof (priv?.phoneNumber ?? priv?.normalizedPhone ?? priv?.phone) === 'string'
+        ? String(priv?.phoneNumber ?? priv?.normalizedPhone ?? priv?.phone)
+        : '';
+    const normalizedPhone = normalizePhonePlus27(rawPhone) || rawPhone || undefined;
+    const resolvedSchoolName = priv?.schoolName
+      ? String(priv.schoolName)
+      : pub?.schoolName
+      ? String(pub.schoolName)
+      : undefined;
+    const resolvedHistory = sanitizeEducationHistory(
+      (priv?.educationHistory || pub?.educationHistory) as EducationEntry[]
+    );
+    const resolvedLevel =
+      normalizeEduLevel((priv?.educationLevel || pub?.educationLevel) as string) || undefined;
+    const resolvedGradYear =
+      (priv?.graduationYear || pub?.graduationYear)
+        ? String(priv?.graduationYear || pub?.graduationYear)
+        : undefined;
+    const resolvedSchoolsAttended = sanitizeSchoolsAttended(
+      resolvedHistory,
+      (priv?.schoolsAttended || pub?.schoolsAttended) as SchoolAttendedEntry[],
+      resolvedSchoolName,
+      resolvedLevel,
+      resolvedGradYear
+    );
+
+    // Silent background migration for existing users missing searchName/searchFirstName/searchSurname/normalizedPhone/schoolsAttended/institutionLowers
+    const needsPublicMigration =
+      Boolean(pub) &&
+      (!pub?.searchName ||
+        !pub?.searchFirstName ||
+        !('searchSurname' in (pub || {})) ||
+        !pub?.fullName ||
+        !pub?.firstName ||
+        !('surname' in (pub || {})) ||
+        !Array.isArray(pub?.institutionLowers) ||
+        !Array.isArray(pub?.schoolsAttended));
+    const needsPrivateMigration =
+      Boolean(priv) &&
+      (!priv?.searchName ||
+        !priv?.searchFirstName ||
+        !('searchSurname' in (priv || {})) ||
+        !priv?.fullName ||
+        !priv?.firstName ||
+        !('surname' in (priv || {})) ||
+        !Array.isArray(priv?.schoolsAttended) ||
+        (Boolean(normalizedPhone) && !priv?.normalizedPhone));
+
+    if (needsPublicMigration || needsPrivateMigration) {
+      const migrateBatch = writeBatch(db);
+      if (needsPublicMigration && publicSnap?.exists()) {
+        migrateBatch.update(doc(db, 'public_profiles', uid), {
+          name: resolvedName.fullName,
+          fullName: resolvedName.fullName,
+          firstName: resolvedName.firstName,
+          surname: resolvedName.surname,
+          nameLower: resolvedName.searchName,
+          searchName: resolvedName.searchName,
+          searchFirstName: resolvedName.searchFirstName,
+          searchSurname: resolvedName.searchSurname,
+          institutionLowers: Array.from(
+            new Set([
+              ...buildInstitutionLowers(resolvedSchoolName || '', resolvedHistory),
+              ...resolvedSchoolsAttended.map((s) => s.schoolNameLower),
+            ])
+          ).slice(0, 10),
+          educationHistory: resolvedHistory,
+          schoolsAttended: resolvedSchoolsAttended,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (needsPrivateMigration && privateSnap?.exists()) {
+        const privPatch: Record<string, unknown> = {
+          name: resolvedName.fullName,
+          fullName: resolvedName.fullName,
+          firstName: resolvedName.firstName,
+          surname: resolvedName.surname,
+          searchName: resolvedName.searchName,
+          searchFirstName: resolvedName.searchFirstName,
+          searchSurname: resolvedName.searchSurname,
+          educationHistory: resolvedHistory,
+          schoolsAttended: resolvedSchoolsAttended,
+          updatedAt: serverTimestamp(),
+        };
+        if (normalizedPhone && isValidStrictE164(normalizedPhone)) {
+          privPatch.normalizedPhone = normalizedPhone;
+        }
+        migrateBatch.update(doc(db, 'users', uid), privPatch);
+      }
+      void migrateBatch.commit().catch(() => {});
+    }
+
+    return {
+      uid,
+      schoolStageId: String(priv?.schoolStageId || pub?.schoolStageId || uid),
+      name: resolvedName.fullName,
+      fullName: resolvedName.fullName,
+      firstName: resolvedName.firstName,
+      surname: resolvedName.surname,
+      searchName: resolvedName.searchName,
+      searchFirstName: resolvedName.searchFirstName,
+      searchSurname: resolvedName.searchSurname,
+      username: pub?.username ? String(pub.username) : undefined,
+      phone: normalizedPhone,
+      normalizedPhone,
+      phoneNumber: normalizedPhone,
+      phoneVerified: Boolean(priv?.phoneVerified),
+      email: priv?.email ? String(priv.email) : user.email || undefined,
+      schoolName: resolvedSchoolName,
+      educationLevel: resolvedLevel,
+      graduationYear: resolvedGradYear,
+      educationHistory: resolvedHistory,
+      schoolsAttended: resolvedSchoolsAttended,
+      avatarKey: pub?.avatarKey ? String(pub.avatarKey) : 'avatar-parent',
+      role: (pub?.role as UserProfile['role']) || 'Public / Parent / Elder',
+      accountKind: pub?.accountKind === 'org' ? 'org' : 'public',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function syncCloudContactEdge(
+  peerUid: string,
+  relation: 'accepted' | 'blocked'
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!isFirebaseConfigured || !user?.emailVerified || !peerUid) return;
+  const uid = sanitizeSafeId(user.uid);
+  const safePeerUid = sanitizeSafeId(peerUid);
+  if (!safePeerUid || safePeerUid === uid) return;
+  const edgePath = `users/${uid}/contacts/${safePeerUid}`;
+  try {
+    const edgeRef = doc(db, 'users', uid, 'contacts', safePeerUid);
+    const existing = await getDoc(edgeRef);
+    if (existing.exists()) {
+      await updateDoc(edgeRef, {
+        relation,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const [peerUserSnap, peerPublicSnap] = await Promise.all([
+        getDoc(doc(db, 'users', safePeerUid)).catch(() => null),
+        getDoc(doc(db, 'public_profiles', safePeerUid)).catch(() => null),
+      ]);
+      if (!peerUserSnap?.exists() && !peerPublicSnap?.exists()) return;
+      await setDoc(edgeRef, {
+        ownerUid: uid,
+        peerUid: safePeerUid,
+        relation,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, edgePath);
+  }
+}
+
+export function subscribeCloudContacts(
+  onContacts: (acceptedPeerUids: string[], blockedPeerUids: string[]) => void
+): Unsubscribe {
+  const user = auth.currentUser;
+  if (!isFirebaseConfigured || !user?.emailVerified) return () => {};
+  const uid = sanitizeSafeId(user.uid);
+  const path = `users/${uid}/contacts`;
+  const q = query(collection(db, path), where('ownerUid', '==', uid), limit(200));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const accepted: string[] = [];
+      const blocked: string[] = [];
+      snapshot.docs.forEach((d) => {
+        const data = d.data();
+        const peerUid = String(data.peerUid || d.id);
+        if (!peerUid) return;
+        if (data.relation === 'blocked') {
+          blocked.push(peerUid);
+        } else if (data.relation === 'accepted') {
+          accepted.push(peerUid);
+        }
+      });
+      onContacts(accepted, blocked);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  );
 }
 
 export async function fetchCloudPublicProfileByUid(
   targetUid: string
 ): Promise<CloudPublicProfile | null> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified || !targetUid) return null;
+  if (!isFirebaseConfigured || !user || !targetUid) return null;
   const safeUid = sanitizeSafeId(targetUid);
+  try {
+    const userSnap = await getDoc(doc(db, 'users', safeUid));
+    if (userSnap.exists()) {
+      return mapDocToCloudPublicProfile(userSnap.id, userSnap.data());
+    }
+  } catch {
+    // fallback to public_profiles
+  }
   try {
     const snap = await getDoc(doc(db, 'public_profiles', safeUid));
     if (!snap.exists()) return null;
-    const data = snap.data();
-    return {
-      id: snap.id,
-      firebaseUid: snap.id,
-      schoolStageId: String(data.schoolStageId || snap.id),
-      name: String(data.name || 'SchoolStage Member'),
-      nameLower: String(data.nameLower || ''),
-      username: String(data.username || snap.id.slice(0, 8)),
-      accountKind: data.accountKind === 'org' ? 'org' : 'public',
-      role: (data.role as DiscoveryUser['role']) || 'Public / Parent / Elder',
-      schoolName: data.schoolName ? String(data.schoolName) : undefined,
-      educationLevel: normalizeEduLevel(data.educationLevel) || undefined,
-      graduationYear: data.graduationYear ? String(data.graduationYear) : undefined,
-      educationHistory: sanitizeEducationHistory(data.educationHistory as EducationEntry[]),
-      schoolLower: String(data.schoolLower || ''),
-      avatarKey: String(data.avatarKey || 'avatar-parent'),
-      isOnline: Boolean(data.isOnline),
-      lastSeen: String(data.lastSeen || 'Last seen recently'),
-      hideOnlineStatus: Boolean(data.hideOnlineStatus),
-    };
+    return mapDocToCloudPublicProfile(snap.id, snap.data());
   } catch {
     return null;
   }
+}
+
+export async function fetchCloudSameSchoolProfiles(
+  schoolNames: string[],
+  maxCount = 80
+): Promise<CloudPublicProfile[]> {
+  const user = auth.currentUser;
+  if (!isFirebaseConfigured || !user?.emailVerified) return [];
+  const normalizedSchools = Array.from(
+    new Set(
+      schoolNames
+        .map((s) => normalizeSchoolToken(s))
+        .filter((s) => s.length >= 2)
+    )
+  );
+  if (normalizedSchools.length === 0) return [];
+
+  const directory = await fetchCloudDirectoryProfiles(Math.max(maxCount, 120));
+  return directory.filter((entry) => {
+    if (entry.firebaseUid === user.uid) return false;
+    const candidateSchools: string[] = [];
+    if (entry.schoolName) {
+      candidateSchools.push(normalizeSchoolToken(entry.schoolName));
+    }
+    if (Array.isArray(entry.institutionLowers)) {
+      for (const low of entry.institutionLowers) {
+        const clean = normalizeSchoolToken(low);
+        if (clean) candidateSchools.push(clean);
+      }
+    }
+    if (Array.isArray(entry.educationHistory)) {
+      for (const edu of entry.educationHistory) {
+        const nameVal = edu.institutionLower || edu.institutionName || edu.schoolName;
+        if (nameVal) {
+          candidateSchools.push(normalizeSchoolToken(nameVal));
+        }
+      }
+    }
+    if (Array.isArray(entry.schoolsAttended)) {
+      for (const sa of entry.schoolsAttended) {
+        const nameVal = sa.schoolNameLower || sa.schoolName;
+        if (nameVal) {
+          candidateSchools.push(normalizeSchoolToken(nameVal));
+        }
+      }
+    }
+    return candidateSchools.some((cs) =>
+      normalizedSchools.some(
+        (vs) =>
+          cs === vs ||
+          (cs.length >= 4 && vs.length >= 4 && (cs.includes(vs) || vs.includes(cs)))
+      )
+    );
+  });
 }
 
 export async function searchCloudMembers(
@@ -743,11 +2088,12 @@ export async function searchCloudMembers(
   rawQuery: string
 ): Promise<CloudPublicProfile[]> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified) return [];
+  if (!isFirebaseConfigured || !user) return [];
   const trimmed = rawQuery.trim();
   if (!trimmed) return [];
 
   if (mode === 'phone') {
+    if (!user.emailVerified) return [];
     const e164 = normalizePhonePlus27(trimmed);
     if (!e164 || !isValidStrictE164(e164)) return [];
     const phoneHash = await hashPhoneE164(e164);
@@ -760,40 +2106,29 @@ export async function searchCloudMembers(
       if (!targetUid || targetUid === user.uid) return [];
       const profileSnap = await getDoc(doc(db, 'public_profiles', targetUid));
       if (profileSnap.exists()) {
-        const p = profileSnap.data();
-        return [
-          {
-            id: profileSnap.id,
-            firebaseUid: profileSnap.id,
-            schoolStageId: String(p.schoolStageId || profileSnap.id),
-            name: String(p.name || data.name || 'SchoolStage Member'),
-            nameLower: String(p.nameLower || ''),
-            username: String(p.username || profileSnap.id.slice(0, 8)),
-            phone: e164,
-            accountKind: p.accountKind === 'org' ? 'org' : 'public',
-            role: (p.role as DiscoveryUser['role']) || 'Public / Parent / Elder',
-            schoolName: p.schoolName ? String(p.schoolName) : undefined,
-            schoolLower: String(p.schoolLower || ''),
-            avatarKey: String(p.avatarKey || 'avatar-parent'),
-            isOnline: Boolean(p.isOnline),
-            lastSeen: String(p.lastSeen || 'Online'),
-            hideOnlineStatus: Boolean(p.hideOnlineStatus),
-          },
-        ];
+        const mapped = mapDocToCloudPublicProfile(profileSnap.id, profileSnap.data());
+        return [{ ...mapped, phone: e164 }];
       }
+      const fallbackName = resolveNameParts(String(data.name || 'SchoolStage Member'));
       return [
         {
           id: targetUid,
           firebaseUid: targetUid,
           schoolStageId: String(data.schoolStageId || targetUid),
-          name: String(data.name || 'SchoolStage Member'),
-          nameLower: String(data.name || '').toLowerCase(),
+          name: fallbackName.fullName,
+          fullName: fallbackName.fullName,
+          firstName: fallbackName.firstName,
+          surname: fallbackName.surname,
+          nameLower: fallbackName.searchName,
+          searchName: fallbackName.searchName,
+          searchFirstName: fallbackName.searchFirstName,
+          searchSurname: fallbackName.searchSurname,
           username: targetUid.slice(0, 8),
           phone: e164,
           accountKind: 'public',
           role: 'Public / Parent / Elder',
           schoolName: data.schoolName ? String(data.schoolName) : undefined,
-          schoolLower: String(data.schoolName || '').toLowerCase(),
+          schoolLower: normalizeSchoolToken(String(data.schoolName || '')),
           avatarKey: String(data.avatarKey || 'avatar-parent'),
           isOnline: true,
           lastSeen: 'Online',
@@ -806,28 +2141,95 @@ export async function searchCloudMembers(
   }
 
   const qLower = trimmed.toLowerCase();
-  const directory = await fetchCloudDirectoryProfiles(80);
-  return directory.filter(
-    (entry) =>
-      entry.firebaseUid !== user.uid &&
-      (entry.nameLower.includes(qLower) ||
-        entry.username.toLowerCase().includes(qLower) ||
-        entry.schoolLower.includes(qLower))
-  );
+  const tokens = qLower.split(/\s+/).filter(Boolean);
+  const myPhoneNorm = user.phoneNumber ? normalizePhonePlus27(user.phoneNumber) : '';
+  const directResult = await fetchAllCloudUsersDirect();
+  const directory = directResult.users;
+  const scored = directory
+    .filter((entry) => {
+      if (entry.uid === user.uid || entry.firebaseUid === user.uid || entry.id === user.uid) {
+        return false;
+      }
+      if (myPhoneNorm && entry.phone && normalizePhonePlus27(entry.phone) === myPhoneNorm) {
+        return false;
+      }
+      const personName = `${entry.firstName || ''} ${entry.surname || ''} ${entry.lastName || ''} ${entry.fullName || ''} ${entry.fullNameLowercase || ''} ${entry.displayName || ''} ${entry.name || ''}`
+        .trim()
+        .toLowerCase();
+      return tokens.length > 0 && tokens.every((tok) => personName.includes(tok));
+    })
+    .map((entry) => {
+      const personName = `${entry.firstName || ''} ${entry.surname || ''} ${entry.lastName || ''} ${entry.fullName || ''} ${entry.fullNameLowercase || ''} ${entry.displayName || ''} ${entry.name || ''}`
+        .trim()
+        .toLowerCase();
+      const parts = personName.split(/\s+/).filter(Boolean);
+      const first = (entry.searchFirstName || parts[0] || '').toLowerCase();
+      const surname = (
+        entry.searchSurname ||
+        (parts.length > 1 ? parts[parts.length - 1] : '')
+      ).toLowerCase();
+      let score = 1;
+      if (personName === qLower || (entry.fullName || entry.name).toLowerCase() === qLower) score = 100;
+      else if ((entry.fullName || entry.name).toLowerCase().startsWith(qLower)) score = 80;
+      else if (first.startsWith(qLower) || surname.startsWith(qLower)) score = 65;
+      else if (tokens.length > 0 && tokens.every((tok) => personName.includes(tok))) score = 50;
+      return { entry, score };
+    })
+    .sort((a, b) => b.score - a.score || a.entry.name.localeCompare(b.entry.name));
+
+  return scored.map((item) => item.entry);
 }
 
 export async function matchCloudContactsByPhone(
   contacts: Array<{ name: string; tel: string[] }>
 ): Promise<MatchedSchoolStageContact[]> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified) return [];
+  if (!isFirebaseConfigured || !user) return [];
   const matches: MatchedSchoolStageContact[] = [];
   const seenUids = new Set<string>([user.uid]);
+  const myPhoneNorm = user.phoneNumber ? normalizePhonePlus27(user.phoneNumber) : '';
 
-  for (const contact of contacts.slice(0, 50)) {
-    for (const rawTel of contact.tel.slice(0, 3)) {
+  // 1. Direct match against Firestore 'users' collection (works for Phone Auth & Email-verified accounts)
+  const phoneToUser = new Map<string, CloudPublicProfile>();
+  try {
+    const directRes = await fetchAllCloudUsersDirect();
+    for (const entry of directRes.users) {
+      if (!entry.phone) continue;
+      if (entry.uid === user.uid || entry.firebaseUid === user.uid || entry.id === user.uid) {
+        continue;
+      }
+      const norm = normalizePhonePlus27(entry.phone);
+      if (norm && norm !== myPhoneNorm) {
+        phoneToUser.set(norm, entry);
+      }
+    }
+  } catch {
+    // Fall through to phone_lookup if available
+  }
+
+  for (const contact of contacts.slice(0, 120)) {
+    for (const rawTel of contact.tel.slice(0, 4)) {
       const e164 = normalizePhonePlus27(rawTel);
-      if (!e164 || !isValidStrictE164(e164)) continue;
+      if (!e164 || !isValidStrictE164(e164) || (myPhoneNorm && e164 === myPhoneNorm)) continue;
+      const directMatch = phoneToUser.get(e164);
+      if (directMatch) {
+        const targetUid = directMatch.uid || directMatch.id;
+        if (targetUid && !seenUids.has(targetUid)) {
+          seenUids.add(targetUid);
+          matches.push({
+            contactName: contact.name || e164,
+            matchedBy: 'phone',
+            user: {
+              ...directMatch,
+              phone: e164,
+              isPhoneContact: true,
+            },
+          });
+        }
+        continue;
+      }
+
+      if (!user.emailVerified) continue;
       const phoneHash = await hashPhoneE164(e164);
       const path = `phone_lookup/${phoneHash}`;
       try {
@@ -837,21 +2239,30 @@ export async function matchCloudContactsByPhone(
         const targetUid = String(data.uid || '');
         if (!targetUid || seenUids.has(targetUid)) continue;
         seenUids.add(targetUid);
+        const publicProfile = await fetchCloudPublicProfileByUid(targetUid);
+        const userRecord: DiscoveryUser = publicProfile
+          ? {
+              ...publicProfile,
+              phone: e164,
+              isPhoneContact: true,
+            }
+          : {
+              id: targetUid,
+              name: String(data.name || contact.name || 'SchoolStage Member'),
+              username: targetUid.slice(0, 8),
+              phone: e164,
+              accountKind: 'public',
+              role: 'Public / Parent / Elder',
+              schoolName: data.schoolName ? String(data.schoolName) : undefined,
+              avatarKey: String(data.avatarKey || 'avatar-parent'),
+              isPhoneContact: true,
+              isOnline: true,
+              lastSeen: 'Online',
+            };
         matches.push({
           contactName: contact.name || e164,
           matchedBy: 'phone',
-          user: {
-            id: targetUid,
-            name: String(data.name || contact.name || 'SchoolStage Member'),
-            username: targetUid.slice(0, 8),
-            phone: e164,
-            accountKind: 'public',
-            role: 'Public / Parent / Elder',
-            schoolName: data.schoolName ? String(data.schoolName) : undefined,
-            avatarKey: String(data.avatarKey || 'avatar-parent'),
-            isOnline: true,
-            lastSeen: 'Online',
-          },
+          user: userRecord,
         });
       } catch (error) {
         handleFirestoreError(error, OperationType.GET, path);
@@ -865,40 +2276,20 @@ export function subscribeCloudPublicDirectory(
   onProfiles: (profiles: CloudPublicProfile[]) => void
 ): Unsubscribe {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified) {
+  if (!isFirebaseConfigured || !user) {
     return () => {};
   }
   const path = 'public_profiles';
-  const q = query(collection(db, path), where('visibility', '==', 'directory'), limit(80));
   return onSnapshot(
-    q,
+    collection(db, path),
     (snapshot) => {
-      const list: CloudPublicProfile[] = snapshot.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: d.id,
-          firebaseUid: d.id,
-          schoolStageId: String(data.schoolStageId || d.id),
-          name: String(data.name || 'SchoolStage Member'),
-          nameLower: String(data.nameLower || ''),
-          username: String(data.username || d.id.slice(0, 8)),
-          accountKind: data.accountKind === 'org' ? 'org' : 'public',
-          role: (data.role as DiscoveryUser['role']) || 'Public / Parent / Elder',
-          schoolName: data.schoolName ? String(data.schoolName) : undefined,
-          educationLevel: normalizeEduLevel(data.educationLevel) || undefined,
-          graduationYear: data.graduationYear ? String(data.graduationYear) : undefined,
-          educationHistory: sanitizeEducationHistory(data.educationHistory as EducationEntry[]),
-          schoolLower: String(data.schoolLower || ''),
-          avatarKey: String(data.avatarKey || 'avatar-parent'),
-          isOnline: Boolean(data.isOnline),
-          lastSeen: String(data.lastSeen || 'Online'),
-          hideOnlineStatus: Boolean(data.hideOnlineStatus),
-        };
-      });
+      const list: CloudPublicProfile[] = snapshot.docs.map((d) =>
+        mapDocToCloudPublicProfile(d.id, d.data())
+      );
       onProfiles(list);
     },
-    (error) => {
-      handleFirestoreError(error, OperationType.LIST, path);
+    () => {
+      // ignore if public_profiles listener is unavailable; direct users listener runs alongside
     }
   );
 }
@@ -937,10 +2328,11 @@ export async function ensureCloudPrivateThread(peerUid: string): Promise<string 
 export async function sendCloudPrivateMessage(
   threadId: string,
   msg: Omit<ChatMessage, 'id' | 'timestamp'>,
-  senderProfile: UserProfile
-): Promise<void> {
+  senderProfile: UserProfile,
+  clientMessageId?: string
+): Promise<string | null> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified) return;
+  if (!isFirebaseConfigured || !user?.emailVerified) return null;
   const myUid = sanitizeSafeId(user.uid);
   const safeThreadId = sanitizeSafeId(threadId);
   const messagesPath = `privateThreads/${safeThreadId}/messages`;
@@ -961,6 +2353,12 @@ export async function sendCloudPrivateMessage(
     updatedAt: serverTimestamp(),
   };
 
+  if (msg.isForwarded) {
+    payload.isForwarded = true;
+    if (typeof msg.forwardedFrom === 'string' && msg.forwardedFrom.trim()) {
+      payload.forwardedFrom = clampStr(msg.forwardedFrom, 80);
+    }
+  }
   if (typeof msg.text === 'string') {
     payload.text = clampStr(msg.text, 2000);
   }
@@ -1004,12 +2402,15 @@ export async function sendCloudPrivateMessage(
   }
 
   try {
-    await addDoc(collection(db, 'privateThreads', safeThreadId, 'messages'), payload);
+    const safeMsgRef = clientMessageId
+      ? doc(db, 'privateThreads', safeThreadId, 'messages', sanitizeSafeId(clientMessageId))
+      : doc(collection(db, 'privateThreads', safeThreadId, 'messages'));
+    await setDoc(safeMsgRef, payload);
     const preview =
       msg.kind === 'location'
         ? `Location: ${msg.location?.placeName || 'Shared pin'}`
         : msg.kind === 'voice'
-        ? 'Voice message'
+        ? '🎤 Voice note'
         : msg.kind === 'audio'
         ? `Music: ${msg.fileName || 'Audio track'}`
         : msg.kind === 'image'
@@ -1022,6 +2423,17 @@ export async function sendCloudPrivateMessage(
       lastMessageAt: clampStr(String(payload.timestampLabel), 64),
       updatedAt: serverTimestamp(),
     });
+    const peerUid = safeThreadId.split('__').find((part) => part && part !== myUid);
+    if (peerUid) {
+      void sendPushNotification(
+        peerUid,
+        clampStr(senderProfile.name || user.displayName || 'SchoolStage Message', 80),
+        clampStr(preview || 'New message on SchoolStage', 200),
+        safeThreadId,
+        'message'
+      );
+    }
+    return safeMsgRef.id;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, messagesPath);
   }
@@ -1170,16 +2582,20 @@ export function subscribeCloudPrivateThreads(
 }
 
 function mapCloudMessageDoc(
-  d: { id: string; data: () => Record<string, unknown> },
+  d: { id: string; data: () => Record<string, unknown>; metadata?: { hasPendingWrites?: boolean } },
   viewerUid: string
 ): ChatMessage {
   const data = d.data();
   const senderUid = String(data.senderUid || '');
-  const resolvedStatus: MessageDeliveryStatus = data.readByPeer
-    ? 'read'
-    : data.status === 'delivered'
-    ? 'delivered'
-    : 'sent';
+  const hasPendingWrites = Boolean(d.metadata?.hasPendingWrites);
+  const resolvedStatus: MessageDeliveryStatus =
+    senderUid === viewerUid && hasPendingWrites
+      ? 'sending'
+      : data.readByPeer || data.status === 'read'
+      ? 'read'
+      : data.status === 'delivered'
+      ? 'delivered'
+      : 'sent';
   const createdMs =
     typeof data.createdAtMs === 'number'
       ? data.createdAtMs
@@ -1196,6 +2612,11 @@ function mapCloudMessageDoc(
     senderAvatarKey: String(data.senderAvatarKey || 'avatar-parent'),
     kind: (data.kind as ChatMessage['kind']) || 'text',
     status: resolvedStatus,
+    isForwarded: Boolean(data.isForwarded),
+    forwardedFrom:
+      typeof data.forwardedFrom === 'string' && data.forwardedFrom
+        ? data.forwardedFrom
+        : undefined,
     text: typeof data.text === 'string' ? data.text : undefined,
     mediaUrl: typeof data.mediaUrl === 'string' && data.mediaUrl ? data.mediaUrl : undefined,
     mediaCaption:
@@ -1207,7 +2628,7 @@ function mapCloudMessageDoc(
     voiceNote: data.voiceNote as ChatMessage['voiceNote'],
     timestamp: String(data.timestampLabel || 'Now'),
     createdAtMs: createdMs,
-    readBy: data.readByPeer ? [senderUid, viewerUid] : [senderUid],
+    readBy: data.readByPeer || data.status === 'read' ? [senderUid, viewerUid] : [senderUid],
     deletedForUserIds,
     deletedForEveryone: Boolean(data.deletedForEveryone),
     deletedAt: typeof data.deletedAt === 'string' ? data.deletedAt : undefined,
@@ -1226,6 +2647,7 @@ export function subscribeCloudThreadMessages(
   const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(500));
   return onSnapshot(
     q,
+    { includeMetadataChanges: true },
     (snapshot) => {
       const msgs: ChatMessage[] = snapshot.docs
         .map((d) => mapCloudMessageDoc(d, user.uid))
@@ -1349,18 +2771,41 @@ export async function markCloudMessagesRead(
     return;
   }
   const safeThreadId = sanitizeSafeId(threadId);
-  const candidates = messages.filter(
-    (m) => m.senderId !== user.uid && m.status !== 'read' && !m.readBy?.includes(user.uid)
-  );
-  for (const m of candidates.slice(-25)) {
-    try {
-      await updateDoc(doc(db, 'privateThreads', safeThreadId, 'messages', sanitizeSafeId(m.id)), {
+  const candidates = messages
+    .filter(
+      (m) =>
+        m.senderId !== user.uid &&
+        m.status !== 'read' &&
+        m.status !== 'sending' &&
+        !m.pendingOffline &&
+        !m.readBy?.includes(user.uid)
+    )
+    .slice(-50);
+  if (candidates.length === 0) return;
+
+  try {
+    const batch = writeBatch(db);
+    for (const m of candidates) {
+      batch.update(doc(db, 'privateThreads', safeThreadId, 'messages', sanitizeSafeId(m.id)), {
         status: 'read',
         readByPeer: true,
+        readAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-    } catch {
-      // ignore if already marked read
+    }
+    await batch.commit();
+  } catch {
+    for (const m of candidates) {
+      try {
+        await updateDoc(doc(db, 'privateThreads', safeThreadId, 'messages', sanitizeSafeId(m.id)), {
+          status: 'read',
+          readByPeer: true,
+          readAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // ignore if already marked read
+      }
     }
   }
 }
@@ -1615,6 +3060,18 @@ export async function createCloudCallSession(params: {
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+    void sendPushNotification(
+      calleeUid,
+      clampStr(params.callerName, 80) || 'SchoolStage Contact',
+      params.callType === 'video' ? 'Incoming Video Call' : 'Incoming Voice Call',
+      safeThreadId,
+      params.callType === 'video' ? 'video_call' : 'voice_call',
+      {
+        callId: safeCallId,
+        callType: params.callType === 'video' ? 'video' : 'audio',
+        tag: safeCallId,
+      }
+    );
     return true;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
@@ -1807,6 +3264,19 @@ export async function fetchCloudMissedCalls(sinceMs = 0): Promise<CloudCallSessi
   }
 }
 
+export async function fetchCloudCallSessionById(callId: string): Promise<CloudCallSession | null> {
+  const user = auth.currentUser;
+  const safeCallId = sanitizeSafeId(callId);
+  if (!isFirebaseConfigured || !user || !safeCallId) return null;
+  try {
+    const snap = await getDoc(doc(db, 'calls', safeCallId));
+    if (!snap.exists()) return null;
+    return mapCloudCallSession(snap.id, snap.data() as Record<string, unknown>);
+  } catch {
+    return null;
+  }
+}
+
 export function subscribeCloudCallSession(
   callId: string,
   onUpdate: (session: CloudCallSession) => void
@@ -1858,9 +3328,26 @@ export function subscribeCloudCallCandidates(
   );
 }
 
+function normalizeSchoolInstitutionCategory(
+  raw: unknown,
+  pageType: OfficialPageCategory
+): SchoolInstitutionCategory {
+  const valid: SchoolInstitutionCategory[] = [
+    'Primary',
+    'High School',
+    'Special Needs',
+    'TVET',
+    'University',
+    'Second-Chance',
+  ];
+  if (typeof raw === 'string' && (valid as string[]).includes(raw)) {
+    return raw as SchoolInstitutionCategory;
+  }
+  return pageType === 'university_department' ? 'University' : 'High School';
+}
+
 function pageTypeToOrgType(pageType: OfficialPageCategory): OrganizationType {
   if (pageType === 'university_department') return 'University / College';
-  if (pageType === 'company') return 'Company';
   return 'School';
 }
 
@@ -1880,38 +3367,48 @@ export function subscribeCloudOfficialPages(
   onPages: (pages: OfficialPage[]) => void
 ): Unsubscribe {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified) return () => {};
+  if (!isFirebaseConfigured || !user) return () => {};
   const path = 'officialPages';
   const q = query(collection(db, path), where('visibility', '==', 'public'), limit(60));
   return onSnapshot(
     q,
     (snapshot) => {
-      const list: OfficialPage[] = snapshot.docs.map((d) => {
-        const data = d.data();
-        const pageType: OfficialPageCategory =
-          data.pageType === 'university_department' || data.pageType === 'company'
-            ? data.pageType
-            : 'school';
-        return {
-          id: d.id,
-          organizationCode: d.id.toUpperCase().slice(0, 14),
-          name: String(data.name || 'Official Page'),
-          type: pageTypeToOrgType(pageType),
-          pageType,
-          institutionName: data.institutionName ? String(data.institutionName) : undefined,
-          departmentName: data.departmentName ? String(data.departmentName) : undefined,
-          location: String(data.location || 'South Africa'),
-          registrationId: 'CLOUD-VERIFIED',
-          allowedDomains: [],
-          tagline: String(data.tagline || 'Official SchoolStage Page'),
-          description: String(data.description || ''),
-          followersCount: Number(data.followersCount) || 0,
-          verified: Boolean(data.verified),
-          createdByUid: String(data.createdByUid || ''),
-          source: 'cloud',
-          posts: [],
-        };
-      });
+      const list: OfficialPage[] = snapshot.docs
+        .filter((d) => d.data().pageType !== 'company')
+        .map((d) => {
+          const data = d.data();
+          const pageType: OfficialPageCategory =
+            data.pageType === 'university_department' ? 'university_department' : 'school';
+          const location = String(data.location || 'South Africa');
+          const provinceCity = data.provinceCity ? String(data.provinceCity) : location;
+          const country = data.country ? String(data.country) : 'South Africa';
+          const institutionCategory = normalizeSchoolInstitutionCategory(
+            data.institutionCategory,
+            pageType
+          );
+          return {
+            id: d.id,
+            organizationCode: d.id.toUpperCase().slice(0, 14),
+            name: String(data.name || 'Official School Page'),
+            type: pageTypeToOrgType(pageType),
+            pageType,
+            institutionCategory,
+            country,
+            provinceCity,
+            institutionName: data.institutionName ? String(data.institutionName) : undefined,
+            departmentName: data.departmentName ? String(data.departmentName) : undefined,
+            location,
+            registrationId: 'CLOUD-VERIFIED',
+            allowedDomains: [],
+            tagline: String(data.tagline || 'Official SchoolStage Page'),
+            description: String(data.description || ''),
+            followersCount: Number(data.followersCount) || 0,
+            verified: Boolean(data.verified),
+            createdByUid: String(data.createdByUid || ''),
+            source: 'cloud',
+            posts: [],
+          };
+        });
       onPages(list);
     },
     (error) => {
@@ -1924,7 +3421,7 @@ export function subscribeCloudFollowedPages(
   onFollowedIds: (ids: string[]) => void
 ): Unsubscribe {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified) return () => {};
+  if (!isFirebaseConfigured || !user) return () => {};
   const uid = sanitizeSafeId(user.uid);
   const path = `users/${uid}/followedPages`;
   const q = query(collection(db, path), where('ownerUid', '==', uid), limit(100));
@@ -1944,7 +3441,7 @@ export function subscribeCloudOfficialPagePosts(
   onNewPostAdded?: (post: OfficialPagePost) => void
 ): Unsubscribe {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified) return () => {};
+  if (!isFirebaseConfigured || !user) return () => {};
   const path = 'officialPagePosts';
   const q = query(
     collection(db, path),
@@ -1958,15 +3455,13 @@ export function subscribeCloudOfficialPagePosts(
       const mapDoc = (d: { id: string; data: () => Record<string, unknown> }): OfficialPagePost => {
         const data = d.data();
         const pageType: OfficialPageCategory =
-          data.pageType === 'university_department' || data.pageType === 'company'
-            ? data.pageType
-            : 'school';
+          data.pageType === 'university_department' ? 'university_department' : 'school';
         const formatted = formatCloudPostTime(data.createdAt as Timestamp | null);
         return {
           id: d.id,
           pageId: String(data.pageId || ''),
           organizationCode: String(data.pageId || '').toUpperCase().slice(0, 14),
-          organizationName: String(data.pageName || 'Official Page'),
+          organizationName: String(data.pageName || 'Official School Page'),
           organizationType: pageTypeToOrgType(pageType),
           pageType,
           departmentName: data.departmentName ? String(data.departmentName) : undefined,
@@ -1992,6 +3487,7 @@ export function subscribeCloudOfficialPagePosts(
       };
 
       const posts = snapshot.docs
+        .filter((d) => d.data().pageType !== 'company')
         .map(mapDoc)
         .sort((a, b) => (b.createdAtIso || '').localeCompare(a.createdAtIso || ''));
       onPosts(posts);
@@ -2000,6 +3496,7 @@ export function subscribeCloudOfficialPagePosts(
         snapshot.docChanges().forEach((change) => {
           if (change.type !== 'added') return;
           const data = change.doc.data();
+          if (data.pageType === 'company') return;
           if (String(data.authorUid || '') === user.uid) return;
           onNewPostAdded(mapDoc(change.doc));
         });
@@ -2015,6 +3512,9 @@ export function subscribeCloudOfficialPagePosts(
 export async function createCloudOfficialPage(input: {
   name: string;
   pageType: OfficialPageCategory;
+  institutionCategory?: SchoolInstitutionCategory;
+  country?: string;
+  provinceCity?: string;
   institutionName?: string;
   departmentName?: string;
   location?: string;
@@ -2025,15 +3525,29 @@ export async function createCloudOfficialPage(input: {
   if (!isFirebaseConfigured || !user?.emailVerified) return null;
   const uid = sanitizeSafeId(user.uid);
   const path = 'officialPages';
+  const safePageType: OfficialPageCategory =
+    input.pageType === 'university_department' ? 'university_department' : 'school';
+  const institutionCategory = normalizeSchoolInstitutionCategory(
+    input.institutionCategory,
+    safePageType
+  );
+  const country = clampStr(input.country || 'South Africa', 80) || 'South Africa';
+  const provinceCity =
+    clampStr(input.provinceCity || input.location || 'South Africa', 120) || 'South Africa';
+  const schoolName = clampStr(input.name, 120) || 'SchoolStage School';
+
   try {
     const docRef = await addDoc(collection(db, path), {
-      name: clampStr(input.name, 120) || 'SchoolStage Page',
-      pageType: input.pageType,
-      institutionName: clampStr(input.institutionName || input.name, 120),
+      name: schoolName,
+      pageType: safePageType,
+      institutionCategory,
+      country,
+      provinceCity,
+      institutionName: clampStr(input.institutionName || schoolName, 120),
       departmentName: clampStr(input.departmentName || '', 120),
-      location: clampStr(input.location || 'South Africa', 120),
+      location: clampStr(input.location || provinceCity, 120),
       tagline: clampStr(input.tagline || 'Official Updates & Opportunities', 200),
-      description: clampStr(input.description || 'Real-time updates on SchoolStage.', 600),
+      description: clampStr(input.description || 'Official verified school showcase on SchoolStage.', 600),
       verified: true,
       followersCount: 0,
       visibility: 'public',
@@ -2041,9 +3555,24 @@ export async function createCloudOfficialPage(input: {
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+
+    await setDoc(doc(db, 'schools', docRef.id), {
+      name: schoolName,
+      institutionCategory,
+      country,
+      provinceCity,
+      verified: true,
+      coordinatorUids: [uid],
+      createdByUid: uid,
+      visibility: 'public',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
     return docRef.id;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
+    return null;
   }
 }
 
@@ -2052,7 +3581,7 @@ export async function toggleCloudFollowOfficialPage(
   currentlyFollowing: boolean
 ): Promise<void> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified) return;
+  if (!isFirebaseConfigured || !user) return;
   const uid = sanitizeSafeId(user.uid);
   const safePageId = sanitizeSafeId(page.id);
   const edgeRef = doc(db, 'users', uid, 'followedPages', safePageId);
@@ -2361,3 +3890,1149 @@ export async function escalateCloudYoungStarToDoE(
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
+
+// ---------------------------------------------------------------------------
+// School Showcase, Private Coordinator Outreach & Time-Bound Partnerships
+// ---------------------------------------------------------------------------
+
+function todayYYYYMMDD(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export async function ensureCloudSchoolDoc(
+  page: OfficialPage,
+  isCoordinator: boolean
+): Promise<boolean> {
+  const user = auth.currentUser;
+  if (!isFirebaseConfigured || !user?.emailVerified || !page.id) return false;
+  const safeSchoolId = sanitizeSafeId(page.id);
+  const uid = sanitizeSafeId(user.uid);
+  const schoolRef = doc(db, 'schools', safeSchoolId);
+  const path = `schools/${safeSchoolId}`;
+
+  try {
+    const snap = await getDoc(schoolRef);
+    const category = normalizeSchoolInstitutionCategory(
+      page.institutionCategory,
+      page.pageType || 'school'
+    );
+    if (!snap.exists()) {
+      if (!isCoordinator) return false;
+      await setDoc(schoolRef, {
+        name: clampStr(page.name, 120) || 'Verified School',
+        institutionCategory: category,
+        country: clampStr(page.country || 'South Africa', 80) || 'South Africa',
+        provinceCity: clampStr(page.provinceCity || page.location || 'South Africa', 120) || 'South Africa',
+        verified: Boolean(page.verified),
+        coordinatorUids: [uid],
+        createdByUid: uid,
+        visibility: 'public',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      return true;
+    }
+
+    if (isCoordinator) {
+      const existingCoords = Array.isArray(snap.data().coordinatorUids)
+        ? snap.data().coordinatorUids.map(String)
+        : [];
+      if (!existingCoords.includes(uid)) {
+        await updateDoc(schoolRef, {
+          coordinatorUids: arrayUnion(uid),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function archiveExpiredCloudPartnership(
+  schoolId: string,
+  partnershipId: string
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!isFirebaseConfigured || !user?.emailVerified || !schoolId || !partnershipId) return;
+  const safeSchoolId = sanitizeSafeId(schoolId);
+  const safePid = sanitizeSafeId(partnershipId);
+  try {
+    await updateDoc(doc(db, 'schools', safeSchoolId, 'partnerships', safePid), {
+      status: 'archived',
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Coordinator-only auto-archive; ignore if member without permission
+  }
+}
+
+export function subscribeCloudSchoolPartnerships(
+  schoolId: string,
+  isCoordinator: boolean,
+  onPartnerships: (partnerships: SchoolPartnershipCard[]) => void
+): Unsubscribe {
+  const user = auth.currentUser;
+  if (!isFirebaseConfigured || !user?.emailVerified || !schoolId) return () => {};
+  const safeSchoolId = sanitizeSafeId(schoolId);
+  const path = `schools/${safeSchoolId}/partnerships`;
+  // Non-coordinators MUST query status == 'active' to satisfy Firestore allow list
+  const q = isCoordinator
+    ? query(collection(db, path), limit(80))
+    : query(collection(db, path), where('status', '==', 'active'), limit(60));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const today = todayYYYYMMDD();
+      const list: SchoolPartnershipCard[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        const endDate = String(data.endDate || '');
+        const rawStatus = data.status === 'archived' ? 'archived' : 'active';
+        const isExpired = Boolean(endDate) && endDate < today;
+        if (isCoordinator && rawStatus === 'active' && isExpired) {
+          void archiveExpiredCloudPartnership(safeSchoolId, d.id);
+        }
+        const effectiveStatus: 'active' | 'archived' =
+          rawStatus === 'archived' || isExpired ? 'archived' : 'active';
+
+        const createdIso =
+          data.createdAt instanceof Timestamp
+            ? data.createdAt.toDate().toISOString()
+            : new Date().toISOString();
+
+        return {
+          id: d.id,
+          schoolId: String(data.schoolId || safeSchoolId),
+          schoolName: String(data.schoolName || ''),
+          companyName: String(data.companyName || ''),
+          opportunityType: String(data.opportunityType || 'Learnership'),
+          targetGrades: String(data.targetGrades || ''),
+          learnerSpots: Math.max(1, Number(data.learnerSpots) || 1),
+          startDate: String(data.startDate || ''),
+          endDate,
+          notes: String(data.notes || ''),
+          status: effectiveStatus,
+          applicationId: data.applicationId ? String(data.applicationId) : undefined,
+          publishedByUid: String(data.publishedByUid || ''),
+          publishedByName: String(data.publishedByName || 'School Coordinator'),
+          createdAt: createdIso,
+          createdAtIso: createdIso,
+        };
+      });
+      list.sort((a, b) => (b.createdAtIso || b.createdAt || '').localeCompare(a.createdAtIso || a.createdAt || ''));
+      onPartnerships(list);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  );
+}
+
+export function subscribeCloudFollowedSchoolPartnerships(
+  schoolIds: string[],
+  onNewPartnership: (partnership: SchoolPartnershipCard) => void
+): Unsubscribe {
+  const user = auth.currentUser;
+  if (!isFirebaseConfigured || !user) return () => {};
+  const uniqueIds = Array.from(
+    new Set(schoolIds.map((id) => sanitizeSafeId(id)).filter(Boolean))
+  ).slice(0, 20);
+  if (uniqueIds.length === 0) return () => {};
+
+  const seenIds = new Set<string>();
+  const unsubs: Unsubscribe[] = [];
+
+  for (const safeSchoolId of uniqueIds) {
+    const path = `schools/${safeSchoolId}/partnerships`;
+    const q = query(collection(db, path), where('status', '==', 'active'), limit(25));
+    let initialized = false;
+    const unsub = onSnapshot(
+      q,
+      (snapshot) => {
+        if (!initialized) {
+          snapshot.docs.forEach((d) => seenIds.add(`${safeSchoolId}:${d.id}`));
+          initialized = true;
+          return;
+        }
+        const today = todayYYYYMMDD();
+        for (const change of snapshot.docChanges()) {
+          if (change.type !== 'added') continue;
+          const d = change.doc;
+          const seenKey = `${safeSchoolId}:${d.id}`;
+          if (seenIds.has(seenKey)) continue;
+          seenIds.add(seenKey);
+
+          const data = d.data();
+          const publishedByUid = String(data.publishedByUid || '');
+          if (publishedByUid && publishedByUid === user.uid) continue;
+
+          const endDate = String(data.endDate || '');
+          if (endDate && endDate < today) continue;
+
+          const createdIso =
+            data.createdAt instanceof Timestamp
+              ? data.createdAt.toDate().toISOString()
+              : new Date().toISOString();
+
+          onNewPartnership({
+            id: d.id,
+            schoolId: String(data.schoolId || safeSchoolId),
+            schoolName: String(data.schoolName || 'Followed School'),
+            companyName: String(data.companyName || 'Verified Partner'),
+            opportunityType: String(data.opportunityType || 'Brand Partnership'),
+            targetGrades: String(data.targetGrades || ''),
+            learnerSpots: Math.max(1, Number(data.learnerSpots) || 1),
+            startDate: String(data.startDate || ''),
+            endDate,
+            notes: String(data.notes || ''),
+            status: 'active',
+            applicationId: data.applicationId ? String(data.applicationId) : undefined,
+            publishedByUid,
+            publishedByName: String(data.publishedByName || 'School Coordinator'),
+            createdAt: createdIso,
+            createdAtIso: createdIso,
+          });
+        }
+      },
+      () => {
+        // Ignore transient or permission errors for uninitialized school subcollections
+      }
+    );
+    unsubs.push(unsub);
+  }
+
+  return () => {
+    unsubs.forEach((u) => u());
+  };
+}
+
+export function subscribeCloudSchoolOutreach(
+  schoolId: string,
+  isCoordinator: boolean,
+  onApps: (apps: SchoolOutreachApplication[]) => void
+): Unsubscribe {
+  const user = auth.currentUser;
+  if (!isFirebaseConfigured || !user?.emailVerified || !schoolId || !isCoordinator) {
+    return () => {};
+  }
+  const safeSchoolId = sanitizeSafeId(schoolId);
+  const path = `schools/${safeSchoolId}/outreachApplications`;
+  const q = query(collection(db, path), limit(100));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: SchoolOutreachApplication[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        const validStatuses: OutreachApplicationStatus[] = [
+          'Pending Response',
+          'In Discussion',
+          'Approved',
+          'Closed',
+        ];
+        const status: OutreachApplicationStatus = validStatuses.includes(
+          data.status as OutreachApplicationStatus
+        )
+          ? (data.status as OutreachApplicationStatus)
+          : 'Pending Response';
+        const createdIso =
+          data.createdAt instanceof Timestamp
+            ? data.createdAt.toDate().toISOString()
+            : new Date().toISOString();
+        const updatedIso =
+          data.updatedAt instanceof Timestamp
+            ? data.updatedAt.toDate().toISOString()
+            : createdIso;
+        return {
+          id: d.id,
+          schoolId: String(data.schoolId || safeSchoolId),
+          schoolName: String(data.schoolName || ''),
+          companyName: String(data.companyName || ''),
+          industryType: String(data.industryType || ''),
+          contactPerson: String(data.contactPerson || ''),
+          contactEmailOrPhone: String(data.contactEmailOrPhone || ''),
+          opportunityType: String(data.opportunityType || 'Learnership'),
+          targetGrades: String(data.targetGrades || ''),
+          dateApproached: String(data.dateApproached || todayYYYYMMDD()),
+          learnerSpots: Number.isFinite(Number(data.learnerSpots)) ? Number(data.learnerSpots) : 0,
+          startDate: String(data.startDate || ''),
+          endDate: String(data.endDate || ''),
+          notes: String(data.notes || ''),
+          status,
+          source: data.source === 'company_offer' ? 'company_offer' : 'coordinator_outreach',
+          submittedByUid: String(data.submittedByUid || ''),
+          createdAt: createdIso,
+          updatedAt: updatedIso,
+          createdAtIso: createdIso,
+          updatedAtIso: updatedIso,
+        };
+      });
+      list.sort((a, b) => (b.updatedAtIso || b.updatedAt || '').localeCompare(a.updatedAtIso || a.updatedAt || ''));
+      onApps(list);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  );
+}
+
+export function subscribeCloudSchoolPartnershipInterests(
+  schoolId: string,
+  isCoordinator: boolean,
+  onInterests: (items: SchoolPartnershipInterest[]) => void
+): Unsubscribe {
+  const user = auth.currentUser;
+  if (!isFirebaseConfigured || !user?.emailVerified || !schoolId) return () => {};
+  const safeSchoolId = sanitizeSafeId(schoolId);
+  const uid = sanitizeSafeId(user.uid);
+  const path = `schools/${safeSchoolId}/partnershipInterests`;
+  const q = isCoordinator
+    ? query(collection(db, path), limit(100))
+    : query(collection(db, path), where('submittedByUid', '==', uid), limit(40));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: SchoolPartnershipInterest[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        const createdIso =
+          data.createdAt instanceof Timestamp
+            ? data.createdAt.toDate().toISOString()
+            : new Date().toISOString();
+        return {
+          id: d.id,
+          schoolId: String(data.schoolId || safeSchoolId),
+          partnershipId: String(data.partnershipId || ''),
+          companyName: String(data.companyName || ''),
+          learnerName: String(data.learnerName || ''),
+          grade: String(data.grade || ''),
+          guardianName: String(data.guardianName || ''),
+          guardianPhone: String(data.contactPhone || ''),
+          consentConfirmed: Boolean(data.consentConfirmed),
+          submittedByUid: String(data.submittedByUid || ''),
+          createdAt: createdIso,
+          createdAtIso: createdIso,
+        };
+      });
+      list.sort((a, b) => (b.createdAtIso || b.createdAt || '').localeCompare(a.createdAtIso || a.createdAt || ''));
+      onInterests(list);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  );
+}
+
+export async function createCloudOutreachApplication(input: {
+  id?: string;
+  schoolId: string;
+  schoolName: string;
+  companyName: string;
+  industryType: string;
+  contactPerson: string;
+  contactEmailOrPhone: string;
+  opportunityType: string;
+  targetGrades: string;
+  dateApproached?: string;
+  learnerSpots?: number;
+  startDate?: string;
+  endDate?: string;
+  notes?: string;
+  status?: OutreachApplicationStatus;
+  source: 'coordinator_outreach' | 'company_offer';
+}): Promise<string | null> {
+  const user = auth.currentUser;
+  if (!isFirebaseConfigured || !user?.emailVerified || !input.schoolId) return null;
+  const uid = sanitizeSafeId(user.uid);
+  const safeSchoolId = sanitizeSafeId(input.schoolId);
+  const safeAppId = sanitizeSafeId(
+    input.id || `outreach_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+  );
+  const path = `schools/${safeSchoolId}/outreachApplications/${safeAppId}`;
+
+  const allowedStatuses: OutreachApplicationStatus[] = [
+    'Pending Response',
+    'In Discussion',
+    'Approved',
+    'Closed',
+  ];
+  const finalStatus: OutreachApplicationStatus =
+    input.source === 'company_offer'
+      ? 'Pending Response'
+      : input.status && allowedStatuses.includes(input.status)
+        ? input.status
+        : 'Pending Response';
+
+  try {
+    const schoolSnap = await getDoc(doc(db, 'schools', safeSchoolId));
+    if (!schoolSnap.exists()) return null;
+
+    await setDoc(doc(db, 'schools', safeSchoolId, 'outreachApplications', safeAppId), {
+      schoolId: safeSchoolId,
+      schoolName: clampStr(input.schoolName, 120) || 'Verified School',
+      companyName: clampStr(input.companyName, 120) || 'Partner Company',
+      industryType: clampStr(input.industryType || '', 80),
+      contactPerson: clampStr(input.contactPerson, 100) || 'Contact Person',
+      contactEmailOrPhone: clampStr(input.contactEmailOrPhone, 140) || 'Pending contact',
+      opportunityType: clampStr(input.opportunityType, 80) || 'Learnership',
+      targetGrades: clampStr(input.targetGrades || '', 80),
+      dateApproached: clampStr(input.dateApproached || todayYYYYMMDD(), 32),
+      learnerSpots: Math.min(10000, Math.max(0, Math.trunc(Number(input.learnerSpots) || 0))),
+      startDate: clampStr(input.startDate || '', 32),
+      endDate: clampStr(input.endDate || '', 32),
+      notes: clampStr(input.notes || '', 2000),
+      status: finalStatus,
+      source: input.source,
+      submittedByUid: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return safeAppId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+    return null;
+  }
+}
+
+export async function updateCloudOutreachApplication(
+  schoolId: string,
+  applicationId: string,
+  updates: Partial<{
+    companyName: string;
+    industryType: string;
+    contactPerson: string;
+    contactEmailOrPhone: string;
+    opportunityType: string;
+    targetGrades: string;
+    dateApproached: string;
+    learnerSpots: number;
+    startDate: string;
+    endDate: string;
+    notes: string;
+    status: OutreachApplicationStatus;
+  }>
+): Promise<boolean> {
+  const user = auth.currentUser;
+  if (!isFirebaseConfigured || !user?.emailVerified || !schoolId || !applicationId) return false;
+  const safeSchoolId = sanitizeSafeId(schoolId);
+  const safeAppId = sanitizeSafeId(applicationId);
+  const refDoc = doc(db, 'schools', safeSchoolId, 'outreachApplications', safeAppId);
+  const path = `schools/${safeSchoolId}/outreachApplications/${safeAppId}`;
+
+  try {
+    const snap = await getDoc(refDoc);
+    if (!snap.exists()) return false;
+    const existing = snap.data();
+    await updateDoc(refDoc, {
+      schoolId: existing.schoolId,
+      schoolName: existing.schoolName,
+      companyName:
+        updates.companyName !== undefined
+          ? clampStr(updates.companyName, 120) || existing.companyName
+          : existing.companyName,
+      industryType:
+        updates.industryType !== undefined
+          ? clampStr(updates.industryType, 80)
+          : existing.industryType,
+      contactPerson:
+        updates.contactPerson !== undefined
+          ? clampStr(updates.contactPerson, 100) || existing.contactPerson
+          : existing.contactPerson,
+      contactEmailOrPhone:
+        updates.contactEmailOrPhone !== undefined
+          ? clampStr(updates.contactEmailOrPhone, 140) || existing.contactEmailOrPhone
+          : existing.contactEmailOrPhone,
+      opportunityType:
+        updates.opportunityType !== undefined
+          ? clampStr(updates.opportunityType, 80) || existing.opportunityType
+          : existing.opportunityType,
+      targetGrades:
+        updates.targetGrades !== undefined
+          ? clampStr(updates.targetGrades, 80)
+          : existing.targetGrades,
+      dateApproached:
+        updates.dateApproached !== undefined
+          ? clampStr(updates.dateApproached, 32)
+          : existing.dateApproached,
+      learnerSpots:
+        updates.learnerSpots !== undefined
+          ? Math.min(10000, Math.max(0, Math.trunc(Number(updates.learnerSpots) || 0)))
+          : existing.learnerSpots,
+      startDate:
+        updates.startDate !== undefined ? clampStr(updates.startDate, 32) : existing.startDate,
+      endDate: updates.endDate !== undefined ? clampStr(updates.endDate, 32) : existing.endDate,
+      notes: updates.notes !== undefined ? clampStr(updates.notes, 2000) : existing.notes,
+      status: updates.status !== undefined ? updates.status : existing.status,
+      source: existing.source,
+      submittedByUid: existing.submittedByUid,
+      createdAt: existing.createdAt,
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+    return false;
+  }
+}
+
+export async function approveAndPublishCloudOutreach(input: {
+  schoolId: string;
+  schoolName: string;
+  application: SchoolOutreachApplication;
+  learnerSpots: number;
+  startDate: string;
+  endDate: string;
+  publishedByName: string;
+  partnershipId?: string;
+}): Promise<string | null> {
+  const user = auth.currentUser;
+  if (!isFirebaseConfigured || !user?.emailVerified) return null;
+  const uid = sanitizeSafeId(user.uid);
+  const safeSchoolId = sanitizeSafeId(input.schoolId);
+  const safeAppId = sanitizeSafeId(input.application.id);
+  const safePartnershipId = sanitizeSafeId(
+    input.partnershipId || `part_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+  );
+  const path = `schools/${safeSchoolId}/partnerships/${safePartnershipId}`;
+
+  try {
+    const appRef = doc(db, 'schools', safeSchoolId, 'outreachApplications', safeAppId);
+    const appSnap = await getDoc(appRef);
+    const batch = writeBatch(db);
+    const spots = Math.min(10000, Math.max(1, Math.trunc(Number(input.learnerSpots) || 1)));
+
+    if (appSnap.exists()) {
+      batch.update(appRef, {
+        status: 'Approved',
+        learnerSpots: spots,
+        startDate: clampStr(input.startDate, 32),
+        endDate: clampStr(input.endDate, 32),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    batch.set(doc(db, 'schools', safeSchoolId, 'partnerships', safePartnershipId), {
+      schoolId: safeSchoolId,
+      schoolName: clampStr(input.schoolName || input.application.schoolName, 120) || 'Verified School',
+      companyName: clampStr(input.application.companyName, 120) || 'Partner Company',
+      opportunityType: clampStr(input.application.opportunityType, 80) || 'Learnership',
+      targetGrades: clampStr(input.application.targetGrades || 'All Grades', 80) || 'All Grades',
+      learnerSpots: spots,
+      startDate: clampStr(input.startDate, 32) || todayYYYYMMDD(),
+      endDate: clampStr(input.endDate, 32) || todayYYYYMMDD(),
+      notes: clampStr(input.application.notes || '', 1000),
+      status: 'active',
+      applicationId: safeAppId,
+      publishedByUid: uid,
+      publishedByName: clampStr(input.publishedByName || user.displayName || 'School Coordinator', 80),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+    return safePartnershipId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+    return null;
+  }
+}
+
+export async function submitCloudPartnershipInterest(input: {
+  id?: string;
+  schoolId: string;
+  partnershipId: string;
+  companyName: string;
+  learnerName: string;
+  grade: string;
+  guardianName: string;
+  guardianPhone: string;
+}): Promise<string | null> {
+  const user = auth.currentUser;
+  if (!isFirebaseConfigured || !user?.emailVerified) return null;
+  const uid = sanitizeSafeId(user.uid);
+  const safeSchoolId = sanitizeSafeId(input.schoolId);
+  const safePid = sanitizeSafeId(input.partnershipId);
+  const safeInterestId = sanitizeSafeId(
+    input.id || `int_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+  );
+  const path = `schools/${safeSchoolId}/partnershipInterests/${safeInterestId}`;
+
+  try {
+    await setDoc(doc(db, 'schools', safeSchoolId, 'partnershipInterests', safeInterestId), {
+      schoolId: safeSchoolId,
+      partnershipId: safePid,
+      companyName: clampStr(input.companyName, 120) || 'Partner Company',
+      learnerName: clampStr(input.learnerName, 100),
+      grade: clampStr(input.grade, 40),
+      guardianName: clampStr(input.guardianName, 100),
+      contactPhone: clampStr(input.guardianPhone, 40),
+      consentConfirmed: true,
+      submittedByUid: uid,
+      createdAt: serverTimestamp(),
+    });
+    return safeInterestId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+    return null;
+  }
+}
+
+export async function getCloudFirebaseIdToken(): Promise<string | null> {
+  const user = auth.currentUser;
+  if (!isFirebaseConfigured || !user) return null;
+  try {
+    return await user.getIdToken();
+  } catch {
+    return null;
+  }
+}
+
+export async function saveCloudUserFcmToken(fcmToken: string): Promise<boolean> {
+  const user = auth.currentUser;
+  const cleanToken = (fcmToken || '').trim();
+  if (
+    !isFirebaseConfigured ||
+    !user ||
+    cleanToken.length < 20 ||
+    cleanToken.length > 512
+  ) {
+    return false;
+  }
+
+  const uid = sanitizeSafeId(user.uid);
+  const path = `users/${uid}`;
+  const privateRef = doc(db, 'users', uid);
+
+  try {
+    const snap = await getDoc(privateRef);
+    if (!snap.exists()) {
+      return false;
+    }
+    const existingData = snap.data();
+    const currentTokens = Array.isArray(existingData?.fcmTokens)
+      ? existingData.fcmTokens.filter(
+          (t): t is string => typeof t === 'string' && t.length >= 20 && t.length <= 512
+        )
+      : [];
+
+    if (currentTokens.includes(cleanToken) && existingData?.fcmToken === cleanToken) {
+      return true;
+    }
+
+    const deduped = [...currentTokens.filter((t) => t !== cleanToken).slice(-9), cleanToken];
+    await updateDoc(privateRef, {
+      fcmToken: cleanToken,
+      fcmTokens: deduped,
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function getCloudUserFcmTokens(recipientUid: string): Promise<string[]> {
+  const user = auth.currentUser;
+  const safeUid = sanitizeSafeId(recipientUid);
+  if (!isFirebaseConfigured || !user || !safeUid) {
+    return [];
+  }
+  const path = `users/${safeUid}`;
+  try {
+    const snap = await getDoc(doc(db, 'users', safeUid));
+    if (!snap.exists()) return [];
+    const data = snap.data();
+    const collected = new Set<string>();
+    if (
+      typeof data?.fcmToken === 'string' &&
+      data.fcmToken.length >= 20 &&
+      data.fcmToken.length <= 512
+    ) {
+      collected.add(data.fcmToken);
+    }
+    if (Array.isArray(data?.fcmTokens)) {
+      data.fcmTokens.forEach((t) => {
+        if (typeof t === 'string' && t.length >= 20 && t.length <= 512) {
+          collected.add(t);
+        }
+      });
+    }
+    return Array.from(collected);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export type SchoolStagePushType =
+  | 'message'
+  | 'call'
+  | 'voice_call'
+  | 'video_call'
+  | 'missed_call'
+  | 'page';
+
+/**
+ * Reads the recipient's saved `fcmTokens` from Firestore and posts a background
+ * push payload to the configurable `PUSH_WEBHOOK_URL` (e.g., a free Cloudflare
+ * Worker or OneSignal relay — zero Firebase Blaze Cloud Functions needed).
+ */
+export async function sendPushNotification(
+  recipientUid: string,
+  title: string,
+  body: string,
+  chatId: string,
+  type: SchoolStagePushType = 'message',
+  options?: {
+    callId?: string;
+    callType?: 'audio' | 'video';
+    tag?: string;
+    url?: string;
+    senderName?: string;
+    senderAvatarKey?: string;
+  }
+): Promise<boolean> {
+  const safeRecipientUid = sanitizeSafeId(recipientUid);
+  if (!safeRecipientUid || !isFirebaseConfigured || !auth.currentUser) {
+    return false;
+  }
+
+  let fcmTokens: string[] = [];
+  try {
+    fcmTokens = await getCloudUserFcmTokens(safeRecipientUid);
+  } catch {
+    fcmTokens = [];
+  }
+
+  const webhookUrl = (PUSH_WEBHOOK_URL || '').trim();
+  if (!webhookUrl) {
+    return false;
+  }
+
+  const normalizedKind =
+    type === 'call' || type === 'voice_call' || type === 'video_call' ? 'call' : type;
+  const resolvedCallType: 'audio' | 'video' =
+    options?.callType === 'video' || type === 'video_call' ? 'video' : 'audio';
+  const resolvedUrl =
+    options?.url ||
+    (normalizedKind === 'call' && options?.callId
+      ? `/?call=${encodeURIComponent(options.callId)}${
+          chatId ? `&chat=${encodeURIComponent(chatId)}` : ''
+        }`
+      : chatId
+      ? `/?chat=${encodeURIComponent(chatId)}`
+      : '/chats');
+
+  if (fcmTokens.length === 0) {
+    return false;
+  }
+
+  try {
+    const res = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        recipientUid: safeRecipientUid,
+        fcmTokens,
+        tokens: fcmTokens,
+        title: clampStr(title || 'SchoolStage', 120),
+        body: clampStr(body || 'New activity on SchoolStage', 240),
+        chatId: clampStr(chatId || '', 128),
+        threadId: clampStr(chatId || '', 128),
+        type,
+        kind: normalizedKind,
+        callId: options?.callId || '',
+        callType: resolvedCallType,
+        tag: options?.tag || options?.callId || (chatId ? `msg-${chatId}` : 'schoolstage-alert'),
+        url: resolvedUrl,
+        icon: '/icon-192.png',
+        senderName: options?.senderName || title,
+        senderAvatarKey: options?.senderAvatarKey || '',
+        vibrate: normalizedKind === 'call' ? [500, 200, 500, 200, 500] : [200, 100, 200],
+        requireInteraction: normalizedKind === 'call' || normalizedKind === 'missed_call',
+      }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+// =============================================================================
+// Shared Real-Time Friend Requests (Firestore `friendRequests` collection)
+// =============================================================================
+
+export interface CloudFriendRequestDoc {
+  id: string;
+  senderId: string;
+  senderName: string;
+  senderSchool: string;
+  receiverId: string;
+  status: 'pending' | 'accepted' | 'declined';
+  createdAt: string;
+  createdAtMs: number;
+}
+
+export function buildFriendRequestDocId(senderId: string, receiverId: string): string {
+  const safeSender = clampStr(senderId.replace(/[^a-zA-Z0-9_-]/g, ''), 56);
+  const safeReceiver = clampStr(receiverId.replace(/[^a-zA-Z0-9_-]/g, ''), 56);
+  return `${safeSender}__${safeReceiver}`;
+}
+
+export function mapCloudFriendRequestToContactRequest(req: CloudFriendRequestDoc): ContactRequest {
+  return {
+    id: req.id,
+    fromUserId: req.senderId,
+    toUserId: req.receiverId,
+    senderName: req.senderName,
+    senderSchool: req.senderSchool,
+    message: `${req.senderName} sent you a friend request on SchoolStage.`,
+    createdAt: req.createdAt,
+    createdAtMs: req.createdAtMs,
+    status: req.status,
+    source: 'firestore',
+  };
+}
+
+function parseCloudFriendRequestSnap(
+  docId: string,
+  data: Record<string, unknown>
+): CloudFriendRequestDoc | null {
+  const senderId = typeof data.senderId === 'string' ? data.senderId : '';
+  const receiverId = typeof data.receiverId === 'string' ? data.receiverId : '';
+  const status = data.status;
+  if (
+    !senderId ||
+    !receiverId ||
+    (status !== 'pending' && status !== 'accepted' && status !== 'declined')
+  ) {
+    return null;
+  }
+  const ts = data.createdAt;
+  const createdAtMs =
+    ts instanceof Timestamp
+      ? ts.toMillis()
+      : typeof ts === 'object' && ts !== null && 'seconds' in ts
+      ? Number((ts as { seconds: number }).seconds) * 1000
+      : Date.now();
+  return {
+    id: docId,
+    senderId,
+    senderName: clampStr(typeof data.senderName === 'string' ? data.senderName : 'SchoolStage Member', 100) || 'SchoolStage Member',
+    senderSchool: clampStr(typeof data.senderSchool === 'string' ? data.senderSchool : '', 140),
+    receiverId,
+    status,
+    createdAtMs,
+    createdAt: new Date(createdAtMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+  };
+}
+
+export async function sendCloudFriendRequest(input: {
+  receiverId: string;
+  senderName: string;
+  senderSchool?: string;
+}): Promise<{ ok: true; request: CloudFriendRequestDoc } | { ok: false; error: string }> {
+  const fbUser = auth.currentUser;
+  if (!isFirebaseConfigured || !fbUser) {
+    return {
+      ok: false,
+      error: 'Connect Cloud Sync in Profile to send real-time friend requests.',
+    };
+  }
+  const senderId = fbUser.uid;
+  const receiverId = (input.receiverId || '').trim();
+  if (!receiverId || !SAFE_ID_REGEX.test(receiverId)) {
+    return { ok: false, error: 'Invalid recipient ID.' };
+  }
+  if (senderId === receiverId) {
+    return { ok: false, error: 'You cannot send a friend request to yourself.' };
+  }
+  const senderName = clampStr(input.senderName || 'SchoolStage Member', 100) || 'SchoolStage Member';
+  const senderSchool = clampStr(input.senderSchool || '', 140);
+  const requestId = buildFriendRequestDocId(senderId, receiverId);
+  const path = `friendRequests/${requestId}`;
+  const reqRef = doc(db, 'friendRequests', requestId);
+
+  try {
+    const existing = await getDoc(reqRef).catch(() => null);
+    if (existing?.exists()) {
+      const existingStatus = existing.data()?.status;
+      if (existingStatus === 'pending') {
+        const parsed = parseCloudFriendRequestSnap(existing.id, existing.data() as Record<string, unknown>);
+        if (parsed) {
+          return { ok: true, request: parsed };
+        }
+      }
+      if (existingStatus === 'declined') {
+        await updateDoc(reqRef, {
+          status: 'pending',
+          senderName,
+          senderSchool,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const parsed = parseCloudFriendRequestSnap(existing.id, existing.data() as Record<string, unknown>);
+        if (parsed) {
+          return { ok: true, request: parsed };
+        }
+      }
+    } else {
+      await setDoc(reqRef, {
+        senderId,
+        senderName,
+        senderSchool,
+        receiverId,
+        status: 'pending',
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    const nowMs = Date.now();
+    const request: CloudFriendRequestDoc = {
+      id: requestId,
+      senderId,
+      senderName,
+      senderSchool,
+      receiverId,
+      status: 'pending',
+      createdAtMs: nowMs,
+      createdAt: new Date(nowMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    };
+
+    void sendPushNotification(
+      receiverId,
+      senderName,
+      'Sent you a friend request on SchoolStage',
+      '',
+      'message',
+      {
+        url: '/find-friends',
+        tag: `friend-req-${requestId}`,
+        senderName,
+      }
+    ).catch(() => {});
+
+    return { ok: true, request };
+  } catch (err) {
+    try {
+      handleFirestoreError(err, OperationType.WRITE, path);
+    } catch {
+      // swallow after structured logging
+    }
+    return {
+      ok: false,
+      error: 'Could not send friend request right now. Please try again.',
+    };
+  }
+}
+
+export async function respondCloudFriendRequest(
+  requestId: string,
+  status: 'accepted' | 'declined'
+): Promise<{ ok: boolean; error?: string }> {
+  const fbUser = auth.currentUser;
+  if (!isFirebaseConfigured || !fbUser) {
+    return { ok: false, error: 'Connect Cloud Sync in Profile to respond to friend requests.' };
+  }
+  const safeId = (requestId || '').trim();
+  if (!safeId || !SAFE_ID_REGEX.test(safeId)) {
+    return { ok: false, error: 'Invalid request ID.' };
+  }
+  const path = `friendRequests/${safeId}`;
+  try {
+    await updateDoc(doc(db, 'friendRequests', safeId), {
+      status,
+      updatedAt: serverTimestamp(),
+    });
+    return { ok: true };
+  } catch (err) {
+    try {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    } catch {
+      // swallow after structured logging
+    }
+    return { ok: false, error: 'Could not update friend request status.' };
+  }
+}
+
+export function subscribeCloudFriendRequests(
+  userUid: string,
+  handlers: {
+    onIncoming: (requests: CloudFriendRequestDoc[]) => void;
+    onOutgoing: (requests: CloudFriendRequestDoc[]) => void;
+    onError?: (err: unknown) => void;
+  }
+): Unsubscribe {
+  if (!isFirebaseConfigured || !userUid || !SAFE_ID_REGEX.test(userUid)) {
+    return () => {};
+  }
+
+  const incomingQuery = query(
+    collection(db, 'friendRequests'),
+    where('receiverId', '==', userUid),
+    where('status', '==', 'pending'),
+    limit(100)
+  );
+  const outgoingQuery = query(
+    collection(db, 'friendRequests'),
+    where('senderId', '==', userUid),
+    where('status', '==', 'pending'),
+    limit(100)
+  );
+
+  const unsubIncoming = onSnapshot(
+    incomingQuery,
+    (snapshot) => {
+      const items = snapshot.docs
+        .map((d) => parseCloudFriendRequestSnap(d.id, d.data() as Record<string, unknown>))
+        .filter((item): item is CloudFriendRequestDoc => Boolean(item))
+        .sort((a, b) => b.createdAtMs - a.createdAtMs);
+      handlers.onIncoming(items);
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, 'friendRequests');
+      } catch {
+        // swallow after structured logging
+      }
+      handlers.onError?.(err);
+    }
+  );
+
+  const unsubOutgoing = onSnapshot(
+    outgoingQuery,
+    (snapshot) => {
+      const items = snapshot.docs
+        .map((d) => parseCloudFriendRequestSnap(d.id, d.data() as Record<string, unknown>))
+        .filter((item): item is CloudFriendRequestDoc => Boolean(item))
+        .sort((a, b) => b.createdAtMs - a.createdAtMs);
+      handlers.onOutgoing(items);
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, 'friendRequests');
+      } catch {
+        // swallow after structured logging
+      }
+      handlers.onError?.(err);
+    }
+  );
+
+  return () => {
+    unsubIncoming();
+    unsubOutgoing();
+  };
+}
+
+export interface AcceptedFriendSummary {
+  peerUid: string;
+  displayName?: string;
+  schoolName?: string;
+  acceptedAtMs: number;
+}
+
+/**
+ * Listens in real time to all accepted friend relationships in Firestore's
+ * `friendRequests` collection (both directions: sent or received) so every
+ * accepted friend immediately appears on the main Chats screen even before
+ * the first message is sent.
+ */
+export function subscribeCloudAcceptedFriends(
+  userUid: string,
+  onAccepted: (friends: AcceptedFriendSummary[]) => void
+): Unsubscribe {
+  if (!isFirebaseConfigured || !userUid || !SAFE_ID_REGEX.test(userUid)) {
+    return () => {};
+  }
+
+  let fromReceived: AcceptedFriendSummary[] = [];
+  let fromSent: AcceptedFriendSummary[] = [];
+
+  const emitMerged = () => {
+    const map = new Map<string, AcceptedFriendSummary>();
+    for (const item of [...fromReceived, ...fromSent]) {
+      if (!item.peerUid || item.peerUid === userUid) continue;
+      const existing = map.get(item.peerUid);
+      if (!existing || item.acceptedAtMs >= existing.acceptedAtMs) {
+        map.set(item.peerUid, {
+          peerUid: item.peerUid,
+          displayName: item.displayName || existing?.displayName,
+          schoolName: item.schoolName || existing?.schoolName,
+          acceptedAtMs: Math.max(item.acceptedAtMs, existing?.acceptedAtMs || 0),
+        });
+      }
+    }
+    onAccepted(Array.from(map.values()).sort((a, b) => b.acceptedAtMs - a.acceptedAtMs));
+  };
+
+  const receivedAcceptedQuery = query(
+    collection(db, 'friendRequests'),
+    where('receiverId', '==', userUid),
+    where('status', '==', 'accepted'),
+    limit(200)
+  );
+  const sentAcceptedQuery = query(
+    collection(db, 'friendRequests'),
+    where('senderId', '==', userUid),
+    where('status', '==', 'accepted'),
+    limit(200)
+  );
+
+  const unsubReceived = onSnapshot(
+    receivedAcceptedQuery,
+    (snapshot) => {
+      fromReceived = snapshot.docs
+        .map((d) => parseCloudFriendRequestSnap(d.id, d.data() as Record<string, unknown>))
+        .filter((item): item is CloudFriendRequestDoc => Boolean(item))
+        .map((item) => ({
+          peerUid: item.senderId,
+          displayName: item.senderName,
+          schoolName: item.senderSchool,
+          acceptedAtMs: item.createdAtMs,
+        }));
+      emitMerged();
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, 'friendRequests');
+      } catch {
+        // swallow after structured logging
+      }
+    }
+  );
+
+  const unsubSent = onSnapshot(
+    sentAcceptedQuery,
+    (snapshot) => {
+      fromSent = snapshot.docs
+        .map((d) => parseCloudFriendRequestSnap(d.id, d.data() as Record<string, unknown>))
+        .filter((item): item is CloudFriendRequestDoc => Boolean(item))
+        .map((item) => ({
+          peerUid: item.receiverId,
+          acceptedAtMs: item.createdAtMs,
+        }));
+      emitMerged();
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, 'friendRequests');
+      } catch {
+        // swallow after structured logging
+      }
+    }
+  );
+
+  return () => {
+    unsubReceived();
+    unsubSent();
+  };
+}
+
+

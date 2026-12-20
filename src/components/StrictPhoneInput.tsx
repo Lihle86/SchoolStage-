@@ -49,13 +49,17 @@ export const StrictPhoneInput: React.FC<StrictPhoneInputProps> = ({
       : null);
 
   const handleDigitsChange = (rawInput: string) => {
-    // Strip all spaces immediately as the user types or pastes
+    // Strip spaces, dashes, parentheses, and non-digits immediately
     let clean = stripPhoneSpacesAndNonDigits(rawInput);
 
-    // If user pastes full "+27..." into the 9-digit box, keep the local digits if clear,
-    // OR if they typed leading 0, preserve it briefly and show the rejection error so they see why!
-    if (isSouthAfrica && clean.startsWith('27') && clean.length === 11) {
+    // If user pastes full "+27..." or "062 236 5136", normalize smoothly to the 9 local digits;
+    // if they type an incomplete leading 0, preserve it and show the guidance error.
+    if (isSouthAfrica && clean.startsWith('270') && clean.length === 12) {
+      clean = clean.slice(3);
+    } else if (isSouthAfrica && clean.startsWith('27') && clean.length === 11) {
       clean = clean.slice(2);
+    } else if (isSouthAfrica && /^0[1-9]\d{8}$/.test(clean)) {
+      clean = clean.slice(1);
     }
 
     if (isSouthAfrica && clean.length > 9 && !clean.startsWith('0')) {

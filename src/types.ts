@@ -29,6 +29,110 @@ export type OrganizationType = 'School' | 'University / College' | 'Company';
 
 export type OfficialPageCategory = 'school' | 'university_department' | 'company';
 
+export type SchoolInstitutionCategory =
+  | 'Primary'
+  | 'High School'
+  | 'Special Needs'
+  | 'TVET'
+  | 'University'
+  | 'Second-Chance';
+
+export const SCHOOL_INSTITUTION_CATEGORIES: SchoolInstitutionCategory[] = [
+  'Primary',
+  'High School',
+  'Special Needs',
+  'TVET',
+  'University',
+  'Second-Chance',
+];
+
+export type OutreachApplicationStatus =
+  | 'Pending Response'
+  | 'In Discussion'
+  | 'Approved'
+  | 'Closed';
+
+export const OUTREACH_APPLICATION_STATUSES: OutreachApplicationStatus[] = [
+  'Pending Response',
+  'In Discussion',
+  'Approved',
+  'Closed',
+];
+
+export interface SchoolOutreachApplication {
+  id: string;
+  schoolId: string;
+  schoolName: string;
+  companyName: string;
+  industryType: string;
+  contactPerson: string;
+  contactEmailOrPhone: string;
+  opportunityType: string;
+  targetGrades: string;
+  dateApproached: string;
+  notes: string;
+  status: OutreachApplicationStatus;
+  source: 'coordinator_outreach' | 'company_offer';
+  learnerSpots?: number;
+  startDate?: string;
+  endDate?: string;
+  publishedPartnershipId?: string;
+  submittedByUid?: string;
+  createdAt: string;
+  updatedAt: string;
+  createdAtIso?: string;
+  updatedAtIso?: string;
+}
+
+export interface SchoolPartnershipCard {
+  id: string;
+  schoolId: string;
+  schoolName: string;
+  companyName: string;
+  industryType?: string;
+  opportunityType: string;
+  targetGrades: string;
+  learnerSpots: number;
+  startDate: string;
+  endDate: string;
+  status: 'active' | 'archived';
+  outreachApplicationId?: string;
+  applicationId?: string;
+  notes?: string;
+  approvedByName?: string;
+  publishedByUid?: string;
+  publishedByName?: string;
+  createdAt: string;
+  createdAtIso?: string;
+}
+
+export interface SchoolPartnershipInterest {
+  id: string;
+  schoolId: string;
+  partnershipId: string;
+  companyName: string;
+  learnerName: string;
+  grade: string;
+  guardianName: string;
+  guardianPhone: string;
+  notes?: string;
+  consentConfirmed: boolean;
+  submittedByUid?: string;
+  createdAt: string;
+  createdAtIso?: string;
+}
+
+export interface SchoolTournamentEvent {
+  id: string;
+  schoolId: string;
+  title: string;
+  sportOrDiscipline: string;
+  eventDate: string;
+  venue: string;
+  participatingSchools: string;
+  sponsorOrHost?: string;
+}
+
 export type OpportunityPostTag =
   | 'Upcoming School Event / Celebrity Visit'
   | 'Student Achievement / Company Sponsorship'
@@ -69,27 +173,53 @@ export interface OrgAuthUser {
 }
 
 export type EducationLevel =
+  | 'Primary'
   | 'Primary School'
   | 'High School'
+  | 'Special Needs'
+  | 'TVET'
   | 'College'
+  | 'University'
   | 'University / Graduates';
 
 export interface EducationEntry {
   level: EducationLevel;
   schoolName: string;
+  institutionName?: string;
+  institutionLower?: string;
   year: string;
+  startYear?: string;
+  endYear?: string;
+}
+
+export interface SchoolAttendedEntry {
+  schoolName: string;
+  schoolNameLower: string;
+  level: EducationLevel;
+  startYear: string;
+  endYear: string;
 }
 
 export interface UserProfile {
   id: string;
   name: string;
+  fullName?: string;
   username?: string;
   firstName?: string;
   surname?: string;
+  searchName?: string;
+  searchFirstName?: string;
+  searchSurname?: string;
+  fullNameLowercase?: string;
   accountKind?: 'public' | 'org';
   role: UserRole;
   phone: string;
+  normalizedPhone?: string;
+  phoneNumber?: string;
+  phoneVerified?: boolean;
   email?: string;
+  authEmail?: string;
+  recoveryEmail?: string;
   verifiedOrgEmail?: string;
   organizationCode?: string;
   organizationName?: string;
@@ -102,6 +232,7 @@ export interface UserProfile {
   educationLevel?: EducationLevel;
   graduationYear?: string;
   educationHistory?: EducationEntry[];
+  schoolsAttended?: SchoolAttendedEntry[];
   grade?: string;
   isUnder18?: boolean;
   isVerifiedAdult?: boolean;
@@ -131,17 +262,30 @@ export type SuggestedFriendReason =
 
 export interface DiscoveryUser {
   id: string;
+  uid?: string;
   name: string;
+  fullName?: string;
+  displayName?: string;
+  firstName?: string;
+  surname?: string;
+  lastName?: string;
+  searchName?: string;
+  searchFirstName?: string;
+  searchSurname?: string;
+  fullNameLowercase?: string;
   username: string;
   phone?: string;
   accountKind: 'public' | 'org';
   role: UserRole;
   schoolName?: string;
+  institutionLowers?: string[];
   community?: string;
   province?: string;
   educationLevel?: EducationLevel;
   graduationYear?: string;
   educationHistory?: EducationEntry[];
+  schoolsAttended?: SchoolAttendedEntry[];
+  isPhoneContact?: boolean;
   matchBadge?: string;
   suggestionReason?: SuggestedFriendReason;
   secondaryReason?: string;
@@ -149,6 +293,8 @@ export interface DiscoveryUser {
   mutualFriendNames?: string[];
   suggestionScore?: number;
   avatarKey: string;
+  photoUrl?: string;
+  isCloudUser?: boolean;
   isUnder18?: boolean;
   isVerifiedAdult?: boolean;
   isOnline: boolean;
@@ -231,6 +377,9 @@ export interface OfficialPage {
   name: string;
   type: OrganizationType;
   pageType?: OfficialPageCategory;
+  institutionCategory?: SchoolInstitutionCategory;
+  country?: string;
+  provinceCity?: string;
   institutionName?: string;
   departmentName?: string;
   location: string;
@@ -244,6 +393,7 @@ export interface OfficialPage {
   createdByUid?: string;
   source?: 'cloud' | 'server';
   posts: OfficialPagePost[];
+  tournaments?: SchoolTournamentEvent[];
 }
 
 export type YoungStarTalentCategory =
@@ -431,7 +581,7 @@ export interface VoiceNotePayload {
   label: string;
 }
 
-export type MessageDeliveryStatus = 'sent' | 'delivered' | 'read';
+export type MessageDeliveryStatus = 'sending' | 'sent' | 'delivered' | 'read';
 
 export interface MissedCallRecord {
   id: string;
@@ -473,6 +623,9 @@ export interface ChatMessage {
   senderAvatarKey: string;
   kind: 'text' | 'location' | 'voice' | 'image' | 'video' | 'audio';
   status?: MessageDeliveryStatus;
+  pendingOffline?: boolean;
+  isForwarded?: boolean;
+  forwardedFrom?: string;
   text?: string;
   location?: SharedLocation;
   voiceNote?: VoiceNotePayload;
@@ -485,6 +638,14 @@ export interface ChatMessage {
   deletedForUserIds?: string[];
   deletedForEveryone?: boolean;
   deletedAt?: string;
+}
+
+export interface ForwardChatTarget {
+  type: 'private' | 'group';
+  userId?: string;
+  chatId?: string;
+  groupId?: string;
+  name?: string;
 }
 
 export type CallType = 'audio' | 'video';
@@ -518,6 +679,7 @@ export interface PrivateChatThread {
 export interface CommunityGroup {
   id: string;
   name: string;
+  photoUrl?: string;
   schoolId: string;
   schoolName: string;
   description: string;
@@ -532,9 +694,13 @@ export interface ContactRequest {
   id: string;
   fromUserId: string;
   toUserId: string;
+  senderName?: string;
+  senderSchool?: string;
   message: string;
   createdAt: string;
+  createdAtMs?: number;
   status: 'pending' | 'accepted' | 'declined' | 'blocked';
+  source?: 'firestore' | 'server';
 }
 
 export interface BrandOpportunity {

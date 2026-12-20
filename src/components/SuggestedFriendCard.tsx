@@ -23,46 +23,46 @@ interface SuggestedFriendCardProps {
 
 function getReasonVisuals(person: DiscoveryUser) {
   switch (person.suggestionReason) {
+    case 'contact':
+      return {
+        Icon: Contact,
+        labelClass: 'text-emerald-700',
+        iconClass: 'text-emerald-600',
+        cardBorder: 'border-emerald-300 bg-emerald-50/30',
+      };
     case 'classmate':
       return {
         Icon: GraduationCap,
-        badgeClass: 'bg-[#D4AF37]/25 border border-[#D4AF37] text-[#0E1F3D]',
-        iconClass: 'text-[#8C6A08]',
+        labelClass: 'text-[#8C6A08]',
+        iconClass: 'text-[#D4AF37]',
         cardBorder: 'border-[#D4AF37]/80 bg-[#FFFDF7]',
       };
     case 'mutual':
       return {
         Icon: Users,
-        badgeClass: 'bg-[#0E1F3D]/8 border border-[#0E1F3D]/15 text-[#0E1F3D]',
+        labelClass: 'text-[#0E1F3D]',
         iconClass: 'text-[#0E1F3D]',
-        cardBorder: 'border-slate-200 bg-white',
-      };
-    case 'contact':
-      return {
-        Icon: Contact,
-        badgeClass: 'bg-emerald-50 border border-emerald-200 text-emerald-900',
-        iconClass: 'text-emerald-700',
         cardBorder: 'border-slate-200 bg-white',
       };
     case 'recent-search':
       return {
         Icon: Search,
-        badgeClass: 'bg-sky-50 border border-sky-200 text-sky-900',
+        labelClass: 'text-sky-800',
         iconClass: 'text-sky-700',
         cardBorder: 'border-slate-200 bg-white',
       };
     case 'same-school':
       return {
         Icon: GraduationCap,
-        badgeClass: 'bg-amber-50 border border-amber-200 text-amber-950',
-        iconClass: 'text-amber-700',
+        labelClass: 'text-[#0E1F3D]',
+        iconClass: 'text-[#D4AF37]',
         cardBorder: 'border-slate-200 bg-white',
       };
     case 'community':
     default:
       return {
         Icon: MapPin,
-        badgeClass: 'bg-slate-100 border border-slate-200 text-slate-800',
+        labelClass: 'text-slate-700',
         iconClass: 'text-slate-600',
         cardBorder: 'border-slate-200 bg-white',
       };
@@ -84,7 +84,7 @@ export const SuggestedFriendCard: React.FC<SuggestedFriendCardProps> = ({
     (person.mutualFriendsCount && person.mutualFriendsCount > 0
       ? `${person.mutualFriendsCount} mutual friend${person.mutualFriendsCount === 1 ? '' : 's'}`
       : person.schoolName
-      ? `Same School • ${person.schoolName}`
+      ? `Alumni / Schoolmate • ${person.schoolName}`
       : 'Suggested on SchoolStage');
 
   const metaParts: string[] = [];
@@ -129,13 +129,13 @@ export const SuggestedFriendCard: React.FC<SuggestedFriendCardProps> = ({
           )}
         </div>
 
-        <div className="min-w-0 flex-1 space-y-1.5">
+        <div className="min-w-0 flex-1 space-y-1">
           <h3 className="font-display text-sm sm:text-base font-bold text-[#0E1F3D] leading-snug truncate">
             {person.name}
           </h3>
 
           <div
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold leading-tight max-w-full ${visuals.badgeClass}`}
+            className={`inline-flex items-center gap-1.5 text-xs font-bold leading-snug max-w-full ${visuals.labelClass}`}
           >
             <ReasonIcon className={`w-3.5 h-3.5 shrink-0 ${visuals.iconClass}`} />
             <span className="truncate">{reasonText}</span>
@@ -179,7 +179,7 @@ export const SuggestedFriendCard: React.FC<SuggestedFriendCardProps> = ({
             className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
           >
             <UserPlus className="w-4 h-4 text-[#D4AF37] shrink-0" />
-            <span>Add Friend / Message</span>
+            <span>{person.suggestionReason === 'contact' ? 'Message' : 'Connect / Message'}</span>
           </button>
           <button
             type="button"

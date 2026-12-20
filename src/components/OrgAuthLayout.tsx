@@ -41,7 +41,11 @@ export interface PublicAuthSessionPayload {
     name: string;
     username?: string;
     phone: string;
+    phoneNumber?: string;
+    phoneVerified?: boolean;
     email?: string;
+    authEmail?: string;
+    recoveryEmail?: string;
     schoolName?: string;
     educationLevel?: EducationLevel;
     graduationYear?: string;
@@ -209,8 +213,9 @@ export const OrgAuthLayout: React.FC<OrgAuthLayoutProps> = ({
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
               Public members can register in seconds using their cellphone number for Social Chats,
-              Voice/Video Calls, and 24-Hour Statuses. Physical Organization QR + official domain email
-              verification protects Official School &amp; Company Pages (/pages) from scammers.
+              Voice/Video Calls, and Permanent Updates. Physical Organization QR + official domain email
+              verification protects Official School Pages (/pages) while companies send offers
+              directly to school coordinators without public company profiles.
             </p>
           </div>
           <CommunityCounterBadge stats={communityStats} compact />

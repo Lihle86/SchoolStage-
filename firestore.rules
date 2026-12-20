@@ -25,8 +25,16 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function isVerifiedOrPhoneSignedIn() {
+      return isSignedIn();
+    }
+
     function isOwner(uid) {
       return isVerifiedSignedIn() && request.auth.uid == uid;
+    }
+
+    function isVerifiedOrPhoneOwner(uid) {
+      return isVerifiedOrPhoneSignedIn() && request.auth.uid == uid;
     }
 
     function isValidId(id) {
@@ -51,17 +59,77 @@ service cloud.firestore {
     function isValidEducationEntry(entry) {
       return entry is map
         && entry.keys().hasAll(['level', 'schoolName', 'year'])
-        && entry.keys().hasOnly(['level', 'schoolName', 'year'])
+        && entry.keys().hasOnly([
+          'level',
+          'schoolName',
+          'year',
+          'institutionName',
+          'institutionLower',
+          'startYear',
+          'endYear'
+        ])
         && entry.level is string && entry.level.size() <= 32
-        && entry.level in ['Primary School', 'High School', 'College', 'University / Graduates']
+        && entry.level in [
+          'Primary',
+          'Primary School',
+          'High School',
+          'Special Needs',
+          'TVET',
+          'College',
+          'University',
+          'University / Graduates'
+        ]
         && entry.schoolName is string && entry.schoolName.size() >= 1 && entry.schoolName.size() <= 120
-        && entry.year is string && entry.year.size() <= 8;
+        && entry.year is string && entry.year.size() <= 8
+        && (!('institutionName' in entry) || (entry.institutionName is string && entry.institutionName.size() <= 120))
+        && (!('institutionLower' in entry) || (entry.institutionLower is string && entry.institutionLower.size() <= 120))
+        && (!('startYear' in entry) || (entry.startYear is string && entry.startYear.size() <= 8))
+        && (!('endYear' in entry) || (entry.endYear is string && entry.endYear.size() <= 8));
     }
 
     function isValidEducationHistory(listVal) {
       return listVal is list
         && listVal.size() <= 10
         && (listVal.size() == 0 || isValidEducationEntry(listVal[0]));
+    }
+
+    function isValidSchoolAttendedEntry(entry) {
+      return entry is map
+        && entry.keys().hasAll(['schoolName', 'schoolNameLower', 'level', 'startYear', 'endYear'])
+        && entry.keys().hasOnly(['schoolName', 'schoolNameLower', 'level', 'startYear', 'endYear'])
+        && entry.schoolName is string && entry.schoolName.size() >= 1 && entry.schoolName.size() <= 120
+        && entry.schoolNameLower is string && entry.schoolNameLower.size() >= 1 && entry.schoolNameLower.size() <= 120
+        && entry.level is string && entry.level.size() <= 32
+        && entry.level in [
+          'Primary',
+          'Primary School',
+          'High School',
+          'Special Needs',
+          'TVET',
+          'College',
+          'University',
+          'University / Graduates'
+        ]
+        && entry.startYear is string && entry.startYear.size() <= 8
+        && entry.endYear is string && entry.endYear.size() <= 8;
+    }
+
+    function isValidSchoolsAttended(listVal) {
+      return listVal is list
+        && listVal.size() <= 10
+        && (listVal.size() == 0 || isValidSchoolAttendedEntry(listVal[0]));
+    }
+
+    function isValidInstitutionLowers(listVal) {
+      return listVal is list
+        && listVal.size() <= 10
+        && (listVal.size() == 0 || (listVal[0] is string && listVal[0].size() <= 120));
+    }
+
+    function isValidFcmTokensList(listVal) {
+      return listVal is list
+        && listVal.size() <= 10
+        && (listVal.size() == 0 || (listVal[0] is string && listVal[0].size() >= 20 && listVal[0].size() <= 512));
     }
 
     function isValidPublicProfile(data) {
@@ -87,13 +155,21 @@ service cloud.firestore {
           'uid',
           'schoolStageId',
           'name',
+          'fullName',
+          'firstName',
+          'surname',
           'nameLower',
+          'searchName',
+          'searchFirstName',
+          'searchSurname',
           'username',
           'schoolName',
           'schoolLower',
+          'institutionLowers',
           'educationLevel',
           'graduationYear',
           'educationHistory',
+          'schoolsAttended',
           'avatarKey',
           'role',
           'accountKind',
@@ -108,13 +184,21 @@ service cloud.firestore {
         && data.uid == request.auth.uid
         && isValidId(data.schoolStageId)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && (!('fullName' in data) || (data.fullName is string && data.fullName.size() <= 80))
+        && (!('firstName' in data) || (data.firstName is string && data.firstName.size() <= 60))
+        && (!('surname' in data) || (data.surname is string && data.surname.size() <= 60))
         && data.nameLower is string && data.nameLower.size() >= 1 && data.nameLower.size() <= 80
+        && (!('searchName' in data) || (data.searchName is string && data.searchName.size() <= 80))
+        && (!('searchFirstName' in data) || (data.searchFirstName is string && data.searchFirstName.size() <= 60))
+        && (!('searchSurname' in data) || (data.searchSurname is string && data.searchSurname.size() <= 60))
         && data.username is string && data.username.size() >= 1 && data.username.size() <= 60
         && data.schoolName is string && data.schoolName.size() <= 120
         && data.schoolLower is string && data.schoolLower.size() <= 120
-        && (!('educationLevel' in data) || (data.educationLevel is string && data.educationLevel.size() <= 32 && data.educationLevel in ['', 'Primary School', 'High School', 'College', 'University / Graduates']))
+        && (!('institutionLowers' in data) || isValidInstitutionLowers(data.institutionLowers))
+        && (!('educationLevel' in data) || (data.educationLevel is string && data.educationLevel.size() <= 32 && data.educationLevel in ['', 'Primary', 'Primary School', 'High School', 'Special Needs', 'TVET', 'College', 'University', 'University / Graduates']))
         && (!('graduationYear' in data) || (data.graduationYear is string && data.graduationYear.size() <= 8))
         && (!('educationHistory' in data) || isValidEducationHistory(data.educationHistory))
+        && (!('schoolsAttended' in data) || isValidSchoolsAttended(data.schoolsAttended))
         && data.avatarKey is string && data.avatarKey.size() >= 1 && data.avatarKey.size() <= 2048
         && data.role is string && data.role.size() <= 40
         && data.role in ['Public / Parent / Elder', 'Verified Learner']
@@ -133,7 +217,6 @@ service cloud.firestore {
           'uid',
           'schoolStageId',
           'name',
-          'phone',
           'email',
           'schoolName',
           'createdAt',
@@ -143,12 +226,31 @@ service cloud.firestore {
           'uid',
           'schoolStageId',
           'name',
+          'fullName',
+          'displayName',
+          'firstName',
+          'surname',
+          'lastName',
+          'searchName',
+          'searchFirstName',
+          'searchSurname',
+          'fullNameLowercase',
           'phone',
+          'normalizedPhone',
+          'phoneNumber',
+          'phoneVerified',
           'email',
+          'authEmail',
+          'recoveryEmail',
           'schoolName',
           'educationLevel',
           'graduationYear',
           'educationHistory',
+          'schoolsAttended',
+          'avatarKey',
+          'photoUrl',
+          'fcmToken',
+          'fcmTokens',
           'createdAt',
           'updatedAt'
         ])
@@ -156,16 +258,55 @@ service cloud.firestore {
         && data.uid == request.auth.uid
         && isValidId(data.schoolStageId)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
-        && data.phone is string
-        && data.phone.size() >= 8
-        && data.phone.size() <= 18
-        && data.phone.matches('^\\+[1-9][0-9]{7,14}$')
-        && (!data.phone.matches('^\\+27.*$') || data.phone.matches('^\\+27[1-9][0-9]{8}$'))
+        && (!('fullName' in data) || (data.fullName is string && data.fullName.size() <= 80))
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 80))
+        && (!('firstName' in data) || (data.firstName is string && data.firstName.size() <= 60))
+        && (!('surname' in data) || (data.surname is string && data.surname.size() <= 60))
+        && (!('lastName' in data) || (data.lastName is string && data.lastName.size() <= 60))
+        && (!('searchName' in data) || (data.searchName is string && data.searchName.size() <= 80))
+        && (!('searchFirstName' in data) || (data.searchFirstName is string && data.searchFirstName.size() <= 60))
+        && (!('searchSurname' in data) || (data.searchSurname is string && data.searchSurname.size() <= 60))
+        && (!('fullNameLowercase' in data) || (data.fullNameLowercase is string && data.fullNameLowercase.size() <= 120))
+        && (!('phone' in data) || (
+          data.phone is string
+          && data.phone.size() <= 18
+          && (data.phone == '' || (
+            data.phone.size() >= 8
+            && data.phone.matches('^\\+[1-9][0-9]{7,14}$')
+            && (!data.phone.matches('^\\+27.*$') || data.phone.matches('^\\+27[1-9][0-9]{8}$'))
+          ))
+        ))
+        && (!('normalizedPhone' in data) || (
+          data.normalizedPhone is string
+          && data.normalizedPhone.size() <= 18
+          && (data.normalizedPhone == '' || (
+            data.normalizedPhone.size() >= 8
+            && data.normalizedPhone.matches('^\\+[1-9][0-9]{7,14}$')
+            && (!data.normalizedPhone.matches('^\\+27.*$') || data.normalizedPhone.matches('^\\+27[1-9][0-9]{8}$'))
+          ))
+        ))
+        && (!('phoneNumber' in data) || (
+          data.phoneNumber is string
+          && data.phoneNumber.size() <= 18
+          && (data.phoneNumber == '' || (
+            data.phoneNumber.size() >= 8
+            && data.phoneNumber.matches('^\\+[1-9][0-9]{7,14}$')
+            && (!data.phoneNumber.matches('^\\+27.*$') || data.phoneNumber.matches('^\\+27[1-9][0-9]{8}$'))
+          ))
+        ))
+        && (!('phoneVerified' in data) || data.phoneVerified is bool)
         && data.email is string && data.email.size() <= 120
+        && (!('authEmail' in data) || (data.authEmail is string && data.authEmail.size() <= 160))
+        && (!('recoveryEmail' in data) || (data.recoveryEmail is string && data.recoveryEmail.size() <= 160))
         && data.schoolName is string && data.schoolName.size() <= 120
-        && (!('educationLevel' in data) || (data.educationLevel is string && data.educationLevel.size() <= 32 && data.educationLevel in ['', 'Primary School', 'High School', 'College', 'University / Graduates']))
+        && (!('educationLevel' in data) || (data.educationLevel is string && data.educationLevel.size() <= 32 && data.educationLevel in ['', 'Primary', 'Primary School', 'High School', 'Special Needs', 'TVET', 'College', 'University', 'University / Graduates']))
         && (!('graduationYear' in data) || (data.graduationYear is string && data.graduationYear.size() <= 8))
         && (!('educationHistory' in data) || isValidEducationHistory(data.educationHistory))
+        && (!('schoolsAttended' in data) || isValidSchoolsAttended(data.schoolsAttended))
+        && (!('avatarKey' in data) || (data.avatarKey is string && data.avatarKey.size() <= 2048))
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 2048))
+        && (!('fcmToken' in data) || (data.fcmToken is string && data.fcmToken.size() >= 20 && data.fcmToken.size() <= 512))
+        && (!('fcmTokens' in data) || isValidFcmTokensList(data.fcmTokens))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -238,6 +379,16 @@ service cloud.firestore {
         && data.claimed == true
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidPhoneRegistryRecord(data) {
+      return data.keys().hasAll(['uid', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'authEmail', 'recoveryEmail', 'createdAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && (!('authEmail' in data) || (data.authEmail is string && data.authEmail.size() <= 160))
+        && (!('recoveryEmail' in data) || (data.recoveryEmail is string && data.recoveryEmail.size() <= 160))
+        && data.createdAt is timestamp;
     }
 
     function isValidTypingStatusMap(m, uidA, uidB) {
@@ -340,6 +491,8 @@ service cloud.firestore {
           'senderAvatarKey',
           'kind',
           'status',
+          'isForwarded',
+          'forwardedFrom',
           'text',
           'mediaUrl',
           'mediaCaption',
@@ -348,6 +501,7 @@ service cloud.firestore {
           'voiceNote',
           'timestampLabel',
           'readByPeer',
+          'readAt',
           'deletedForUids',
           'deletedForEveryone',
           'deletedAt',
@@ -361,6 +515,8 @@ service cloud.firestore {
         && data.kind is string && data.kind.size() <= 16
         && data.kind in ['text', 'location', 'voice', 'image', 'video', 'audio']
         && (!('status' in data) || (data.status is string && data.status.size() <= 16 && data.status in ['sent', 'delivered', 'read']))
+        && (!('isForwarded' in data) || data.isForwarded is bool)
+        && (!('forwardedFrom' in data) || (data.forwardedFrom is string && data.forwardedFrom.size() <= 80))
         && (!('text' in data) || (data.text is string && data.text.size() <= 2000))
         && (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 2048))
         && (!('mediaCaption' in data) || (data.mediaCaption is string && data.mediaCaption.size() <= 500))
@@ -371,6 +527,7 @@ service cloud.firestore {
         && (!('deletedForEveryone' in data) || data.deletedForEveryone is bool)
         && (!('deletedAt' in data) || (data.deletedAt is string && data.deletedAt.size() <= 64))
         && (!('createdAtMs' in data) || (data.createdAtMs is number && data.createdAtMs >= 0))
+        && (!('readAt' in data) || data.readAt is timestamp)
         && data.timestampLabel is string && data.timestampLabel.size() >= 1 && data.timestampLabel.size() <= 40
         && data.readByPeer is bool
         && data.createdAt is timestamp
@@ -625,6 +782,9 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'name',
           'pageType',
+          'institutionCategory',
+          'country',
+          'provinceCity',
           'institutionName',
           'departmentName',
           'location',
@@ -640,6 +800,9 @@ service cloud.firestore {
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
         && data.pageType is string && data.pageType.size() <= 32
         && data.pageType in ['school', 'university_department', 'company']
+        && (!('institutionCategory' in data) || (data.institutionCategory is string && data.institutionCategory.size() <= 32 && data.institutionCategory in ['Primary', 'High School', 'Special Needs', 'TVET', 'University', 'Second-Chance']))
+        && (!('country' in data) || (data.country is string && data.country.size() <= 80))
+        && (!('provinceCity' in data) || (data.provinceCity is string && data.provinceCity.size() <= 120))
         && data.institutionName is string && data.institutionName.size() <= 120
         && data.departmentName is string && data.departmentName.size() <= 120
         && data.location is string && data.location.size() <= 120
@@ -830,6 +993,228 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidSchoolShowcase(data) {
+      return data.keys().hasAll([
+          'name',
+          'institutionCategory',
+          'country',
+          'provinceCity',
+          'verified',
+          'coordinatorUids',
+          'createdByUid',
+          'visibility',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'name',
+          'institutionCategory',
+          'country',
+          'provinceCity',
+          'verified',
+          'coordinatorUids',
+          'createdByUid',
+          'visibility',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.institutionCategory is string && data.institutionCategory.size() <= 32
+        && data.institutionCategory in ['Primary', 'High School', 'Special Needs', 'TVET', 'University', 'Second-Chance']
+        && data.country is string && data.country.size() >= 1 && data.country.size() <= 80
+        && data.provinceCity is string && data.provinceCity.size() >= 1 && data.provinceCity.size() <= 120
+        && data.verified is bool
+        && data.coordinatorUids is list && data.coordinatorUids.size() >= 1 && data.coordinatorUids.size() <= 20
+        && isValidId(data.coordinatorUids[0])
+        && isValidId(data.createdByUid)
+        && data.visibility is string && data.visibility.size() <= 16 && data.visibility == 'public'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSchoolOutreachApplication(data, schoolId) {
+      return data.keys().hasAll([
+          'schoolId',
+          'schoolName',
+          'companyName',
+          'industryType',
+          'contactPerson',
+          'contactEmailOrPhone',
+          'opportunityType',
+          'targetGrades',
+          'dateApproached',
+          'learnerSpots',
+          'startDate',
+          'endDate',
+          'notes',
+          'status',
+          'source',
+          'submittedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'schoolId',
+          'schoolName',
+          'companyName',
+          'industryType',
+          'contactPerson',
+          'contactEmailOrPhone',
+          'opportunityType',
+          'targetGrades',
+          'dateApproached',
+          'learnerSpots',
+          'startDate',
+          'endDate',
+          'notes',
+          'status',
+          'source',
+          'submittedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.schoolId)
+        && data.schoolId == schoolId
+        && data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 120
+        && data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 120
+        && data.industryType is string && data.industryType.size() <= 80
+        && data.contactPerson is string && data.contactPerson.size() >= 1 && data.contactPerson.size() <= 100
+        && data.contactEmailOrPhone is string && data.contactEmailOrPhone.size() >= 1 && data.contactEmailOrPhone.size() <= 140
+        && data.opportunityType is string && data.opportunityType.size() >= 1 && data.opportunityType.size() <= 80
+        && data.targetGrades is string && data.targetGrades.size() <= 80
+        && data.dateApproached is string && data.dateApproached.size() <= 32
+        && data.learnerSpots is int && data.learnerSpots >= 0 && data.learnerSpots <= 10000
+        && data.startDate is string && data.startDate.size() <= 32
+        && data.endDate is string && data.endDate.size() <= 32
+        && data.notes is string && data.notes.size() <= 2000
+        && data.status is string && data.status.size() <= 32
+        && data.status in ['Pending Response', 'In Discussion', 'Approved', 'Closed']
+        && data.source is string && data.source.size() <= 32
+        && data.source in ['coordinator_outreach', 'company_offer']
+        && isValidId(data.submittedByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSchoolPartnership(data, schoolId) {
+      return data.keys().hasAll([
+          'schoolId',
+          'schoolName',
+          'companyName',
+          'opportunityType',
+          'targetGrades',
+          'learnerSpots',
+          'startDate',
+          'endDate',
+          'notes',
+          'status',
+          'applicationId',
+          'publishedByUid',
+          'publishedByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'schoolId',
+          'schoolName',
+          'companyName',
+          'opportunityType',
+          'targetGrades',
+          'learnerSpots',
+          'startDate',
+          'endDate',
+          'notes',
+          'status',
+          'applicationId',
+          'publishedByUid',
+          'publishedByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.schoolId)
+        && data.schoolId == schoolId
+        && data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 120
+        && data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 120
+        && data.opportunityType is string && data.opportunityType.size() >= 1 && data.opportunityType.size() <= 80
+        && data.targetGrades is string && data.targetGrades.size() >= 1 && data.targetGrades.size() <= 80
+        && data.learnerSpots is int && data.learnerSpots >= 1 && data.learnerSpots <= 10000
+        && data.startDate is string && data.startDate.size() >= 1 && data.startDate.size() <= 32
+        && data.endDate is string && data.endDate.size() >= 1 && data.endDate.size() <= 32
+        && data.notes is string && data.notes.size() <= 1000
+        && data.status is string && data.status.size() <= 16 && data.status in ['active', 'archived']
+        && data.applicationId is string && data.applicationId.size() <= 128
+        && isValidId(data.publishedByUid)
+        && data.publishedByName is string && data.publishedByName.size() >= 1 && data.publishedByName.size() <= 80
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSchoolPartnershipInterest(data, schoolId) {
+      return data.keys().hasAll([
+          'schoolId',
+          'partnershipId',
+          'companyName',
+          'learnerName',
+          'grade',
+          'guardianName',
+          'contactPhone',
+          'consentConfirmed',
+          'submittedByUid',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'schoolId',
+          'partnershipId',
+          'companyName',
+          'learnerName',
+          'grade',
+          'guardianName',
+          'contactPhone',
+          'consentConfirmed',
+          'submittedByUid',
+          'createdAt'
+        ])
+        && isValidId(data.schoolId)
+        && data.schoolId == schoolId
+        && isValidId(data.partnershipId)
+        && data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 120
+        && data.learnerName is string && data.learnerName.size() >= 2 && data.learnerName.size() <= 100
+        && data.grade is string && data.grade.size() >= 1 && data.grade.size() <= 40
+        && data.guardianName is string && data.guardianName.size() >= 2 && data.guardianName.size() <= 100
+        && data.contactPhone is string && data.contactPhone.size() >= 5 && data.contactPhone.size() <= 40
+        && data.consentConfirmed is bool && data.consentConfirmed == true
+        && isValidId(data.submittedByUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidFriendRequest(data) {
+      return data.keys().hasAll([
+          'senderId',
+          'senderName',
+          'senderSchool',
+          'receiverId',
+          'status',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'senderId',
+          'senderName',
+          'senderSchool',
+          'receiverId',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.senderId)
+        && isValidId(data.receiverId)
+        && data.senderId != data.receiverId
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 100
+        && data.senderSchool is string && data.senderSchool.size() <= 140
+        && data.status in ['pending', 'accepted', 'declined']
+        && data.createdAt is timestamp
+        && (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
     // -------------------------------------------------------------------------
     // Relational Helpers
     // -------------------------------------------------------------------------
@@ -847,6 +1232,14 @@ service cloud.firestore {
       return request.auth.uid == callData.callerUid || request.auth.uid == callData.calleeUid;
     }
 
+    function isSchoolCoordinator(schoolId) {
+      return exists(/databases/$(database)/documents/schools/$(schoolId))
+        && (
+          request.auth.uid in get(/databases/$(database)/documents/schools/$(schoolId)).data.coordinatorUids
+          || get(/databases/$(database)/documents/schools/$(schoolId)).data.createdByUid == request.auth.uid
+        );
+    }
+
     // -------------------------------------------------------------------------
     // Startup Connection Check
     // -------------------------------------------------------------------------
@@ -859,8 +1252,7 @@ service cloud.firestore {
     // Public Directory Profiles (No Phone / Email PII)
     // -------------------------------------------------------------------------
     match /public_profiles/{profileId} {
-      allow get: if isVerifiedSignedIn() && isValidId(profileId);
-      allow list: if isVerifiedSignedIn() && resource.data.visibility == 'directory';
+      allow read: if isSignedIn();
 
       allow create: if isVerifiedSignedIn()
         && isValidId(profileId)
@@ -884,26 +1276,56 @@ service cloud.firestore {
           // Action: Update Presence
           incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'lastSeen', 'hideOnlineStatus', 'updatedAt']) ||
           // Action: Update Profile Info
-          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'nameLower', 'username', 'schoolName', 'schoolLower', 'educationLevel', 'graduationYear', 'educationHistory', 'avatarKey', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'fullName',
+            'firstName',
+            'surname',
+            'nameLower',
+            'searchName',
+            'searchFirstName',
+            'searchSurname',
+            'username',
+            'schoolName',
+            'schoolLower',
+            'institutionLowers',
+            'educationLevel',
+            'graduationYear',
+            'educationHistory',
+            'schoolsAttended',
+            'avatarKey',
+            'updatedAt'
+          ])
         );
 
       allow delete: if isOwner(profileId) && isValidId(profileId);
     }
 
     // -------------------------------------------------------------------------
-    // Owner-Only Private PII Records, Contacts & Followed Pages
+    // Registered User Records (Direct Authenticated Search + Owner-Only Writes)
     // -------------------------------------------------------------------------
     match /users/{userId} {
-      allow get: if isOwner(userId) && isValidId(userId);
-      allow list: if false;
+      allow read: if request.auth != null;
 
-      allow create: if isOwner(userId)
+      allow create: if request.auth != null
+        && request.auth.uid == userId
         && isValidId(userId)
         && isValidPrivateUser(incoming())
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          !('phoneVerified' in incoming())
+          || incoming().phoneVerified == false
+          || (
+            'phoneNumber' in incoming()
+            && 'phone_number' in request.auth.token
+            && request.auth.token.phone_number is string
+            && request.auth.token.phone_number == incoming().phoneNumber
+          )
+        );
 
-      allow update: if isOwner(userId)
+      allow update: if request.auth != null
+        && request.auth.uid == userId
         && isValidId(userId)
         && isValidPrivateUser(incoming())
         && incoming().uid == existing().uid
@@ -911,11 +1333,73 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action: Update Phone / Email / School / Education History
-          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'email', 'schoolName', 'educationLevel', 'graduationYear', 'educationHistory', 'updatedAt'])
+          !('phoneVerified' in incoming())
+          || incoming().phoneVerified == false
+          || (
+            'phoneVerified' in existing()
+            && existing().phoneVerified == true
+            && 'phoneNumber' in existing()
+            && 'phoneNumber' in incoming()
+            && incoming().phoneNumber == existing().phoneNumber
+          )
+          || (
+            'phoneNumber' in incoming()
+            && 'phone_number' in request.auth.token
+            && request.auth.token.phone_number is string
+            && request.auth.token.phone_number == incoming().phoneNumber
+          )
+        )
+        && (
+          // Action: Update Name / Phone / Email / School / Education History
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'fullName',
+            'displayName',
+            'firstName',
+            'surname',
+            'lastName',
+            'searchName',
+            'searchFirstName',
+            'searchSurname',
+            'fullNameLowercase',
+            'phone',
+            'normalizedPhone',
+            'phoneNumber',
+            'phoneVerified',
+            'email',
+            'authEmail',
+            'recoveryEmail',
+            'schoolName',
+            'educationLevel',
+            'graduationYear',
+            'educationHistory',
+            'schoolsAttended',
+            'avatarKey',
+            'photoUrl',
+            'updatedAt'
+          ])
+          ||
+          // Action: Register or Refresh FCM Web Push Device Tokens
+          incoming().diff(existing()).affectedKeys().hasOnly(['fcmToken', 'fcmTokens', 'updatedAt'])
         );
 
-      allow delete: if isOwner(userId) && isValidId(userId);
+      allow delete: if request.auth != null && request.auth.uid == userId && isValidId(userId);
+
+      // Strictly owner-only security credentials (salted PBKDF2 pinOrPasswordHash) — never readable by other users
+      match /security/{docId} {
+        allow get, list: if request.auth != null && request.auth.uid == userId && isValidId(userId);
+        allow create, update: if request.auth != null
+          && request.auth.uid == userId
+          && isValidId(userId)
+          && docId == 'credentials'
+          && incoming().keys().hasAll(['pinOrPasswordHash', 'updatedAt'])
+          && incoming().keys().hasOnly(['pinOrPasswordHash', 'updatedAt'])
+          && incoming().pinOrPasswordHash is string
+          && incoming().pinOrPasswordHash.size() >= 16
+          && incoming().pinOrPasswordHash.size() <= 256
+          && incoming().updatedAt == request.time;
+        allow delete: if request.auth != null && request.auth.uid == userId && isValidId(userId);
+      }
 
       match /contacts/{peerUid} {
         allow get: if isOwner(userId) && isValidId(userId) && isValidId(peerUid);
@@ -928,7 +1412,10 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && exists(/databases/$(database)/documents/users/$(userId))
-          && exists(/databases/$(database)/documents/public_profiles/$(peerUid));
+          && (
+            exists(/databases/$(database)/documents/users/$(peerUid))
+            || exists(/databases/$(database)/documents/public_profiles/$(peerUid))
+          );
 
         allow update: if isOwner(userId)
           && isValidId(userId)
@@ -944,10 +1431,10 @@ service cloud.firestore {
       }
 
       match /followedPages/{pageId} {
-        allow get: if isOwner(userId) && isValidId(userId) && isValidId(pageId);
-        allow list: if isVerifiedSignedIn() && resource.data.ownerUid == request.auth.uid;
+        allow get: if isVerifiedOrPhoneOwner(userId) && isValidId(userId) && isValidId(pageId);
+        allow list: if isVerifiedOrPhoneSignedIn() && resource.data.ownerUid == request.auth.uid;
 
-        allow create: if isOwner(userId)
+        allow create: if isVerifiedOrPhoneOwner(userId)
           && isValidId(userId)
           && isValidId(pageId)
           && isValidFollowedPageEdge(incoming(), userId, pageId)
@@ -956,7 +1443,7 @@ service cloud.firestore {
 
         allow update: if false;
 
-        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(pageId);
+        allow delete: if isVerifiedOrPhoneOwner(userId) && isValidId(userId) && isValidId(pageId);
       }
     }
 
@@ -1012,6 +1499,33 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------------------
+    // Lightweight Phone Registry Lookup (One Account Per Phone Number)
+    // -------------------------------------------------------------------------
+    match /phoneRegistry/{phoneId} {
+      allow get: if isValidNormalizedPhoneId(phoneId);
+      allow list: if false;
+
+      allow create: if isSignedIn()
+        && isValidNormalizedPhoneId(phoneId)
+        && isValidPhoneRegistryRecord(incoming())
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/users/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.normalizedPhone == phoneId;
+
+      allow update: if isSignedIn()
+        && isValidNormalizedPhoneId(phoneId)
+        && existing().uid == request.auth.uid
+        && isValidPhoneRegistryRecord(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['authEmail', 'recoveryEmail']);
+
+      allow delete: if isSignedIn()
+        && isValidNormalizedPhoneId(phoneId)
+        && existing().uid == request.auth.uid;
+    }
+
+    // -------------------------------------------------------------------------
     // Private Chat Threads & Permanent Messages (Master Gate Enforced)
     // -------------------------------------------------------------------------
     match /privateThreads/{threadId} {
@@ -1028,8 +1542,14 @@ service cloud.firestore {
         && (incoming().uidA == request.auth.uid || incoming().uidB == request.auth.uid)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/public_profiles/$(incoming().uidA))
-        && exists(/databases/$(database)/documents/public_profiles/$(incoming().uidB));
+        && (
+          exists(/databases/$(database)/documents/users/$(incoming().uidA))
+          || exists(/databases/$(database)/documents/public_profiles/$(incoming().uidA))
+        )
+        && (
+          exists(/databases/$(database)/documents/users/$(incoming().uidB))
+          || exists(/databases/$(database)/documents/public_profiles/$(incoming().uidB))
+        );
 
       allow update: if isVerifiedSignedIn()
         && isValidId(threadId)
@@ -1117,14 +1637,15 @@ service cloud.firestore {
               && incoming().readByPeer == existing().readByPeer
             )
             ||
-            // Action B: Receiver Marks Read (with status)
+            // Action B: Receiver Marks Read (with status and optional readAt serverTimestamp)
             (
               request.auth.uid != existing().senderUid
               && incoming().kind == existing().kind
-              && incoming().diff(existing()).affectedKeys().hasOnly(['readByPeer', 'status', 'updatedAt'])
+              && incoming().diff(existing()).affectedKeys().hasOnly(['readByPeer', 'status', 'readAt', 'updatedAt'])
               && existing().readByPeer == false
               && incoming().readByPeer == true
               && incoming().status == 'read'
+              && (!('readAt' in incoming()) || incoming().readAt == request.time)
             )
             ||
             // Action C: Receiver Marks Read (legacy flag only)
@@ -1488,18 +2009,19 @@ service cloud.firestore {
     // Official Pages (Schools, University Departments & Partner Companies)
     // -------------------------------------------------------------------------
     match /officialPages/{pageId} {
-      allow get: if isVerifiedSignedIn() && isValidId(pageId);
-      allow list: if isVerifiedSignedIn() && resource.data.visibility == 'public';
+      allow get: if isVerifiedOrPhoneSignedIn() && isValidId(pageId);
+      allow list: if isVerifiedOrPhoneSignedIn() && resource.data.visibility == 'public';
 
       allow create: if isVerifiedSignedIn()
         && isValidId(pageId)
         && isValidOfficialPage(incoming())
+        && incoming().pageType in ['school', 'university_department']
         && incoming().createdByUid == request.auth.uid
         && incoming().followersCount == 0
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if isVerifiedSignedIn()
+      allow update: if isVerifiedOrPhoneSignedIn()
         && isValidId(pageId)
         && isValidOfficialPage(incoming())
         && incoming().createdByUid == existing().createdByUid
@@ -1510,9 +2032,21 @@ service cloud.firestore {
         && (
           // Tier 1: Page Creator Updates Details
           (
-            existing().createdByUid == request.auth.uid
+            isVerifiedSignedIn()
+            && existing().createdByUid == request.auth.uid
             && incoming().followersCount == existing().followersCount
-            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'institutionName', 'departmentName', 'location', 'tagline', 'description', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name',
+              'institutionCategory',
+              'country',
+              'provinceCity',
+              'institutionName',
+              'departmentName',
+              'location',
+              'tagline',
+              'description',
+              'updatedAt'
+            ])
           )
           ||
           // Tier 2: Member Atomic Follow / Unfollow Toggle
@@ -1542,8 +2076,8 @@ service cloud.firestore {
     // Real-Time Official Page Updates & Opportunity Feed Posts
     // -------------------------------------------------------------------------
     match /officialPagePosts/{postId} {
-      allow get: if isVerifiedSignedIn() && isValidId(postId);
-      allow list: if isVerifiedSignedIn() && resource.data.visibility == 'public';
+      allow get: if isVerifiedOrPhoneSignedIn() && isValidId(postId);
+      allow list: if isVerifiedOrPhoneSignedIn() && resource.data.visibility == 'public';
 
       allow create: if isVerifiedSignedIn()
         && isValidId(postId)
@@ -1665,6 +2199,177 @@ service cloud.firestore {
       allow delete: if isVerifiedSignedIn()
         && isValidId(starId)
         && existing().creatorUid == request.auth.uid;
+    }
+
+    // -------------------------------------------------------------------------
+    // Verified Schools, Private Coordinator Outreach & Public Partnerships
+    // -------------------------------------------------------------------------
+    match /schools/{schoolId} {
+      allow get: if isVerifiedSignedIn() && isValidId(schoolId);
+      allow list: if isVerifiedSignedIn() && resource.data.visibility == 'public';
+
+      allow create: if isVerifiedSignedIn()
+        && isValidId(schoolId)
+        && isValidSchoolShowcase(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && request.auth.uid in incoming().coordinatorUids
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedSignedIn()
+        && isValidId(schoolId)
+        && isValidSchoolShowcase(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().visibility == existing().visibility
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isSchoolCoordinator(schoolId) ||
+          (
+            exists(/databases/$(database)/documents/public_profiles/$(request.auth.uid)) &&
+            get(/databases/$(database)/documents/public_profiles/$(request.auth.uid)).data.accountKind == 'org'
+          )
+        );
+
+      allow delete: if false;
+
+      // Private Coordinator Inbox & Outreach Log (Strictly Coordinator-Only Reads)
+      match /outreachApplications/{applicationId} {
+        allow get: if isVerifiedSignedIn()
+          && isValidId(schoolId)
+          && isValidId(applicationId)
+          && isSchoolCoordinator(schoolId);
+
+        allow list: if isVerifiedSignedIn()
+          && isValidId(schoolId)
+          && isSchoolCoordinator(schoolId);
+
+        allow create: if isVerifiedSignedIn()
+          && isValidId(schoolId)
+          && isValidId(applicationId)
+          && isValidSchoolOutreachApplication(incoming(), schoolId)
+          && incoming().submittedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            (incoming().source == 'coordinator_outreach' && isSchoolCoordinator(schoolId)) ||
+            (
+              incoming().source == 'company_offer' &&
+              incoming().status == 'Pending Response' &&
+              exists(/databases/$(database)/documents/schools/$(schoolId))
+            )
+          );
+
+        allow update: if isVerifiedSignedIn()
+          && isValidId(schoolId)
+          && isValidId(applicationId)
+          && isSchoolCoordinator(schoolId)
+          && isValidSchoolOutreachApplication(incoming(), schoolId)
+          && incoming().schoolId == existing().schoolId
+          && incoming().source == existing().source
+          && incoming().submittedByUid == existing().submittedByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+
+        allow delete: if false;
+      }
+
+      // Public Time-Bound Approved Partnerships (Auto-archived after End Date)
+      match /partnerships/{partnershipId} {
+        allow get: if isVerifiedOrPhoneSignedIn()
+          && isValidId(schoolId)
+          && isValidId(partnershipId);
+
+        allow list: if isVerifiedOrPhoneSignedIn()
+          && isValidId(schoolId)
+          && (resource.data.status == 'active' || isSchoolCoordinator(schoolId));
+
+        allow create: if isVerifiedSignedIn()
+          && isValidId(schoolId)
+          && isValidId(partnershipId)
+          && isSchoolCoordinator(schoolId)
+          && isValidSchoolPartnership(incoming(), schoolId)
+          && incoming().publishedByUid == request.auth.uid
+          && incoming().status == 'active'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerifiedSignedIn()
+          && isValidId(schoolId)
+          && isValidId(partnershipId)
+          && isSchoolCoordinator(schoolId)
+          && isValidSchoolPartnership(incoming(), schoolId)
+          && incoming().schoolId == existing().schoolId
+          && incoming().publishedByUid == existing().publishedByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+
+        allow delete: if false;
+      }
+
+      // Parent Consent & Learner Interest Submissions
+      match /partnershipInterests/{interestId} {
+        allow get: if isVerifiedSignedIn()
+          && isValidId(schoolId)
+          && isValidId(interestId)
+          && (existing().submittedByUid == request.auth.uid || isSchoolCoordinator(schoolId));
+
+        allow list: if isVerifiedSignedIn()
+          && isValidId(schoolId)
+          && (resource.data.submittedByUid == request.auth.uid || isSchoolCoordinator(schoolId));
+
+        allow create: if isVerifiedSignedIn()
+          && isValidId(schoolId)
+          && isValidId(interestId)
+          && isValidSchoolPartnershipInterest(incoming(), schoolId)
+          && incoming().submittedByUid == request.auth.uid
+          && incoming().consentConfirmed == true
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/schools/$(schoolId)/partnerships/$(incoming().partnershipId));
+
+        allow update, delete: if false;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared Real-Time Friend Requests (Scoped strictly to Sender & Receiver)
+    // -------------------------------------------------------------------------
+    match /friendRequests/{requestId} {
+      allow get: if isSignedIn()
+        && isValidId(requestId)
+        && (existing().senderId == request.auth.uid || existing().receiverId == request.auth.uid);
+
+      allow list: if isSignedIn()
+        && (resource.data.senderId == request.auth.uid || resource.data.receiverId == request.auth.uid);
+
+      allow create: if isSignedIn()
+        && isValidId(requestId)
+        && isValidFriendRequest(incoming())
+        && incoming().senderId == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidId(requestId)
+        && isValidFriendRequest(incoming())
+        && incoming().senderId == existing().senderId
+        && incoming().receiverId == existing().receiverId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (existing().receiverId == request.auth.uid
+            && existing().status == 'pending'
+            && incoming().status in ['accepted', 'declined']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+          || (existing().senderId == request.auth.uid
+            && existing().status == 'declined'
+            && incoming().status == 'pending'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'senderName', 'senderSchool', 'updatedAt']))
+        );
+
+      allow delete: if isSignedIn()
+        && isValidId(requestId)
+        && (existing().senderId == request.auth.uid || existing().receiverId == request.auth.uid);
     }
   }
 }

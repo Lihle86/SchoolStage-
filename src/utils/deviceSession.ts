@@ -1,8 +1,16 @@
-import type { EducationEntry, EducationLevel, MissedCallRecord, UserProfile } from '../types';
+import type {
+  EducationEntry,
+  EducationLevel,
+  MissedCallRecord,
+  OrganizationType,
+  UserProfile,
+} from '../types';
 
 export interface RememberedDeviceSession {
   userId: string;
   userName: string;
+  firstName?: string;
+  surname?: string;
   username?: string;
   phone?: string;
   accountKind: 'public' | 'org';
@@ -13,7 +21,7 @@ export interface RememberedDeviceSession {
   educationHistory?: EducationEntry[];
   organizationName?: string;
   organizationCode?: string;
-  organizationType?: 'School' | 'Company';
+  organizationType?: OrganizationType;
   avatarKey?: string;
   hasFingerprint: boolean;
   pinEnabled: boolean;
@@ -37,6 +45,7 @@ export const DEVICE_STORAGE_KEYS = {
   profileSnapshot: 'schoolstage_profile_snapshot',
   cachedContacts: 'schoolstage_cached_contacts',
   missedCalls: 'schoolstage_missed_calls',
+  localAccounts: 'schoolstage_local_accounts',
   recentSearchesPrefix: 'schoolstage_recent_searches_',
   dismissedSuggestionsPrefix: 'schoolstage_dismissed_suggestions_',
   // Legacy keys cleaned up on logout
@@ -48,6 +57,61 @@ export const DEVICE_STORAGE_KEYS = {
   legacyFingerprintRawId: 'schoolstage_fingerprint_raw_id',
 } as const;
 
+function splitNameParts(fullName: string): { firstName: string; surname: string } {
+  const parts = fullName.trim().split(/\s+/).filter(Boolean);
+  return {
+    firstName: parts[0] || fullName.trim() || 'Member',
+    surname: parts.slice(1).join(' '),
+  };
+}
+
+export function getRememberedFirstName(session: Pick<RememberedDeviceSession, 'firstName' | 'userName'>): string {
+  const explicit = typeof session.firstName === 'string' ? session.firstName.trim() : '';
+  if (explicit) return explicit;
+  return splitNameParts(session.userName).firstName;
+}
+
+export function buildProfileFromRememberedDevice(device: RememberedDeviceSession): UserProfile {
+  const parts = splitNameParts(device.userName);
+  const firstName = device.firstName?.trim() || parts.firstName;
+  const surname = device.surname?.trim() ?? parts.surname;
+  const isOrg = device.accountKind === 'org';
+  return {
+    id: device.userId,
+    name: device.userName,
+    username: device.username,
+    firstName,
+    surname,
+    accountKind: isOrg ? 'org' : 'public',
+    role: (device.role as UserProfile['role']) || (isOrg ? 'School Admin' : 'Public / Parent / Elder'),
+    phone: device.phone || '',
+    schoolName: device.schoolName,
+    educationLevel: device.educationLevel,
+    graduationYear: device.graduationYear,
+    educationHistory: device.educationHistory,
+    organizationCode: device.organizationCode,
+    organizationName: device.organizationName,
+    organizationType: device.organizationType,
+    avatarKey: device.avatarKey || (isOrg ? 'avatar-principal' : 'avatar-parent'),
+    isUnder18: false,
+    isVerifiedAdult: true,
+    biometricEnabled: Boolean(device.hasFingerprint),
+    hasHardwareCredential: Boolean(device.hasFingerprint && (device.registeredFingerprintId || device.fingerprintRawId)),
+    fingerprintRawId: device.registeredFingerprintId || device.fingerprintRawId,
+    isOnline: true,
+    lastSeen: 'Online now',
+    hideOnlineStatus: false,
+    followedSchoolIds: [],
+    followedPartnerIds: [],
+    acceptedContactIds: [],
+    blockedUserIds: [],
+    inviteCode: `SS-${firstName.toUpperCase().slice(0, 5)}`,
+    bio: isOrg
+      ? `Verified ${device.organizationType || 'School'} Member · ${device.organizationName || ''}`
+      : 'SchoolStage Member · Chats, Calls & 24h Status.',
+  };
+}
+
 export function readRememberedDevice(): RememberedDeviceSession | null {
   if (typeof window === 'undefined' || !window.localStorage) return null;
   try {
@@ -57,9 +121,16 @@ export function readRememberedDevice(): RememberedDeviceSession | null {
       const userId = typeof parsed.userId === 'string' ? parsed.userId.trim() : '';
       const userName = typeof parsed.userName === 'string' ? parsed.userName.trim() : '';
       if (userId && userName) {
+        const nameParts = splitNameParts(userName);
         return {
           userId,
           userName,
+          firstName:
+            typeof parsed.firstName === 'string' && parsed.firstName.trim()
+              ? parsed.firstName.trim()
+              : nameParts.firstName,
+          surname:
+            typeof parsed.surname === 'string' ? parsed.surname.trim() : nameParts.surname,
           username: typeof parsed.username === 'string' ? parsed.username : undefined,
           phone: typeof parsed.phone === 'string' ? parsed.phone : undefined,
           accountKind: parsed.accountKind === 'org' ? 'org' : 'public',
@@ -76,7 +147,9 @@ export function readRememberedDevice(): RememberedDeviceSession | null {
           organizationCode:
             typeof parsed.organizationCode === 'string' ? parsed.organizationCode : undefined,
           organizationType:
-            parsed.organizationType === 'School' || parsed.organizationType === 'Company'
+            parsed.organizationType === 'School' ||
+            parsed.organizationType === 'University / College' ||
+            parsed.organizationType === 'Company'
               ? parsed.organizationType
               : undefined,
           avatarKey: typeof parsed.avatarKey === 'string' ? parsed.avatarKey : undefined,
@@ -117,12 +190,15 @@ export function readRememberedDevice(): RememberedDeviceSession | null {
     ).trim();
     if (!legacyId || !legacyName) return null;
 
+    const legacyParts = splitNameParts(legacyName);
     const legacyRawId =
       (window.localStorage.getItem(DEVICE_STORAGE_KEYS.legacyFingerprintRawId) || '').trim() ||
       undefined;
     const migrated: RememberedDeviceSession = {
       userId: legacyId,
       userName: legacyName,
+      firstName: legacyParts.firstName,
+      surname: legacyParts.surname,
       accountKind:
         window.localStorage.getItem(DEVICE_STORAGE_KEYS.legacyAccountKind) === 'org'
           ? 'org'
@@ -144,9 +220,12 @@ export function readRememberedDevice(): RememberedDeviceSession | null {
 export function saveRememberedDevice(session: RememberedDeviceSession): void {
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
+    const parts = splitNameParts(session.userName);
     const sanitized: RememberedDeviceSession = {
       userId: session.userId,
       userName: session.userName,
+      firstName: session.firstName?.trim() || parts.firstName,
+      surname: session.surname?.trim() ?? parts.surname,
       username: session.username,
       phone: session.phone,
       accountKind: session.accountKind,
@@ -497,4 +576,135 @@ export function clearRememberedDevice(): void {
   } catch {
     // Ignore storage errors
   }
+}
+
+export interface LocalMemberAccountRecord {
+  id: string;
+  firstName: string;
+  surname: string;
+  name: string;
+  username?: string;
+  phone: string;
+  phoneNumber?: string;
+  email?: string;
+  authEmail?: string;
+  recoveryEmail?: string;
+  schoolName?: string;
+  educationLevel?: EducationLevel;
+  graduationYear?: string;
+  educationHistory?: EducationEntry[];
+  role?: string;
+  passwordSalt?: string;
+  passwordHash?: string;
+  updatedAt: string;
+}
+
+function readAllLocalMemberAccounts(): LocalMemberAccountRecord[] {
+  if (typeof window === 'undefined' || !window.localStorage) return [];
+  try {
+    const raw = window.localStorage.getItem(DEVICE_STORAGE_KEYS.localAccounts);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as LocalMemberAccountRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function saveLocalMemberAccount(
+  user: Omit<LocalMemberAccountRecord, 'passwordSalt' | 'passwordHash' | 'updatedAt'>,
+  password?: string
+): Promise<LocalMemberAccountRecord> {
+  const existingList = readAllLocalMemberAccounts();
+  const normalizedPhone = (user.phone || user.phoneNumber || '').trim();
+  const emailLower = (user.email || user.recoveryEmail || '').trim().toLowerCase();
+  const existing = existingList.find(
+    (item) =>
+      item.id === user.id ||
+      (normalizedPhone && item.phone === normalizedPhone) ||
+      (emailLower && (item.recoveryEmail || item.email || '').toLowerCase() === emailLower)
+  );
+
+  let passwordSalt = existing?.passwordSalt;
+  let passwordHash = existing?.passwordHash;
+  if (password && password.trim()) {
+    const hashed = await hashAppLockPasswordLocal(password.trim());
+    if (hashed) {
+      passwordSalt = hashed.salt;
+      passwordHash = hashed.hash;
+    }
+  }
+
+  const record: LocalMemberAccountRecord = {
+    id: user.id,
+    firstName: user.firstName,
+    surname: user.surname,
+    name: user.name,
+    username: user.username,
+    phone: normalizedPhone,
+    phoneNumber: user.phoneNumber || normalizedPhone,
+    email: user.email,
+    authEmail: user.authEmail,
+    recoveryEmail: user.recoveryEmail,
+    schoolName: user.schoolName,
+    educationLevel: user.educationLevel,
+    graduationYear: user.graduationYear,
+    educationHistory: Array.isArray(user.educationHistory)
+      ? user.educationHistory.slice(0, 10)
+      : undefined,
+    role: user.role || 'Public / Parent / Elder',
+    passwordSalt,
+    passwordHash,
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      const next = [
+        record,
+        ...existingList.filter(
+          (item) =>
+            item.id !== record.id &&
+            (!normalizedPhone || item.phone !== normalizedPhone)
+        ),
+      ].slice(0, 20);
+      window.localStorage.setItem(DEVICE_STORAGE_KEYS.localAccounts, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota or private browsing errors
+    }
+  }
+
+  return record;
+}
+
+export function findLocalMemberAccount(
+  identifier: string,
+  normalizedPhone?: string
+): LocalMemberAccountRecord | null {
+  const cleanId = (identifier || '').trim().toLowerCase();
+  const cleanPhone = (normalizedPhone || '').trim();
+  const all = readAllLocalMemberAccounts();
+  return (
+    all.find((item) => {
+      if (cleanPhone && (item.phone === cleanPhone || item.phoneNumber === cleanPhone)) {
+        return true;
+      }
+      if (!cleanId) return false;
+      return (
+        (item.phone || '').toLowerCase() === cleanId ||
+        (item.phoneNumber || '').toLowerCase() === cleanId ||
+        (item.email || '').toLowerCase() === cleanId ||
+        (item.recoveryEmail || '').toLowerCase() === cleanId ||
+        (item.authEmail || '').toLowerCase() === cleanId
+      );
+    }) || null
+  );
+}
+
+export async function verifyLocalMemberPassword(
+  account: LocalMemberAccountRecord,
+  password: string
+): Promise<boolean> {
+  if (!account.passwordSalt || !account.passwordHash) return false;
+  return verifyAppLockPasswordLocal(password.trim(), account.passwordSalt, account.passwordHash);
 }

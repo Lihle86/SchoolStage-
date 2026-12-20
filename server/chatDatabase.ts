@@ -13,7 +13,13 @@ import type {
   OfficialPageReply,
   OpportunityPostTag,
   OrganizationType,
+  OutreachApplicationStatus,
   PrivateChatThread,
+  SchoolInstitutionCategory,
+  SchoolOutreachApplication,
+  SchoolPartnershipCard,
+  SchoolPartnershipInterest,
+  SchoolTournamentEvent,
   StatusUpdate,
   YoungStarCreatorRelation,
   YoungStarInquiry,
@@ -55,6 +61,9 @@ export interface StoredOfficialPage {
   name: string;
   type: OrganizationType;
   pageType?: OfficialPageCategory;
+  institutionCategory?: SchoolInstitutionCategory;
+  country?: string;
+  provinceCity?: string;
   institutionName?: string;
   departmentName?: string;
   location: string;
@@ -67,6 +76,7 @@ export interface StoredOfficialPage {
   verified: boolean;
   createdByUid?: string;
   posts: StoredOfficialPagePost[];
+  tournaments?: SchoolTournamentEvent[];
 }
 
 export interface StoredPagePostNotification {
@@ -156,6 +166,9 @@ interface ChatsAndSocialDatabaseFile {
   officialPages: StoredOfficialPage[];
   pageNotifications: StoredPagePostNotification[];
   youngStarPages: StoredYoungStarPage[];
+  schoolOutreachApplications: SchoolOutreachApplication[];
+  schoolPartnerships: SchoolPartnershipCard[];
+  schoolPartnershipInterests: SchoolPartnershipInterest[];
   verifiedSchoolsCount: number;
 }
 
@@ -186,16 +199,41 @@ function buildDefaultOfficialPages(): StoredOfficialPage[] {
       name: 'Khayelitsha High School',
       type: 'School',
       pageType: 'school',
+      institutionCategory: 'High School',
+      country: 'South Africa',
+      provinceCity: 'Khayelitsha, Western Cape',
       institutionName: 'Khayelitsha High School',
       location: 'Khayelitsha, Western Cape',
       registrationId: 'EMIS-10948271',
       allowedDomains: ['khayelitshahigh.edu.za', 'khayelitshahigh.co.za'],
       tagline: 'Excellence, Discipline & Community Pride',
       description:
-        'Verified public secondary school campus portal connecting learners, parents, and alumni.',
+        'Verified public secondary school campus portal connecting learners, parents, school coordinators, industry partners, and alumni.',
       followersCount: 142,
       followedByUserIds: [],
       verified: true,
+      tournaments: [
+        {
+          id: 'tourn-khs-1',
+          schoolId: 'page-school123',
+          title: 'Metro East U17 Football & Netball Champions Cup',
+          sportOrDiscipline: 'Football & Netball',
+          eventDate: '2027-02-14',
+          venue: 'Khayelitsha High Main Sports Field',
+          participatingSchools: 'Khayelitsha High, Langa High, Chris Hani Secondary',
+          sponsorOrHost: 'Western Cape Schools Athletics Desk',
+        },
+        {
+          id: 'tourn-khs-2',
+          schoolId: 'page-school123',
+          title: 'Cape Flats Inter-High Robotics & Coding Derby',
+          sportOrDiscipline: 'Robotics & STEM',
+          eventDate: '2027-03-08',
+          venue: 'Khayelitsha High Hall & Innovation Lab',
+          participatingSchools: 'Khayelitsha High, Centre of Science & Tech, Spine Road High',
+          sponsorOrHost: 'Mzansi Tech & Cloud Partners',
+        },
+      ],
       posts: [
         {
           id: 'op-seed-school-event',
@@ -225,6 +263,9 @@ function buildDefaultOfficialPages(): StoredOfficialPage[] {
       name: 'UCT Engineering & IT Innovation Hub',
       type: 'University / College',
       pageType: 'university_department',
+      institutionCategory: 'University',
+      country: 'South Africa',
+      provinceCity: 'Rondebosch, Western Cape',
       institutionName: 'University of Cape Town',
       departmentName: 'Engineering & IT',
       location: 'Rondebosch, Cape Town',
@@ -236,6 +277,17 @@ function buildDefaultOfficialPages(): StoredOfficialPage[] {
       followersCount: 215,
       followedByUserIds: [],
       verified: true,
+      tournaments: [
+        {
+          id: 'tourn-uct-1',
+          schoolId: 'page-uct-eng-it',
+          title: 'UCT Clean-Tech Student Startup Demo Challenge',
+          sportOrDiscipline: 'Engineering & Startups',
+          eventDate: '2027-03-22',
+          venue: 'UCT New Engineering Building, Lab 302',
+          participatingSchools: 'UCT Engineering, CPUT, Stellenbosch Engineering',
+        },
+      ],
       posts: [
         {
           id: 'op-seed-dept-startup',
@@ -267,6 +319,9 @@ function buildDefaultOfficialPages(): StoredOfficialPage[] {
       name: 'Wits Business & Digital Media School',
       type: 'University / College',
       pageType: 'university_department',
+      institutionCategory: 'University',
+      country: 'South Africa',
+      provinceCity: 'Braamfontein, Gauteng',
       institutionName: 'University of the Witwatersrand',
       departmentName: 'Business & Media',
       location: 'Braamfontein, Johannesburg',
@@ -303,84 +358,35 @@ function buildDefaultOfficialPages(): StoredOfficialPage[] {
       ],
     },
     {
-      id: 'page-mzansi-tech-careers',
-      organizationCode: 'MZANSITECH',
-      name: 'Mzansi Tech & Cloud Partners',
-      type: 'Company',
-      pageType: 'company',
-      institutionName: 'Mzansi Tech & Cloud Partners',
-      departmentName: 'Graduate Recruitment & Grants',
-      location: 'Johannesburg & Cape Town',
-      registrationId: 'CIPC-2021-482910',
-      allowedDomains: ['mzansitech.co.za'],
-      tagline: 'Hiring Final-Year Graduates & Backing Youth Tech Startups',
-      description:
-        'Verified corporate partner posting direct graduate hiring pipelines, paid internships, and startup hardware grants.',
-      followersCount: 310,
-      followedByUserIds: [],
-      verified: true,
-      posts: [
-        {
-          id: 'op-seed-grad-hiring',
-          pageId: 'page-mzansi-tech-careers',
-          organizationCode: 'MZANSITECH',
-          organizationName: 'Mzansi Tech & Cloud Partners',
-          organizationType: 'Company',
-          pageType: 'company',
-          departmentName: 'Engineering & IT',
-          categoryTag: 'Final-Year Graduate Hiring / Internships',
-          title: '2027 Final-Year Software & Cloud Engineering Graduate Programme Open',
-          authorName: 'K. van der Merwe · Early Careers',
-          authorEmail: 'careers@mzansitech.co.za',
-          text: 'We are hiring 25 final-year IT, Computer Science, and Engineering graduates for paid 12-month rotations starting next semester. Fast-track interviews for SchoolStage verified students.',
-          targetDepartment: 'Engineering & IT',
-          location: 'Cape Town & Sandton (Hybrid)',
-          applicationUrl: 'https://schoolstage.co.za/careers/mzansi-tech',
-          mediaType: 'none',
-          likedByUserIds: [],
-          replies: [],
-          createdAt: '1h ago',
-          createdAtIso: new Date(now - 60 * 60 * 1000).toISOString(),
-        },
-        {
-          id: 'op-seed-equipment-grant',
-          pageId: 'page-mzansi-tech-careers',
-          organizationCode: 'MZANSITECH',
-          organizationName: 'Mzansi Tech & Cloud Partners',
-          organizationType: 'Company',
-          pageType: 'company',
-          departmentName: 'All Departments',
-          categoryTag: 'Startup Equipment & Grant Support',
-          title: 'R50,000 Campus Startup Hardware & Cloud Credit Grant — Round 2',
-          authorName: 'Mzansi Tech Ventures Desk',
-          authorEmail: 'grants@mzansitech.co.za',
-          text: 'Student-led ventures across schools, TVET colleges, and universities can apply for laptops, 3D printing kits, and R50,000 seed equipment grants. No equity taken.',
-          targetDepartment: 'All Departments',
-          location: 'Nationwide, South Africa',
-          applicationUrl: 'https://schoolstage.co.za/grants/startup-equipment',
-          mediaType: 'none',
-          likedByUserIds: [],
-          replies: [],
-          createdAt: '4h ago',
-          createdAtIso: new Date(now - 4 * 60 * 60 * 1000).toISOString(),
-        },
-      ],
-    },
-    {
       id: 'page-orlando-high',
       organizationCode: 'ORLANDO01',
       name: 'Orlando High School',
       type: 'School',
       pageType: 'school',
+      institutionCategory: 'High School',
+      country: 'South Africa',
+      provinceCity: 'Soweto, Gauteng',
       institutionName: 'Orlando High School',
       location: 'Soweto, Gauteng',
       registrationId: 'EMIS-70013191',
       allowedDomains: ['orlandohigh.edu.za'],
       tagline: 'Heritage, Leadership & Academic Honour',
-      description: 'Official alumni and campus community hub for Orlando High School.',
+      description: 'Official alumni, learner opportunities, and campus community hub for Orlando High School.',
       followersCount: 118,
       followedByUserIds: [],
       verified: true,
+      tournaments: [
+        {
+          id: 'tourn-orl-1',
+          schoolId: 'page-orlando-high',
+          title: 'Soweto Heritage Schools Choir & Athletics Festival',
+          sportOrDiscipline: 'Athletics & Choral',
+          eventDate: '2027-02-28',
+          venue: 'Orlando High Heritage Grounds',
+          participatingSchools: 'Orlando High, Morris Isaacson High, Meadowlands High',
+          sponsorOrHost: 'Gauteng Youth Sports Council',
+        },
+      ],
       posts: [],
     },
     {
@@ -389,6 +395,9 @@ function buildDefaultOfficialPages(): StoredOfficialPage[] {
       name: 'Langa High School',
       type: 'School',
       pageType: 'school',
+      institutionCategory: 'High School',
+      country: 'South Africa',
+      provinceCity: 'Langa, Western Cape',
       institutionName: 'Langa High School',
       location: 'Langa, Western Cape',
       registrationId: 'EMIS-10530244',
@@ -398,7 +407,188 @@ function buildDefaultOfficialPages(): StoredOfficialPage[] {
       followersCount: 94,
       followedByUserIds: [],
       verified: true,
+      tournaments: [
+        {
+          id: 'tourn-lng-1',
+          schoolId: 'page-langa-high',
+          title: 'Cape Town Metro Schools Marimba & Marathons Invitational',
+          sportOrDiscipline: 'Music & Cross-Country',
+          eventDate: '2027-03-15',
+          venue: 'Langa High Quadrangle & Stadium',
+          participatingSchools: 'Langa High, Khayelitsha High, Pinelands High',
+        },
+      ],
       posts: [],
+    },
+    {
+      id: 'page-ekurhuleni-tvet',
+      organizationCode: 'EWCTVET',
+      name: 'Ekurhuleni West TVET College',
+      type: 'School',
+      pageType: 'school',
+      institutionCategory: 'TVET',
+      country: 'South Africa',
+      provinceCity: 'Germiston, Gauteng',
+      institutionName: 'Ekurhuleni West TVET College',
+      location: 'Germiston, Gauteng',
+      registrationId: 'DHET-TVET-EWC',
+      allowedDomains: ['ewc.edu.za'],
+      tagline: 'Artisan Trades, Electrical Engineering & Apprenticeships',
+      description:
+        'Public TVET campus connecting fitting, welding, electrical, and IT NCV students directly with workplace apprenticeships.',
+      followersCount: 162,
+      followedByUserIds: [],
+      verified: true,
+      tournaments: [
+        {
+          id: 'tourn-tvet-1',
+          schoolId: 'page-ekurhuleni-tvet',
+          title: 'Gauteng TVET WorldSkills Carpentry & Welding Qualifier',
+          sportOrDiscipline: 'Artisan Skills & Trades',
+          eventDate: '2027-04-04',
+          venue: 'EWC Germiston Workshop Hall B',
+          participatingSchools: 'Ekurhuleni West TVET, Ekurhuleni East TVET, Sedibeng TVET',
+        },
+      ],
+      posts: [],
+    },
+    {
+      id: 'page-lentegeur-special',
+      organizationCode: 'LENTEGEUR',
+      name: 'Lentegeur Inclusive Learning School',
+      type: 'School',
+      pageType: 'school',
+      institutionCategory: 'Special Needs',
+      country: 'South Africa',
+      provinceCity: 'Mitchells Plain, Western Cape',
+      institutionName: 'Lentegeur Inclusive Learning School',
+      location: 'Mitchells Plain, Western Cape',
+      registrationId: 'EMIS-10994021',
+      allowedDomains: ['lentegeur-ls.edu.za'],
+      tagline: 'Guardian-Protected Inclusive Skills & Community Inclusion',
+      description:
+        'Verified Special Needs learning centre showcasing learner woodwork, bakery, digital literacy, and inclusive sports partnerships.',
+      followersCount: 89,
+      followedByUserIds: [],
+      verified: true,
+      tournaments: [],
+      posts: [],
+    },
+  ];
+}
+
+function buildDefaultSchoolOutreachApplications(): SchoolOutreachApplication[] {
+  const nowIso = new Date().toISOString();
+  return [
+    {
+      id: 'outreach-khs-1',
+      schoolId: 'page-school123',
+      schoolName: 'Khayelitsha High School',
+      companyName: 'Mzansi Tech & Cloud Partners',
+      industryType: 'Software & Cloud Infrastructure',
+      contactPerson: 'K. van der Merwe',
+      contactEmailOrPhone: 'careers@mzansitech.co.za',
+      opportunityType: 'Coding & Cloud Learnership + Hardware Kits',
+      targetGrades: 'Grade 11 – Grade 12',
+      dateApproached: '2026-11-10',
+      notes: 'Approved 20 learner spots with Saturday campus lab mentors and 20 laptops.',
+      status: 'Approved',
+      source: 'coordinator_outreach',
+      learnerSpots: 20,
+      startDate: '2027-01-18',
+      endDate: '2027-06-30',
+      publishedPartnershipId: 'partner-khs-active-1',
+      createdAt: '2026-11-10T09:00:00.000Z',
+      updatedAt: nowIso,
+    },
+    {
+      id: 'outreach-khs-2',
+      schoolId: 'page-school123',
+      schoolName: 'Khayelitsha High School',
+      companyName: 'Cape Clean Energy Grid (Pty) Ltd',
+      industryType: 'Renewable Energy & Electrical',
+      contactPerson: 'Sibusiso Mkhize',
+      contactEmailOrPhone: 's.mkhize@capecleanenergy.co.za · 021 555 0184',
+      opportunityType: 'Holiday Solar Installation Workshop & Bursary Screening',
+      targetGrades: 'Grade 10 – Grade 12',
+      dateApproached: '2026-12-08',
+      notes: 'Coordinator reached out after Science Expo; awaiting final safety briefing date.',
+      status: 'In Discussion',
+      source: 'coordinator_outreach',
+      createdAt: '2026-12-08T10:30:00.000Z',
+      updatedAt: nowIso,
+    },
+    {
+      id: 'outreach-khs-3',
+      schoolId: 'page-school123',
+      schoolName: 'Khayelitsha High School',
+      companyName: 'Golden Arrow Youth Mobility Desk',
+      industryType: 'Transport & Engineering',
+      contactPerson: 'Nadia Jacobs',
+      contactEmailOrPhone: 'youth@goldenarrow.co.za',
+      opportunityType: 'Diesel & Auto-Electrical Apprentice Open Day',
+      targetGrades: 'Grade 12 & Matric Alumni',
+      dateApproached: '2026-12-12',
+      notes: 'Company submitted direct offer via SchoolStage opportunity desk for review.',
+      status: 'Pending Response',
+      source: 'company_offer',
+      learnerSpots: 15,
+      startDate: '2027-02-01',
+      endDate: '2027-05-31',
+      createdAt: '2026-12-12T14:15:00.000Z',
+      updatedAt: nowIso,
+    },
+  ];
+}
+
+function buildDefaultSchoolPartnerships(): SchoolPartnershipCard[] {
+  return [
+    {
+      id: 'partner-khs-active-1',
+      schoolId: 'page-school123',
+      schoolName: 'Khayelitsha High School',
+      companyName: 'Mzansi Tech & Cloud Partners',
+      industryType: 'Software & Cloud Infrastructure',
+      opportunityType: 'Coding & Cloud Learnership + Hardware Kits',
+      targetGrades: 'Grade 11 – Grade 12',
+      learnerSpots: 20,
+      startDate: '2027-01-18',
+      endDate: '2027-06-30',
+      status: 'active',
+      outreachApplicationId: 'outreach-khs-1',
+      notes: 'Guardian consent form required before Saturday campus workshops begin.',
+      approvedByName: 'Principal M. Ndlovu',
+      createdAt: '2026-11-15T11:00:00.000Z',
+    },
+    {
+      id: 'partner-khs-archived-1',
+      schoolId: 'page-school123',
+      schoolName: 'Khayelitsha High School',
+      companyName: 'Peninsula Civil Works & Surveying',
+      industryType: 'Civil Engineering',
+      opportunityType: 'Winter Maths & Surveying Vacation Clinic',
+      targetGrades: 'Grade 11',
+      learnerSpots: 12,
+      startDate: '2026-04-06',
+      endDate: '2026-06-30',
+      status: 'archived',
+      approvedByName: 'Principal M. Ndlovu',
+      createdAt: '2026-03-20T09:00:00.000Z',
+    },
+    {
+      id: 'partner-orl-active-1',
+      schoolId: 'page-orlando-high',
+      schoolName: 'Orlando High School',
+      companyName: 'Gauteng Digital Skills Trust',
+      industryType: 'IT & Telecommunications',
+      opportunityType: 'After-School Coding & Cyber Safety Fellowship',
+      targetGrades: 'Grade 10 – Grade 12',
+      learnerSpots: 25,
+      startDate: '2027-01-25',
+      endDate: '2027-08-31',
+      status: 'active',
+      approvedByName: 'Orlando High Coordinator',
+      createdAt: '2026-12-01T10:00:00.000Z',
     },
   ];
 }
@@ -502,9 +692,25 @@ function buildDefaultYoungStarPages(): StoredYoungStarPage[] {
   ];
 }
 
+export function getTodayYYYYMMDD(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function archiveExpiredPartnershipsInDb(db: ChatsAndSocialDatabaseFile): boolean {
+  const today = getTodayYYYYMMDD();
+  let changed = false;
+  for (const card of db.schoolPartnerships) {
+    if (card.status === 'active' && card.endDate && card.endDate < today) {
+      card.status = 'archived';
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 function createEmptyDb(): ChatsAndSocialDatabaseFile {
   return {
-    version: 2,
+    version: 3,
     privateThreads: [],
     groups: [],
     statuses: [],
@@ -513,7 +719,10 @@ function createEmptyDb(): ChatsAndSocialDatabaseFile {
     officialPages: buildDefaultOfficialPages(),
     pageNotifications: [],
     youngStarPages: buildDefaultYoungStarPages(),
-    verifiedSchoolsCount: 3,
+    schoolOutreachApplications: buildDefaultSchoolOutreachApplications(),
+    schoolPartnerships: buildDefaultSchoolPartnerships(),
+    schoolPartnershipInterests: [],
+    verifiedSchoolsCount: 7,
   };
 }
 
@@ -536,22 +745,33 @@ function ensureSocialDbLoaded(): ChatsAndSocialDatabaseFile {
       const raw = fs.readFileSync(SOCIAL_DB_PATH, 'utf8');
       const parsed = JSON.parse(raw) as Partial<ChatsAndSocialDatabaseFile>;
       if (parsed && typeof parsed === 'object') {
-        const existingPages = Array.isArray(parsed.officialPages) ? parsed.officialPages : [];
+        const rawExistingPages = Array.isArray(parsed.officialPages) ? parsed.officialPages : [];
+        // Remove legacy Company official pages permanently
+        const existingPages = rawExistingPages.filter(
+          (p) => p.type !== 'Company' && p.pageType !== 'company'
+        );
+        const removedLegacyCompany = existingPages.length !== rawExistingPages.length;
         const defaultPages = buildDefaultOfficialPages();
         const defaultById = new Map(defaultPages.map((dp) => [dp.id, dp]));
-        let didHydrateDefaults = false;
+        let didHydrateDefaults = removedLegacyCompany;
         const hydratedExisting = existingPages.map((ep) => {
           const dp = defaultById.get(ep.id);
           if (!dp) return ep;
           const needsPosts = (!Array.isArray(ep.posts) || ep.posts.length === 0) && dp.posts.length > 0;
           const needsPageType = !ep.pageType && Boolean(dp.pageType);
-          if (!needsPosts && !needsPageType) return ep;
+          const needsShowcaseMeta =
+            !ep.institutionCategory || !ep.country || !ep.provinceCity || !Array.isArray(ep.tournaments);
+          if (!needsPosts && !needsPageType && !needsShowcaseMeta) return ep;
           didHydrateDefaults = true;
           return {
             ...ep,
             pageType: ep.pageType || dp.pageType,
+            institutionCategory: ep.institutionCategory || dp.institutionCategory,
+            country: ep.country || dp.country,
+            provinceCity: ep.provinceCity || dp.provinceCity,
             institutionName: ep.institutionName || dp.institutionName,
             departmentName: ep.departmentName || dp.departmentName,
+            tournaments: Array.isArray(ep.tournaments) ? ep.tournaments : dp.tournaments,
             posts: needsPosts ? dp.posts : ep.posts,
           };
         });
@@ -567,26 +787,47 @@ function ensureSocialDbLoaded(): ChatsAndSocialDatabaseFile {
           existingStars.length > 0
             ? existingStars
             : [...existingStars, ...defaultStars.filter((ds) => !existingStarIds.has(ds.id))];
+
+        const existingOutreach = Array.isArray(parsed.schoolOutreachApplications)
+          ? parsed.schoolOutreachApplications
+          : buildDefaultSchoolOutreachApplications();
+        const existingPartnerships = Array.isArray(parsed.schoolPartnerships)
+          ? parsed.schoolPartnerships
+          : buildDefaultSchoolPartnerships();
+        const existingInterests = Array.isArray(parsed.schoolPartnershipInterests)
+          ? parsed.schoolPartnershipInterests
+          : [];
+        const filteredNotifs = Array.isArray(parsed.pageNotifications)
+          ? parsed.pageNotifications.filter((n) => n.pageId !== 'page-mzansi-tech-careers' && n.pageType !== 'company')
+          : [];
+
         const didAddDefaults =
           didHydrateDefaults ||
           mergedPages.length > existingPages.length ||
-          mergedStars.length !== existingStars.length;
+          mergedStars.length !== existingStars.length ||
+          !Array.isArray(parsed.schoolOutreachApplications) ||
+          !Array.isArray(parsed.schoolPartnerships);
+
         cachedSocialDb = {
-          version: typeof parsed.version === 'number' ? Math.max(parsed.version, 2) : 2,
+          version: typeof parsed.version === 'number' ? Math.max(parsed.version, 3) : 3,
           privateThreads: Array.isArray(parsed.privateThreads) ? parsed.privateThreads : [],
           groups: Array.isArray(parsed.groups) ? parsed.groups : [],
           statuses: Array.isArray(parsed.statuses) ? parsed.statuses : [],
           contactRequests: Array.isArray(parsed.contactRequests) ? parsed.contactRequests : [],
           headlines: Array.isArray(parsed.headlines) ? parsed.headlines : [],
           officialPages: mergedPages,
-          pageNotifications: Array.isArray(parsed.pageNotifications) ? parsed.pageNotifications : [],
+          pageNotifications: filteredNotifs,
           youngStarPages: mergedStars,
-          verifiedSchoolsCount:
-            typeof parsed.verifiedSchoolsCount === 'number'
-              ? Math.max(parsed.verifiedSchoolsCount, mergedPages.filter((p) => p.type === 'School').length)
-              : mergedPages.filter((p) => p.type === 'School').length,
+          schoolOutreachApplications: existingOutreach,
+          schoolPartnerships: existingPartnerships,
+          schoolPartnershipInterests: existingInterests,
+          verifiedSchoolsCount: Math.max(
+            typeof parsed.verifiedSchoolsCount === 'number' ? parsed.verifiedSchoolsCount : 0,
+            mergedPages.length
+          ),
         };
-        if (didAddDefaults) {
+        const didArchive = archiveExpiredPartnershipsInDb(cachedSocialDb);
+        if (didAddDefaults || didArchive) {
           saveSocialDatabase(cachedSocialDb);
         }
         return cachedSocialDb;
@@ -922,6 +1163,7 @@ export function findGroupById(groupId: string): CommunityGroup | undefined {
 
 export function createRealGroup(input: {
   name: string;
+  photoUrl?: string;
   description?: string;
   adminUserId: string;
   adminName: string;
@@ -934,6 +1176,7 @@ export function createRealGroup(input: {
   const created: CommunityGroup = {
     id: `grp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     name: input.name.trim(),
+    ...(input.photoUrl ? { photoUrl: input.photoUrl } : {}),
     schoolId: input.schoolId || 'community',
     schoolName: input.schoolName || 'SchoolStage Community',
     description:
@@ -958,6 +1201,17 @@ export function appendGroupMessage(groupId: string, message: ChatMessage): Commu
       ...message,
       createdAtMs: typeof message.createdAtMs === 'number' ? message.createdAtMs : Date.now(),
     });
+    saveSocialDatabase(db);
+  }
+  return group;
+}
+
+export function addMemberToGroupDb(groupId: string, memberId: string): CommunityGroup | null {
+  const db = ensureSocialDbLoaded();
+  const group = db.groups.find((g) => g.id === groupId);
+  if (!group) return null;
+  if (!group.memberIds.includes(memberId)) {
+    group.memberIds = [...group.memberIds, memberId];
     saveSocialDatabase(db);
   }
   return group;
@@ -1115,18 +1369,20 @@ export function deleteStatusInDb(statusId: string, viewerId: string): 'ok' | 'no
 
 export function serializeOfficialPage(page: StoredOfficialPage, viewerId: string): OfficialPage {
   const inferredPageType: OfficialPageCategory =
-    page.pageType ||
-    (page.type === 'Company'
-      ? 'company'
-      : page.type === 'University / College'
+    page.pageType === 'university_department' || page.type === 'University / College'
       ? 'university_department'
-      : 'school');
+      : 'school';
   return {
     id: page.id,
     organizationCode: page.organizationCode,
     name: page.name,
-    type: page.type,
+    type: page.type === 'University / College' ? 'University / College' : 'School',
     pageType: inferredPageType,
+    institutionCategory:
+      page.institutionCategory ||
+      (inferredPageType === 'university_department' ? 'University' : 'High School'),
+    country: page.country || 'South Africa',
+    provinceCity: page.provinceCity || page.location,
     institutionName: page.institutionName || page.name,
     departmentName: page.departmentName,
     location: page.location,
@@ -1139,6 +1395,7 @@ export function serializeOfficialPage(page: StoredOfficialPage, viewerId: string
     verified: page.verified,
     createdByUid: page.createdByUid,
     source: 'server',
+    tournaments: Array.isArray(page.tournaments) ? page.tournaments : [],
     posts: page.posts.map((post) => ({
       id: post.id,
       pageId: post.pageId,
@@ -1282,4 +1539,280 @@ export function serializeYoungStarPage(
     createdAtIso: star.createdAtIso,
     source: 'server',
   };
+}
+
+export function getPublicSchoolPartnerships(schoolId: string): SchoolPartnershipCard[] {
+  const db = ensureSocialDbLoaded();
+  if (archiveExpiredPartnershipsInDb(db)) {
+    saveSocialDatabase(db);
+  }
+  const today = getTodayYYYYMMDD();
+  return db.schoolPartnerships.filter(
+    (p) => p.schoolId === schoolId && p.status === 'active' && (!p.endDate || p.endDate >= today)
+  );
+}
+
+export function getSchoolPartnershipsForCoordinator(schoolId: string): SchoolPartnershipCard[] {
+  const db = ensureSocialDbLoaded();
+  if (archiveExpiredPartnershipsInDb(db)) {
+    saveSocialDatabase(db);
+  }
+  return db.schoolPartnerships.filter((p) => p.schoolId === schoolId);
+}
+
+export function getSchoolOutreachApplications(schoolId: string): SchoolOutreachApplication[] {
+  const db = ensureSocialDbLoaded();
+  return db.schoolOutreachApplications
+    .filter((a) => a.schoolId === schoolId)
+    .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt));
+}
+
+export function getSchoolPartnershipInterests(schoolId: string): SchoolPartnershipInterest[] {
+  const db = ensureSocialDbLoaded();
+  return db.schoolPartnershipInterests
+    .filter((i) => i.schoolId === schoolId)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+export function createSchoolOutreachApplication(input: {
+  schoolId: string;
+  schoolName: string;
+  companyName: string;
+  industryType: string;
+  contactPerson: string;
+  contactEmailOrPhone: string;
+  opportunityType: string;
+  targetGrades: string;
+  dateApproached?: string;
+  notes?: string;
+  status?: OutreachApplicationStatus;
+  source: 'coordinator_outreach' | 'company_offer';
+  learnerSpots?: number;
+  startDate?: string;
+  endDate?: string;
+}): SchoolOutreachApplication {
+  const db = ensureSocialDbLoaded();
+  const nowIso = new Date().toISOString();
+  const created: SchoolOutreachApplication = {
+    id: `outreach-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    schoolId: input.schoolId,
+    schoolName: input.schoolName,
+    companyName: input.companyName.trim(),
+    industryType: input.industryType.trim() || 'Private Partner',
+    contactPerson: input.contactPerson.trim(),
+    contactEmailOrPhone: input.contactEmailOrPhone.trim(),
+    opportunityType: input.opportunityType.trim(),
+    targetGrades: input.targetGrades.trim() || 'All Grades',
+    dateApproached: input.dateApproached || getTodayYYYYMMDD(),
+    notes: (input.notes || '').trim(),
+    status: input.status || 'Pending Response',
+    source: input.source,
+    ...(typeof input.learnerSpots === 'number' && input.learnerSpots > 0
+      ? { learnerSpots: input.learnerSpots }
+      : {}),
+    ...(input.startDate ? { startDate: input.startDate } : {}),
+    ...(input.endDate ? { endDate: input.endDate } : {}),
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  db.schoolOutreachApplications.unshift(created);
+  saveSocialDatabase(db);
+  return created;
+}
+
+export function updateSchoolOutreachApplication(
+  schoolId: string,
+  appId: string,
+  patch: Partial<
+    Pick<
+      SchoolOutreachApplication,
+      | 'companyName'
+      | 'industryType'
+      | 'contactPerson'
+      | 'contactEmailOrPhone'
+      | 'opportunityType'
+      | 'targetGrades'
+      | 'dateApproached'
+      | 'notes'
+      | 'status'
+    >
+  >
+): SchoolOutreachApplication | null {
+  const db = ensureSocialDbLoaded();
+  const item = db.schoolOutreachApplications.find(
+    (a) => a.id === appId && a.schoolId === schoolId
+  );
+  if (!item) return null;
+  if (typeof patch.companyName === 'string' && patch.companyName.trim()) {
+    item.companyName = patch.companyName.trim();
+  }
+  if (typeof patch.industryType === 'string') {
+    item.industryType = patch.industryType.trim();
+  }
+  if (typeof patch.contactPerson === 'string') {
+    item.contactPerson = patch.contactPerson.trim();
+  }
+  if (typeof patch.contactEmailOrPhone === 'string') {
+    item.contactEmailOrPhone = patch.contactEmailOrPhone.trim();
+  }
+  if (typeof patch.opportunityType === 'string' && patch.opportunityType.trim()) {
+    item.opportunityType = patch.opportunityType.trim();
+  }
+  if (typeof patch.targetGrades === 'string') {
+    item.targetGrades = patch.targetGrades.trim();
+  }
+  if (typeof patch.dateApproached === 'string') {
+    item.dateApproached = patch.dateApproached.trim();
+  }
+  if (typeof patch.notes === 'string') {
+    item.notes = patch.notes.trim();
+  }
+  if (patch.status) {
+    item.status = patch.status;
+  }
+  item.updatedAt = new Date().toISOString();
+  saveSocialDatabase(db);
+  return item;
+}
+
+export function approveSchoolOutreachAndPublish(input: {
+  schoolId: string;
+  appId: string;
+  learnerSpots: number;
+  startDate: string;
+  endDate: string;
+  approvedById: string;
+  approvedByName: string;
+  approvedByAvatarKey: string;
+}): {
+  outreach: SchoolOutreachApplication;
+  partnership: SchoolPartnershipCard;
+  group: CommunityGroup | null;
+  groupMessage: ChatMessage | null;
+} | null {
+  const db = ensureSocialDbLoaded();
+  const appItem = db.schoolOutreachApplications.find(
+    (a) => a.id === input.appId && a.schoolId === input.schoolId
+  );
+  if (!appItem) return null;
+
+  const schoolPage = db.officialPages.find((p) => p.id === input.schoolId);
+  const schoolName = schoolPage?.name || appItem.schoolName;
+  const nowIso = new Date().toISOString();
+  const today = getTodayYYYYMMDD();
+  const isAlreadyExpired = Boolean(input.endDate && input.endDate < today);
+
+  appItem.status = 'Approved';
+  appItem.learnerSpots = Math.max(1, Math.trunc(input.learnerSpots));
+  appItem.startDate = input.startDate;
+  appItem.endDate = input.endDate;
+  appItem.updatedAt = nowIso;
+
+  let partnership = db.schoolPartnerships.find(
+    (p) => p.schoolId === input.schoolId && p.outreachApplicationId === appItem.id
+  );
+  if (!partnership) {
+    partnership = {
+      id: `partner-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      schoolId: input.schoolId,
+      schoolName,
+      companyName: appItem.companyName,
+      industryType: appItem.industryType,
+      opportunityType: appItem.opportunityType,
+      targetGrades: appItem.targetGrades || 'All Grades',
+      learnerSpots: Math.max(1, Math.trunc(input.learnerSpots)),
+      startDate: input.startDate,
+      endDate: input.endDate,
+      status: isAlreadyExpired ? 'archived' : 'active',
+      outreachApplicationId: appItem.id,
+      notes: appItem.notes || undefined,
+      approvedByName: input.approvedByName,
+      createdAt: nowIso,
+    };
+    db.schoolPartnerships.unshift(partnership);
+  } else {
+    partnership.learnerSpots = Math.max(1, Math.trunc(input.learnerSpots));
+    partnership.startDate = input.startDate;
+    partnership.endDate = input.endDate;
+    partnership.status = isAlreadyExpired ? 'archived' : 'active';
+    partnership.approvedByName = input.approvedByName;
+  }
+  appItem.publishedPartnershipId = partnership.id;
+
+  // Post automated announcement to the school's community chat feed
+  const schoolNameLower = schoolName.trim().toLowerCase();
+  let targetGroup = db.groups.find(
+    (g) =>
+      g.schoolId === input.schoolId ||
+      g.schoolName.trim().toLowerCase() === schoolNameLower ||
+      g.name.trim().toLowerCase().includes(schoolNameLower)
+  );
+  if (!targetGroup) {
+    targetGroup = {
+      id: `grp-school-${Date.now().toString(36)}`,
+      name: `${schoolName} Community Feed`,
+      schoolId: input.schoolId,
+      schoolName,
+      description: `Official school announcements, approved partnerships & parent updates for ${schoolName}.`,
+      adminUserId: input.approvedById,
+      adminName: input.approvedByName,
+      memberIds: [input.approvedById],
+      isSchoolApprovedEventGroup: true,
+      messages: [],
+    };
+    db.groups.unshift(targetGroup);
+  } else if (!targetGroup.memberIds.includes(input.approvedById)) {
+    targetGroup.memberIds.push(input.approvedById);
+  }
+
+  const nowMs = Date.now();
+  const groupMessage: ChatMessage = {
+    id: `gmsg-${nowMs}-${Math.random().toString(36).slice(2, 6)}`,
+    senderId: input.approvedById,
+    senderName: `${input.approvedByName} · ${schoolName}`,
+    senderAvatarKey: input.approvedByAvatarKey || 'avatar-parent',
+    kind: 'text',
+    status: 'sent',
+    createdAtMs: nowMs,
+    timestamp: new Date(nowMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    text: `📢 Official School Partnership Approved for ${schoolName}!\nPartner: ${appItem.companyName}\nOpportunity: ${appItem.opportunityType}\nTarget Grades: ${appItem.targetGrades || 'All Grades'}\nLearner Spots: ${partnership.learnerSpots} · Starts ${input.startDate} (Valid Until ${input.endDate}). Open the school's Approved Partnerships tab to express learner interest & parent consent.`,
+  };
+  targetGroup.messages.push(groupMessage);
+
+  saveSocialDatabase(db);
+  return {
+    outreach: appItem,
+    partnership,
+    group: targetGroup,
+    groupMessage,
+  };
+}
+
+export function submitSchoolPartnershipInterest(input: {
+  schoolId: string;
+  partnershipId: string;
+  companyName: string;
+  learnerName: string;
+  grade: string;
+  guardianName: string;
+  guardianPhone: string;
+  notes?: string;
+}): SchoolPartnershipInterest {
+  const db = ensureSocialDbLoaded();
+  const created: SchoolPartnershipInterest = {
+    id: `pint-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    schoolId: input.schoolId,
+    partnershipId: input.partnershipId,
+    companyName: input.companyName,
+    learnerName: input.learnerName.trim(),
+    grade: input.grade.trim(),
+    guardianName: input.guardianName.trim(),
+    guardianPhone: input.guardianPhone.trim(),
+    notes: (input.notes || '').trim() || undefined,
+    consentConfirmed: true,
+    createdAt: new Date().toISOString(),
+  };
+  db.schoolPartnershipInterests.unshift(created);
+  saveSocialDatabase(db);
+  return created;
 }

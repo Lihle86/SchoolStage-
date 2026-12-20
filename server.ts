@@ -15,6 +15,8 @@ import {
 } from './src/config/organizations.ts';
 import {
   OPPORTUNITY_POST_TAGS,
+  OUTREACH_APPLICATION_STATUSES,
+  SCHOOL_INSTITUTION_CATEGORIES,
   YOUNG_STAR_CREATOR_RELATIONS,
   YOUNG_STAR_TALENT_CATEGORIES,
 } from './src/types.ts';
@@ -27,6 +29,8 @@ import type {
   OfficialPageReply,
   OpportunityPostTag,
   OrganizationType,
+  OutreachApplicationStatus,
+  SchoolInstitutionCategory,
   TypingActivityStatus,
   UserRole,
   VerifiedOrganization,
@@ -41,11 +45,14 @@ import {
 } from './server/authDatabase.ts';
 import type { StoredAccount, StoredOrgAccount } from './server/authDatabase.ts';
 import {
+  addMemberToGroupDb,
   appendGroupMessage,
   appendPrivateMessage,
+  approveSchoolOutreachAndPublish,
   clearPrivateThreadForUser,
   createContactRequestInDb,
   createRealGroup,
+  createSchoolOutreachApplication,
   createStatusInDb,
   deletePrivateMessageForEveryone,
   deletePrivateMessageForMe,
@@ -55,6 +62,10 @@ import {
   getGroupsForUser,
   getOrCreatePrivateThread,
   getPrivateThreadsForUser,
+  getPublicSchoolPartnerships,
+  getSchoolOutreachApplications,
+  getSchoolPartnershipInterests,
+  getSchoolPartnershipsForCoordinator,
   getSocialDb,
   incrementStatusShareInDb,
   listContactRequestsForUser,
@@ -68,8 +79,10 @@ import {
   serializePageNotificationsForUser,
   serializePrivateThreadForViewer,
   serializeYoungStarPage,
+  submitSchoolPartnershipInterest,
   toClientStatus,
   toggleLikeStatusInDb,
+  updateSchoolOutreachApplication,
 } from './server/chatDatabase.ts';
 import type {
   StoredOfficialPage,
@@ -118,6 +131,12 @@ import {
   verifyAndStoreRegistration,
   verifyAuthenticationAssertion,
 } from './server/webauthn.ts';
+import {
+  registerUserFcmToken,
+  sendFcmWebPushToUsers,
+  verifyFirebaseEmailAuthToken,
+  verifyFirebaseIdTokenUid,
+} from './server/pushService.ts';
 
 interface ClientMeta {
   clientId: string;
@@ -644,8 +663,33 @@ async function startServer(): Promise<void> {
     res.json({ registered, normalizedPhone });
   });
 
-  // Simple Registration (First Name, Surname, Cellphone Number, School Name, Password / 4-digit PIN, optional Username & Email)
-  app.post('/api/auth/register', (req, res) => {
+  // Lookup normalized phone metadata for Spark-free Phone+Password login & email password reset
+  app.get('/api/auth/lookup-phone', (req, res) => {
+    const rawPhone = typeof req.query.phone === 'string' ? req.query.phone.trim() : '';
+    const normalizedPhone = normalizePhone(rawPhone);
+    if (!normalizedPhone) {
+      res.json({ registered: false, normalizedPhone: '' });
+      return;
+    }
+    const account = accountsByPhone.get(normalizedPhone);
+    const sharedMatch = findUserByNormalizedPhone(normalizedPhone);
+    const registered = Boolean(account || sharedMatch);
+    const recoveryEmail = (account?.recoveryEmail || account?.email || '').trim().toLowerCase();
+    const isRealRecovery = Boolean(recoveryEmail && !recoveryEmail.endsWith('@schoolstages.org'));
+    const authEmail =
+      (account?.authEmail || '').trim().toLowerCase() ||
+      (isRealRecovery ? recoveryEmail : `${normalizedPhone}@schoolstages.org`);
+    res.json({
+      registered,
+      normalizedPhone,
+      authEmail: registered ? authEmail : undefined,
+      recoveryEmail: registered && isRealRecovery ? recoveryEmail : '',
+      hasRecoveryEmail: Boolean(registered && isRealRecovery),
+    });
+  });
+
+  // Free Registration (First Name, Surname, Normalized +27 Phone, Optional Real Email, Password >= 6 chars)
+  app.post('/api/auth/register', async (req, res) => {
     const body = (req.body || {}) as {
       firstName?: string;
       surname?: string;
@@ -654,22 +698,25 @@ async function startServer(): Promise<void> {
       localDigits?: string;
       phone?: string;
       email?: string;
+      recoveryEmail?: string;
+      authEmail?: string;
       schoolName?: string;
       educationLevel?: EducationLevel;
       graduationYear?: string;
       educationHistory?: EducationEntry[];
       pin?: string;
       password?: string;
+      firebaseIdToken?: string;
       biometricEnabled?: boolean;
     };
     const firstName = typeof body.firstName === 'string' ? body.firstName.trim() : '';
     const surname = typeof body.surname === 'string' ? body.surname.trim() : '';
     const rawPhone = typeof body.phone === 'string' ? body.phone.trim() : '';
-    const pin =
-      typeof body.pin === 'string' && body.pin.trim()
-        ? body.pin.trim()
-        : typeof body.password === 'string'
+    const password =
+      typeof body.password === 'string' && body.password.trim()
         ? body.password.trim()
+        : typeof body.pin === 'string'
+        ? body.pin.trim()
         : '';
     const sanitizedEduHistory = sanitizeEducationHistory(body.educationHistory);
     const primaryEdu = sanitizedEduHistory[0];
@@ -685,7 +732,13 @@ async function startServer(): Promise<void> {
         : '') ||
       primaryEdu?.year ||
       undefined;
-    const rawEmail = typeof body.email === 'string' ? normalizeEmailSafe(body.email) : '';
+    const rawRecoveryInput =
+      typeof body.recoveryEmail === 'string' && body.recoveryEmail.trim()
+        ? body.recoveryEmail
+        : typeof body.email === 'string'
+        ? body.email
+        : '';
+    const rawRecoveryEmail = rawRecoveryInput ? normalizeEmailSafe(rawRecoveryInput) : '';
     const rawUsername = typeof body.username === 'string' ? normalizeUsername(body.username) : '';
     const phoneValidation = validateStrictPhoneSubmission({
       countryCode: body.countryCode,
@@ -699,49 +752,68 @@ async function startServer(): Promise<void> {
       return;
     }
     if (!phoneValidation.valid || !normalizedPhone) {
-      res.status(400).json({ error: phoneValidation.error || 'Please enter a valid Cellphone Number (+27XXXXXXXXX).' });
+      res.status(400).json({
+        error: phoneValidation.error || 'Please enter a valid phone number (+27XXXXXXXXX).',
+      });
       return;
     }
-    if (rawEmail && !isBasicEmailValid(rawEmail)) {
-      res.status(400).json({ error: 'Please enter a valid email address or leave email blank.' });
+    if (rawRecoveryEmail && !isBasicEmailValid(rawRecoveryEmail)) {
+      res.status(400).json({
+        error: 'Please enter a valid email address or leave email blank.',
+      });
       return;
     }
     if (body.username && body.username.trim().length > 0 && rawUsername.length < 3) {
       res.status(400).json({ error: 'Username must be at least 3 letters or numbers.' });
       return;
     }
-    if (rawUsername && isUsernameTaken(rawUsername)) {
-      res.status(409).json({ error: `Username @${rawUsername} is already taken. Please pick another.` });
-      return;
-    }
-    if (!/^\d{4}$/.test(pin) && pin.length < 4) {
-      res.status(400).json({ error: 'Please choose a 4-digit PIN or password (at least 4 characters).' });
+    if (password.length < 6) {
+      res.status(400).json({ error: 'Password must be at least 6 characters.' });
       return;
     }
     if (accountsByPhone.has(normalizedPhone) || Boolean(findUserByNormalizedPhone(normalizedPhone))) {
       res.status(409).json({
         alreadyRegistered: true,
         normalizedPhone,
-        error:
-          'This phone number is already registered on SchoolStage. Please log in to your existing account, or use a different phone number to create a second account.',
+        error: 'This number is already registered. Please log in with your password.',
       });
       return;
     }
 
-    const userId = `user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const fullName = `${firstName} ${surname}`;
-    const resolvedUsername = rawUsername || generateUniqueUsername(fullName, userId);
+    const recoveryEmail =
+      rawRecoveryEmail && !rawRecoveryEmail.endsWith('@schoolstages.org') ? rawRecoveryEmail : '';
+    const authEmail =
+      (typeof body.authEmail === 'string' && body.authEmail.trim().toLowerCase()) ||
+      recoveryEmail ||
+      `${normalizedPhone}@schoolstages.org`;
 
-    const { salt, hash } = hashSecret(pin);
+    let resolvedUserId = `user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const firebaseIdToken =
+      typeof body.firebaseIdToken === 'string' ? body.firebaseIdToken.trim() : '';
+    if (firebaseIdToken) {
+      const verifiedFb = await verifyFirebaseEmailAuthToken(firebaseIdToken);
+      if (verifiedFb?.uid) {
+        resolvedUserId = verifiedFb.uid;
+      }
+    }
+
+    const fullName = `${firstName} ${surname}`;
+    const resolvedUsername = rawUsername || generateUniqueUsername(fullName, resolvedUserId);
+
+    const { salt, hash } = hashSecret(password);
     const created: StoredAccount = {
-      id: userId,
+      id: resolvedUserId,
       firstName,
       surname,
       fullName,
       username: resolvedUsername,
       phone: normalizedPhone,
       normalizedPhone,
-      email: rawEmail || undefined,
+      phoneNumber: normalizedPhone,
+      phoneVerified: false,
+      email: recoveryEmail || undefined,
+      authEmail,
+      recoveryEmail: recoveryEmail || undefined,
       schoolName: schoolName || undefined,
       educationLevel,
       graduationYear,
@@ -794,7 +866,11 @@ async function startServer(): Promise<void> {
         name: created.fullName,
         username: sharedRecord.username,
         phone: created.phone,
+        phoneNumber: created.phoneNumber || created.phone,
+        phoneVerified: false,
         email: created.email,
+        authEmail: created.authEmail,
+        recoveryEmail: created.recoveryEmail || '',
         schoolName: sharedRecord.schoolName || created.schoolName,
         educationLevel: sharedRecord.educationLevel || created.educationLevel,
         graduationYear: sharedRecord.graduationYear || created.graduationYear,
@@ -811,39 +887,199 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // Login with Cellphone Number + Password / 4-digit PIN (multi-device login)
+  // Sync a Firebase Email/Password signed-in session (supports multi-device login on any phone)
+  app.post('/api/auth/firebase-sync-session', async (req, res) => {
+    const body = (req.body || {}) as {
+      firebaseIdToken?: string;
+      firstName?: string;
+      surname?: string;
+      name?: string;
+      phone?: string;
+      authEmail?: string;
+      recoveryEmail?: string;
+      schoolName?: string;
+      educationLevel?: EducationLevel;
+      graduationYear?: string;
+      educationHistory?: EducationEntry[];
+      avatarKey?: string;
+    };
+    const firebaseIdToken =
+      typeof body.firebaseIdToken === 'string' ? body.firebaseIdToken.trim() : '';
+    const verifiedFb = await verifyFirebaseEmailAuthToken(firebaseIdToken);
+    if (!verifiedFb?.uid) {
+      res.status(401).json({ error: 'Invalid Firebase session. Please sign in again.' });
+      return;
+    }
+
+    const cleanAuthEmail = (body.authEmail || verifiedFb.email || '').trim().toLowerCase();
+    const cleanRecovery = (body.recoveryEmail || '').trim().toLowerCase();
+    const realRecovery =
+      cleanRecovery && !cleanRecovery.endsWith('@schoolstages.org') ? cleanRecovery : '';
+    const normPhone = normalizePhone(body.phone || '');
+
+    let account =
+      findPublicAccountById(verifiedFb.uid) ||
+      (normPhone ? accountsByPhone.get(normPhone) : undefined) ||
+      Array.from(accountsByPhone.values()).find(
+        (acc) =>
+          (acc.authEmail || '').toLowerCase() === cleanAuthEmail ||
+          (realRecovery && (acc.recoveryEmail || acc.email || '').toLowerCase() === realRecovery)
+      );
+
+    if (!account) {
+      const fullName =
+        (body.name || `${body.firstName || ''} ${body.surname || ''}`).trim() ||
+        'SchoolStage Member';
+      const parts = fullName.split(/\s+/).filter(Boolean);
+      const firstName = (body.firstName || parts[0] || 'Member').trim();
+      const surname = (body.surname || parts.slice(1).join(' ') || '').trim();
+      const resolvedPhone = normPhone || '';
+      const { salt, hash } = hashSecret(crypto.randomBytes(16).toString('hex'));
+      account = {
+        id: verifiedFb.uid,
+        firstName,
+        surname,
+        fullName,
+        username: generateUniqueUsername(fullName, verifiedFb.uid),
+        phone: resolvedPhone,
+        normalizedPhone: resolvedPhone,
+        phoneNumber: resolvedPhone || undefined,
+        phoneVerified: false,
+        email: realRecovery || undefined,
+        authEmail: cleanAuthEmail,
+        recoveryEmail: realRecovery || undefined,
+        schoolName: (body.schoolName || '').trim() || undefined,
+        educationLevel: body.educationLevel,
+        graduationYear: body.graduationYear,
+        educationHistory: sanitizeEducationHistory(body.educationHistory),
+        avatarKey: body.avatarKey || 'avatar-parent',
+        pinSalt: salt,
+        pinHash: hash,
+        biometricEnabled: false,
+        role: 'Public / Parent / Elder',
+        createdAt: new Date().toISOString(),
+      };
+      if (resolvedPhone) {
+        accountsByPhone.set(resolvedPhone, account);
+      }
+      persistAuthAccounts();
+    } else {
+      if (cleanAuthEmail) account.authEmail = cleanAuthEmail;
+      if (realRecovery) {
+        account.recoveryEmail = realRecovery;
+        account.email = realRecovery;
+      }
+      if (normPhone && !account.normalizedPhone) {
+        account.phone = normPhone;
+        account.normalizedPhone = normPhone;
+        account.phoneNumber = normPhone;
+        accountsByPhone.set(normPhone, account);
+      }
+      persistAuthAccounts();
+    }
+
+    const fingerprintRawId = getPrimaryRawIdForUser(account.id) || account.fingerprintRawId;
+    const hasHardwareCredential = Boolean(fingerprintRawId) || userHasHardwareCredential(account.id);
+    const sharedRecord = upsertSharedUser({
+      id: account.id,
+      name: account.fullName,
+      username: account.username,
+      phone: account.phone,
+      email: account.email,
+      schoolName: account.schoolName,
+      educationLevel: account.educationLevel,
+      graduationYear: account.graduationYear,
+      educationHistory: account.educationHistory,
+      avatarKey: account.avatarKey || body.avatarKey,
+      role: account.role,
+      accountKind: 'public',
+      fingerprintRawId,
+      isOnline: true,
+      lastSeen: 'Online now',
+    });
+    broadcastUserPresenceUpdate(account.id);
+
+    const token = createSessionToken(account.id, account.phone || account.authEmail || account.id);
+    setSessionCookie(req, res, token);
+    res.json({
+      token,
+      user: {
+        id: account.id,
+        firstName: account.firstName,
+        surname: account.surname,
+        name: account.fullName,
+        username: sharedRecord.username,
+        phone: account.phone,
+        phoneNumber: account.phoneNumber || account.phone,
+        phoneVerified: Boolean(account.phoneVerified),
+        email: account.email,
+        authEmail: account.authEmail,
+        recoveryEmail: account.recoveryEmail || '',
+        schoolName: sharedRecord.schoolName || account.schoolName,
+        educationLevel: sharedRecord.educationLevel || account.educationLevel,
+        graduationYear: sharedRecord.graduationYear || account.graduationYear,
+        educationHistory: sharedRecord.educationHistory || account.educationHistory,
+        avatarKey: sharedRecord.avatarKey,
+        hideOnlineStatus: sharedRecord.hideOnlineStatus,
+        isOnline: sharedRecord.isOnline,
+        lastSeen: sharedRecord.lastSeen,
+        biometricEnabled: hasHardwareCredential,
+        hasHardwareCredential,
+        fingerprintRawId,
+        role: account.role,
+      },
+      stats: getCommunityStats(),
+    });
+  });
+
+  // Login with Phone Number OR Email Address + Password (zero SMS cost)
   app.post('/api/auth/login', (req, res) => {
     const body = (req.body || {}) as {
+      identifier?: string;
+      email?: string;
       countryCode?: string;
       localDigits?: string;
       phone?: string;
       pin?: string;
       password?: string;
     };
-    const phone = typeof body.phone === 'string' ? body.phone.trim() : '';
-    const pin =
-      typeof body.pin === 'string' && body.pin.trim()
-        ? body.pin.trim()
-        : typeof body.password === 'string'
+    const rawIdentifier = (body.identifier || body.email || body.phone || '').trim();
+    const secret =
+      typeof body.password === 'string' && body.password.trim()
         ? body.password.trim()
+        : typeof body.pin === 'string'
+        ? body.pin.trim()
         : '';
-    const phoneValidation = validateStrictPhoneSubmission({
-      countryCode: body.countryCode,
-      localDigits: body.localDigits,
-      phone,
-    });
-    if (!phoneValidation.valid || !phoneValidation.e164) {
-      res.status(400).json({
-        error: phoneValidation.error || 'Enter 9 digits without the leading 0 (e.g. 841234567).',
-      });
-      return;
-    }
-    const normalizedPhone = phoneValidation.e164;
-    const account = accountsByPhone.get(normalizedPhone);
 
-    if (!account || !pin || !verifySecret(pin, account.pinSalt, account.pinHash)) {
+    let account: StoredAccount | undefined;
+    if (rawIdentifier.includes('@')) {
+      const normalizedEmail = rawIdentifier.toLowerCase();
+      account = Array.from(accountsByPhone.values()).find(
+        (acc) =>
+          (acc.authEmail || '').toLowerCase() === normalizedEmail ||
+          (acc.recoveryEmail || '').toLowerCase() === normalizedEmail ||
+          (acc.email || '').toLowerCase() === normalizedEmail
+      );
+    } else {
+      const phoneValidation = validateStrictPhoneSubmission({
+        countryCode: body.countryCode,
+        localDigits: body.localDigits,
+        phone: rawIdentifier,
+      });
+      if (!phoneValidation.valid || !phoneValidation.e164) {
+        res.status(400).json({
+          error:
+            phoneValidation.error ||
+            'Enter a valid phone number (e.g. 0821234567) or email address.',
+        });
+        return;
+      }
+      account = accountsByPhone.get(phoneValidation.e164);
+    }
+
+    if (!account || !secret || !verifySecret(secret, account.pinSalt, account.pinHash)) {
       res.status(401).json({
-        error: 'Cellphone number or password/PIN did not match. Try again or use Hardware Fingerprint.',
+        error: 'Phone number / email or password did not match. Try again or tap "Forgot Password?".',
       });
       return;
     }
@@ -875,7 +1111,7 @@ async function startServer(): Promise<void> {
     });
     broadcastUserPresenceUpdate(account.id);
 
-    const token = createSessionToken(account.id, account.phone);
+    const token = createSessionToken(account.id, account.phone || account.authEmail || account.id);
     setSessionCookie(req, res, token);
     res.json({
       token,
@@ -886,7 +1122,11 @@ async function startServer(): Promise<void> {
         name: account.fullName,
         username: sharedRecord.username,
         phone: account.phone,
+        phoneNumber: account.phoneNumber || account.phone,
+        phoneVerified: Boolean(account.phoneVerified),
         email: account.email,
+        authEmail: account.authEmail,
+        recoveryEmail: account.recoveryEmail || '',
         schoolName: sharedRecord.schoolName || account.schoolName,
         educationLevel: sharedRecord.educationLevel || account.educationLevel,
         graduationYear: sharedRecord.graduationYear || account.graduationYear,
@@ -1160,6 +1400,8 @@ async function startServer(): Promise<void> {
     const body = (req.body || {}) as {
       userId?: string;
       name?: string;
+      firstName?: string;
+      surname?: string;
       username?: string;
       phone?: string;
       email?: string;
@@ -1171,6 +1413,7 @@ async function startServer(): Promise<void> {
       accountKind?: 'public' | 'org';
       role?: UserRole;
       organizationCode?: string;
+      appLockEnabled?: boolean;
     };
     const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
     const fullName = typeof body.name === 'string' ? body.name.trim() : '';
@@ -1179,19 +1422,26 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    const parts = fullName.split(/\s+/).filter(Boolean);
+    const resolvedFirstName =
+      typeof body.firstName === 'string' && body.firstName.trim()
+        ? body.firstName.trim()
+        : parts[0] || fullName;
+    const resolvedSurname =
+      typeof body.surname === 'string' ? body.surname.trim() : parts.slice(1).join(' ');
+
     if (body.accountKind === 'org' && body.organizationCode) {
       const org = findOrganizationByCode(body.organizationCode);
       const email = normalizeEmail(body.email || '');
       if (org && email) {
         let orgAcc = orgAccountsByEmail.get(email) || findOrgAccountById(userId);
         if (!orgAcc) {
-          const parts = fullName.split(/\s+/);
           const { salt, hash } = hashSecret(crypto.randomBytes(12).toString('hex'));
           orgAcc = {
             id: userId,
             fullName,
-            firstName: parts[0] || fullName,
-            surname: parts.slice(1).join(' ') || '',
+            firstName: resolvedFirstName,
+            surname: resolvedSurname,
             username: body.username || generateUniqueUsername(fullName, userId),
             email,
             normalizedEmail: email,
@@ -1202,11 +1452,14 @@ async function startServer(): Promise<void> {
             passwordSalt: salt,
             passwordHash: hash,
             biometricEnabled: false,
+            appLockEnabled: Boolean(body.appLockEnabled),
             role: org.type === 'School' ? 'School Admin' : 'Brand / Scout Partner',
             createdAt: new Date().toISOString(),
           };
           orgAccountsByEmail.set(email, orgAcc);
           persistAuthAccounts();
+        } else if (typeof body.appLockEnabled === 'boolean') {
+          orgAcc.appLockEnabled = body.appLockEnabled;
         }
         upsertSharedUser({
           id: orgAcc.id,
@@ -1243,13 +1496,12 @@ async function startServer(): Promise<void> {
     const resolvedYear = body.graduationYear?.replace(/\D/g, '').slice(0, 4) || primaryEdu?.year || undefined;
 
     if (!publicAcc) {
-      const parts = fullName.split(/\s+/);
       const { salt, hash } = hashSecret(crypto.randomBytes(12).toString('hex'));
       const fallbackPhone = normalizedPhone || `+2782${String(Math.floor(1000000 + Math.random() * 8999999))}`;
       publicAcc = {
         id: userId,
-        firstName: parts[0] || fullName,
-        surname: parts.slice(1).join(' ') || '',
+        firstName: resolvedFirstName,
+        surname: resolvedSurname,
         fullName,
         username: body.username || generateUniqueUsername(fullName, userId),
         phone: fallbackPhone,
@@ -1263,11 +1515,14 @@ async function startServer(): Promise<void> {
         pinSalt: salt,
         pinHash: hash,
         biometricEnabled: false,
+        appLockEnabled: Boolean(body.appLockEnabled),
         role: body.role || 'Public / Parent / Elder',
         createdAt: new Date().toISOString(),
       };
       accountsByPhone.set(publicAcc.normalizedPhone, publicAcc);
       persistAuthAccounts();
+    } else if (typeof body.appLockEnabled === 'boolean') {
+      publicAcc.appLockEnabled = body.appLockEnabled;
     }
 
     const sharedRecord = upsertSharedUser({
@@ -1346,6 +1601,12 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/auth/demo-login', (req, res) => {
+    if (process.env.NODE_ENV === 'production') {
+      res.status(403).json({
+        error: 'Demo login shortcuts are disabled in production.',
+      });
+      return;
+    }
     const body = (req.body || {}) as { role?: 'public' | 'school_admin' };
     const demoRole = body.role === 'school_admin' ? 'school_admin' : 'public';
 
@@ -2723,6 +2984,9 @@ async function startServer(): Promise<void> {
   app.post('/api/users/profile', requireAnyAuth, (req: AuthenticatedOrgRequest, res) => {
     const viewerId = req.viewerId!;
     const body = (req.body || {}) as {
+      firstName?: unknown;
+      surname?: unknown;
+      name?: unknown;
       schoolName?: unknown;
       educationLevel?: unknown;
       phone?: unknown;
@@ -2774,6 +3038,16 @@ async function startServer(): Promise<void> {
       ? sanitizeEducationHistory(body.educationHistory)
       : undefined;
     const primaryEdu = sanitizedEduHistory?.[0];
+    const hasFirstName = typeof body.firstName === 'string';
+    const hasSurname = typeof body.surname === 'string';
+    const nextFirstName = hasFirstName ? (body.firstName as string).trim().slice(0, 60) : undefined;
+    const nextSurname = hasSurname ? (body.surname as string).trim().slice(0, 60) : undefined;
+    const nextCombinedFullName =
+      hasFirstName || hasSurname
+        ? [nextFirstName ?? '', nextSurname ?? ''].filter(Boolean).join(' ').trim().slice(0, 80)
+        : typeof body.name === 'string' && body.name.trim()
+        ? body.name.trim().slice(0, 80)
+        : undefined;
     const hasSchoolName = typeof body.schoolName === 'string';
     const hasEduLevel = typeof body.educationLevel === 'string';
     const hasGradYear = typeof body.graduationYear === 'string';
@@ -2803,6 +3077,9 @@ async function startServer(): Promise<void> {
         refreshedToken = createSessionToken(publicAcc.id, publicAcc.phone);
         setSessionCookie(req, res, refreshedToken);
       }
+      if (hasFirstName && nextFirstName) publicAcc.firstName = nextFirstName;
+      if (hasSurname && nextSurname !== undefined) publicAcc.surname = nextSurname;
+      if (nextCombinedFullName) publicAcc.fullName = nextCombinedFullName;
       if (hasEduHistory) publicAcc.educationHistory = sanitizedEduHistory;
       if (schoolName !== undefined) publicAcc.schoolName = schoolName || undefined;
       if (educationLevel !== undefined) publicAcc.educationLevel = educationLevel || undefined;
@@ -2814,6 +3091,7 @@ async function startServer(): Promise<void> {
     const existingShared = getSharedUserById(viewerId);
     let updated = existingShared
       ? updateUserProfileInDb(viewerId, {
+          name: nextCombinedFullName || undefined,
           phone: nextNormalizedPhone,
           schoolName: hasSchoolName || primaryEdu ? schoolName : undefined,
           educationLevel,
@@ -2827,7 +3105,7 @@ async function startServer(): Promise<void> {
     if (!updated) {
       updated = upsertSharedUser({
         id: viewerId,
-        name: publicAcc?.fullName || req.orgUser?.fullName || 'SchoolStage Member',
+        name: nextCombinedFullName || publicAcc?.fullName || req.orgUser?.fullName || 'SchoolStage Member',
         username: publicAcc?.username || req.orgUser?.username,
         phone: nextNormalizedPhone || publicAcc?.phone,
         email: publicAcc?.email || req.orgUser?.normalizedEmail,
@@ -2849,6 +3127,10 @@ async function startServer(): Promise<void> {
     }
     broadcastDirectoryUserUpdate(viewerId);
 
+    const resolvedParts = updated.name.trim().split(/\s+/).filter(Boolean);
+    const respFirstName = nextFirstName || publicAcc?.firstName || resolvedParts[0] || updated.name;
+    const respSurname = nextSurname !== undefined ? nextSurname : publicAcc?.surname || resolvedParts.slice(1).join(' ');
+
     res.json({
       ok: true,
       token: refreshedToken,
@@ -2862,6 +3144,9 @@ async function startServer(): Promise<void> {
       user: {
         id: updated.id,
         name: updated.name,
+        fullName: updated.name,
+        firstName: respFirstName,
+        surname: respSurname,
         username: updated.username,
         phone: updated.phone,
         schoolName: updated.schoolName,
@@ -3046,6 +3331,11 @@ async function startServer(): Promise<void> {
         ? rawBody.id.trim()
         : `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
+    const forwardedFrom =
+      rawBody.isForwarded === true && typeof rawBody.forwardedFrom === 'string' && rawBody.forwardedFrom.trim()
+        ? rawBody.forwardedFrom.trim().slice(0, 80)
+        : undefined;
+
     const msg: ChatMessage = {
       id: msgId,
       senderId: viewerId,
@@ -3053,6 +3343,8 @@ async function startServer(): Promise<void> {
       senderAvatarKey: sender?.avatarKey || 'avatar-parent',
       kind,
       status: 'sent',
+      ...(rawBody.isForwarded === true ? { isForwarded: true } : {}),
+      ...(forwardedFrom ? { forwardedFrom } : {}),
       text: text || undefined,
       location:
         kind === 'location' && rawBody.location && typeof rawBody.location === 'object'
@@ -3139,10 +3431,103 @@ async function startServer(): Promise<void> {
       message: built,
     });
 
+    const previewBody =
+      built.kind === 'image'
+        ? 'Sent a photo'
+        : built.kind === 'video'
+        ? 'Sent a video'
+        : built.kind === 'audio'
+        ? `Shared song: ${built.fileName || 'Audio track'}`
+        : built.kind === 'voice'
+        ? 'Sent a voice message'
+        : built.kind === 'location'
+        ? `Shared location: ${built.location?.placeName || 'Map pin'}`
+        : built.text || 'New message on SchoolStage';
+    void sendFcmWebPushToUsers({
+      recipientUserIds: [peerId],
+      title: senderRec?.name || built.senderName || 'SchoolStage Message',
+      body: previewBody,
+      kind: 'message',
+      threadId: thread.id,
+      tag: `msg-${thread.id}`,
+      url: `/?chat=${encodeURIComponent(thread.id)}`,
+    });
+
     res.status(201).json({
       message: built,
       thread: viewerThreadView,
     });
+  });
+
+  app.post('/api/push/register', requireAnyAuth, async (req: AuthenticatedOrgRequest, res) => {
+    const viewerId = req.viewerId!;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      fcmToken?: unknown;
+      firebaseIdToken?: unknown;
+    };
+    const fcmToken = typeof body.fcmToken === 'string' ? body.fcmToken.trim() : '';
+    if (fcmToken.length < 20 || fcmToken.length > 512) {
+      res.status(400).json({ error: 'Invalid FCM registration token.' });
+      return;
+    }
+
+    const userIds = [viewerId];
+    if (typeof body.firebaseIdToken === 'string' && body.firebaseIdToken.trim()) {
+      const verifiedFbUid = await verifyFirebaseIdTokenUid(body.firebaseIdToken);
+      if (verifiedFbUid) {
+        userIds.push(verifiedFbUid);
+      }
+    }
+
+    registerUserFcmToken(userIds, fcmToken);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/push/notify', requireAnyAuth, async (req: AuthenticatedOrgRequest, res) => {
+    const viewerId = req.viewerId!;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      recipientUid?: unknown;
+      title?: unknown;
+      body?: unknown;
+      kind?: unknown;
+      threadId?: unknown;
+      callId?: unknown;
+      callType?: unknown;
+      pageId?: unknown;
+      tag?: unknown;
+      url?: unknown;
+    };
+
+    const recipientUid = typeof body.recipientUid === 'string' ? body.recipientUid.trim() : '';
+    if (!recipientUid || recipientUid === viewerId || recipientUid.length > 128) {
+      res.status(400).json({ error: 'Valid recipientUid is required.' });
+      return;
+    }
+    if (isBlockedEitherWay(viewerId, recipientUid)) {
+      res.status(403).json({ error: 'Recipient blocked.' });
+      return;
+    }
+
+    const kindRaw = typeof body.kind === 'string' ? body.kind : 'message';
+    const kind: 'message' | 'call' | 'missed_call' | 'page' =
+      kindRaw === 'call' || kindRaw === 'missed_call' || kindRaw === 'page'
+        ? kindRaw
+        : 'message';
+
+    const result = await sendFcmWebPushToUsers({
+      recipientUserIds: [recipientUid],
+      title: typeof body.title === 'string' ? body.title.slice(0, 120) : 'SchoolStage',
+      body: typeof body.body === 'string' ? body.body.slice(0, 240) : 'New activity on SchoolStage',
+      kind,
+      threadId: typeof body.threadId === 'string' ? body.threadId.slice(0, 128) : undefined,
+      callId: typeof body.callId === 'string' ? body.callId.slice(0, 128) : undefined,
+      callType: body.callType === 'video' ? 'video' : 'audio',
+      pageId: typeof body.pageId === 'string' ? body.pageId.slice(0, 128) : undefined,
+      tag: typeof body.tag === 'string' ? body.tag.slice(0, 120) : undefined,
+      url: typeof body.url === 'string' ? body.url.slice(0, 240) : undefined,
+    });
+
+    res.json({ ok: true, ...result });
   });
 
   app.post('/api/chats/:threadId/delivered', requireAnyAuth, (req: AuthenticatedOrgRequest, res) => {
@@ -3354,6 +3739,7 @@ async function startServer(): Promise<void> {
       return;
     }
     res.setHeader('Content-Type', mimeType);
+    res.setHeader('Content-Disposition', 'inline');
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     res.sendFile(targetPath);
   });
@@ -3364,6 +3750,7 @@ async function startServer(): Promise<void> {
     const body = (req.body || {}) as {
       name?: unknown;
       description?: unknown;
+      photoUrl?: unknown;
       memberIds?: unknown;
     };
     const name = typeof body.name === 'string' ? body.name.trim() : '';
@@ -3371,6 +3758,16 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Group name is required.' });
       return;
     }
+    const rawPhotoUrl = typeof body.photoUrl === 'string' ? body.photoUrl.trim() : '';
+    const safePhotoUrl =
+      rawPhotoUrl &&
+      (rawPhotoUrl.startsWith('/api/media/') ||
+        /^https?:\/\//i.test(rawPhotoUrl) ||
+        /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(rawPhotoUrl)) &&
+      rawPhotoUrl.length <= 512_000
+        ? rawPhotoUrl
+        : undefined;
+
     const rawMembers = Array.isArray(body.memberIds)
       ? body.memberIds.filter((id): id is string => typeof id === 'string' && Boolean(id))
       : [];
@@ -3380,6 +3777,7 @@ async function startServer(): Promise<void> {
 
     const group = createRealGroup({
       name,
+      photoUrl: safePhotoUrl,
       description: typeof body.description === 'string' ? body.description : undefined,
       adminUserId: viewerId,
       adminName: viewer?.name || 'Group Admin',
@@ -3423,15 +3821,82 @@ async function startServer(): Promise<void> {
       message: built,
     };
 
+    const pushGroupRecipients: string[] = [];
     for (const memberId of group.memberIds) {
       if (isBlockedEitherWay(viewerId, memberId)) continue;
       sendToUserSockets(memberId, eventPayload);
+      if (memberId !== viewerId) {
+        pushGroupRecipients.push(memberId);
+      }
+    }
+
+    if (pushGroupRecipients.length > 0) {
+      const previewBody =
+        built.kind === 'audio'
+          ? `Shared music: ${built.fileName || 'Audio track'}`
+          : built.kind === 'image'
+          ? 'Sent a photo'
+          : built.kind === 'video'
+          ? 'Sent a video'
+          : built.kind === 'voice'
+          ? 'Sent a voice message'
+          : built.kind === 'location'
+          ? `Shared location: ${built.location?.placeName || 'Map pin'}`
+          : built.text || 'New group message';
+      void sendFcmWebPushToUsers({
+        recipientUserIds: pushGroupRecipients,
+        title: `${built.senderName} in ${group.name}`,
+        body: previewBody,
+        kind: 'message',
+        tag: `group-${group.id}`,
+        url: '/chats',
+      });
     }
 
     res.status(201).json({
       message: built,
       group: updatedGroup,
     });
+  });
+
+  app.post('/api/groups/:groupId/add-member', requireAnyAuth, (req: AuthenticatedOrgRequest, res) => {
+    const viewerId = req.viewerId!;
+    const group = findGroupById(req.params.groupId);
+    if (!group) {
+      res.status(404).json({ error: 'Group not found.' });
+      return;
+    }
+    if (group.adminUserId !== viewerId) {
+      res.status(403).json({ error: 'Only the group creator (Admin) can add members.' });
+      return;
+    }
+    const body = (req.body || {}) as { memberId?: unknown };
+    const memberId = typeof body.memberId === 'string' ? body.memberId.trim() : '';
+    if (!memberId) {
+      res.status(400).json({ error: 'Member ID is required.' });
+      return;
+    }
+    const targetUser = getSharedUserById(memberId);
+    if (!targetUser) {
+      res.status(404).json({ error: 'Member not found on SchoolStage.' });
+      return;
+    }
+    if (isBlockedEitherWay(viewerId, memberId)) {
+      res.status(403).json({ error: 'Cannot add this member due to privacy settings.' });
+      return;
+    }
+    const updated = addMemberToGroupDb(group.id, memberId);
+    if (!updated) {
+      res.status(404).json({ error: 'Group not found.' });
+      return;
+    }
+    for (const mId of updated.memberIds) {
+      sendToUserSockets(mId, {
+        type: 'group:updated',
+        group: updated,
+      });
+    }
+    res.json({ group: updated, addedUser: toDiscoveryUser(targetUser, viewerId) });
   });
 
   app.post('/api/groups/:groupId/remove-member', requireAnyAuth, (req: AuthenticatedOrgRequest, res) => {
@@ -3442,7 +3907,7 @@ async function startServer(): Promise<void> {
       return;
     }
     if (group.adminUserId !== viewerId) {
-      res.status(403).json({ error: 'Only the group creator can remove members.' });
+      res.status(403).json({ error: 'Only the group creator (Admin) can remove members.' });
       return;
     }
     const body = (req.body || {}) as { memberId?: unknown };
@@ -3452,6 +3917,18 @@ async function startServer(): Promise<void> {
       return;
     }
     const updated = removeMemberFromGroupDb(group.id, memberId);
+    if (updated) {
+      for (const mId of updated.memberIds) {
+        sendToUserSockets(mId, {
+          type: 'group:updated',
+          group: updated,
+        });
+      }
+      sendToUserSockets(memberId, {
+        type: 'group:removed',
+        groupId: updated.id,
+      });
+    }
     res.json({ group: updated });
   });
 
@@ -3656,7 +4133,9 @@ async function startServer(): Promise<void> {
     }
     const socialDb = getSocialDb();
     res.json({
-      pages: socialDb.officialPages.map((p) => serializeOfficialPage(p, viewerId)),
+      pages: socialDb.officialPages
+        .filter((p) => p.type !== 'Company' && p.pageType !== 'company')
+        .map((p) => serializeOfficialPage(p, viewerId)),
     });
   });
 
@@ -3697,6 +4176,9 @@ async function startServer(): Promise<void> {
     const body = (req.body || {}) as {
       name?: string;
       pageType?: OfficialPageCategory;
+      institutionCategory?: SchoolInstitutionCategory;
+      country?: string;
+      provinceCity?: string;
       institutionName?: string;
       departmentName?: string;
       location?: string;
@@ -3704,42 +4186,57 @@ async function startServer(): Promise<void> {
       description?: string;
     };
 
+    if (body.pageType === 'company') {
+      res.status(400).json({
+        error:
+          'Company profile pages are disabled. Businesses can submit opportunities directly to schools using the Send Opportunity to Schools form.',
+      });
+      return;
+    }
+
     const socialDb = getSocialDb();
     const rawName = typeof body.name === 'string' ? body.name.trim() : '';
     const pageType: OfficialPageCategory =
-      body.pageType === 'university_department' || body.pageType === 'company'
-        ? body.pageType
-        : body.pageType === 'school'
-        ? 'school'
-        : orgInfo?.type === 'Company'
-        ? 'company'
-        : 'school';
+      body.pageType === 'university_department' ? 'university_department' : 'school';
     const mappedOrgType: OrganizationType =
-      pageType === 'university_department'
-        ? 'University / College'
-        : pageType === 'company'
-        ? 'Company'
-        : 'School';
+      pageType === 'university_department' ? 'University / College' : 'School';
+    const institutionCategory: SchoolInstitutionCategory = SCHOOL_INSTITUTION_CATEGORIES.includes(
+      body.institutionCategory as SchoolInstitutionCategory
+    )
+      ? (body.institutionCategory as SchoolInstitutionCategory)
+      : pageType === 'university_department'
+      ? 'University'
+      : 'High School';
 
     const resolvedName = rawName || orgInfo?.name || '';
     if (!resolvedName) {
-      res.status(400).json({ error: 'Please enter a School, University Department, or Company name.' });
+      res.status(400).json({ error: 'Please enter a School, TVET, or University name.' });
       return;
     }
 
     const tagline =
       typeof body.tagline === 'string' && body.tagline.trim()
         ? body.tagline.trim().slice(0, 200)
-        : `Official ${mappedOrgType} Updates & Opportunities`;
+        : `Official ${institutionCategory} Showcase & Community Hub`;
     const description =
       typeof body.description === 'string' && body.description.trim()
         ? body.description.trim().slice(0, 600)
         : orgInfo?.description ||
-          `Real-time announcements, events, and opportunities from ${resolvedName}.`;
+          `Official showcase, partnerships, learner highlights, and alumni heritage for ${resolvedName}.`;
+    const provinceCity =
+      typeof body.provinceCity === 'string' && body.provinceCity.trim()
+        ? body.provinceCity.trim().slice(0, 120)
+        : typeof body.location === 'string' && body.location.trim()
+        ? body.location.trim().slice(0, 120)
+        : orgInfo?.location || 'South Africa';
     const location =
       typeof body.location === 'string' && body.location.trim()
         ? body.location.trim().slice(0, 120)
-        : orgInfo?.location || 'South Africa';
+        : provinceCity;
+    const country =
+      typeof body.country === 'string' && body.country.trim()
+        ? body.country.trim().slice(0, 80)
+        : 'South Africa';
     const departmentName =
       typeof body.departmentName === 'string' ? body.departmentName.trim().slice(0, 120) : '';
     const institutionName =
@@ -3768,11 +4265,14 @@ async function startServer(): Promise<void> {
       `${slug.toUpperCase().replace(/-/g, '').slice(0, 8)}${Math.floor(10 + Math.random() * 89)}`
     ).slice(0, 14);
     const created: StoredOfficialPage = {
-      id: `page-${slug || 'org'}-${Date.now().toString(36)}`,
+      id: `page-${slug || 'school'}-${Date.now().toString(36)}`,
       organizationCode: code,
       name: resolvedName.slice(0, 120),
       type: mappedOrgType,
       pageType,
+      institutionCategory,
+      country,
+      provinceCity,
       institutionName,
       departmentName: departmentName || undefined,
       location,
@@ -3785,6 +4285,7 @@ async function startServer(): Promise<void> {
       verified: true,
       createdByUid: orgUser?.id || sharedUser?.id || viewerId,
       posts: [],
+      tournaments: [],
     };
     socialDb.officialPages.unshift(created);
     persistSocialDb();
@@ -4054,6 +4555,411 @@ async function startServer(): Promise<void> {
       likesCount: post.likedByUserIds.length,
       page: serializeOfficialPage(page, viewerId),
     });
+  });
+
+  // =========================================================================
+  // School Showcase, Private Coordinator Outreach & Opportunity Offers API
+  // =========================================================================
+
+  const isCoordinatorForSchoolPage = (
+    req: AuthenticatedOrgRequest,
+    schoolPage: StoredOfficialPage
+  ): boolean => {
+    const viewerId = req.viewerId || '';
+    const orgUser = req.orgUser;
+    const orgInfo = req.orgInfo;
+    const sharedUser = viewerId ? getSharedUserById(viewerId) : undefined;
+    if (orgUser && orgInfo && orgInfo.type === 'School') {
+      if (
+        orgInfo.code === schoolPage.organizationCode ||
+        orgInfo.name.trim().toLowerCase() === schoolPage.name.trim().toLowerCase()
+      ) {
+        return true;
+      }
+    }
+    if (orgUser?.role === 'School Admin' || orgUser?.role === 'Platform Moderator') {
+      return true;
+    }
+    if (sharedUser?.role === 'School Admin' || sharedUser?.role === 'Platform Moderator') {
+      return true;
+    }
+    if (
+      sharedUser?.accountKind === 'org' &&
+      sharedUser?.schoolName &&
+      sharedUser.schoolName.trim().toLowerCase() === schoolPage.name.trim().toLowerCase()
+    ) {
+      return true;
+    }
+    if (viewerId && schoolPage.createdByUid && schoolPage.createdByUid === viewerId) {
+      return true;
+    }
+    return false;
+  };
+
+  // Lightweight form endpoint allowing Companies to contact Schools directly without creating a Company Profile
+  app.post('/api/schools/opportunity-offer', (req, res) => {
+    const body = (req.body || {}) as {
+      schoolIds?: string[];
+      companyName?: string;
+      industryType?: string;
+      contactPerson?: string;
+      contactEmailOrPhone?: string;
+      opportunityType?: string;
+      targetGrades?: string;
+      learnerSpots?: number;
+      startDate?: string;
+      endDate?: string;
+      notes?: string;
+    };
+
+    const companyName = typeof body.companyName === 'string' ? body.companyName.trim() : '';
+    const contactPerson = typeof body.contactPerson === 'string' ? body.contactPerson.trim() : '';
+    const contactEmailOrPhone =
+      typeof body.contactEmailOrPhone === 'string' ? body.contactEmailOrPhone.trim() : '';
+    const opportunityType =
+      typeof body.opportunityType === 'string' ? body.opportunityType.trim() : '';
+    const startDate = typeof body.startDate === 'string' ? body.startDate.trim() : '';
+    const endDate = typeof body.endDate === 'string' ? body.endDate.trim() : '';
+    const rawSchoolIds = Array.isArray(body.schoolIds)
+      ? body.schoolIds.map((id) => String(id).trim()).filter(Boolean)
+      : [];
+
+    if (rawSchoolIds.length === 0) {
+      res.status(400).json({ error: 'Please select at least one target school.' });
+      return;
+    }
+    if (!companyName || !contactPerson || !contactEmailOrPhone || !opportunityType) {
+      res.status(400).json({
+        error: 'Company Name, Contact Person, Contact Details, and Opportunity Type are required.',
+      });
+      return;
+    }
+
+    const socialDb = getSocialDb();
+    const matchedSchools = socialDb.officialPages.filter(
+      (p) => rawSchoolIds.includes(p.id) && p.type !== 'Company' && p.pageType !== 'company'
+    );
+    if (matchedSchools.length === 0) {
+      res.status(404).json({ error: 'No matching target schools were found.' });
+      return;
+    }
+
+    const spots = Math.max(1, Math.trunc(Number(body.learnerSpots) || 10));
+    const createdOffers = matchedSchools.map((schoolPage) =>
+      createSchoolOutreachApplication({
+        schoolId: schoolPage.id,
+        schoolName: schoolPage.name,
+        companyName,
+        industryType:
+          typeof body.industryType === 'string' ? body.industryType.trim() : 'Corporate Partner',
+        contactPerson,
+        contactEmailOrPhone,
+        opportunityType,
+        targetGrades:
+          typeof body.targetGrades === 'string' && body.targetGrades.trim()
+            ? body.targetGrades.trim()
+            : 'All Grades',
+        notes: typeof body.notes === 'string' ? body.notes.trim() : '',
+        status: 'Pending Response',
+        source: 'company_offer',
+        learnerSpots: spots,
+        ...(startDate ? { startDate } : {}),
+        ...(endDate ? { endDate } : {}),
+      })
+    );
+
+    res.status(201).json({
+      submittedCount: createdOffers.length,
+      schoolNames: matchedSchools.map((s) => s.name),
+      applications: createdOffers,
+    });
+  });
+
+  app.get('/api/schools/:schoolId/showcase', (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const fakeReq = { headers: authHeader ? { authorization: authHeader } : {} } as AuthenticatedOrgRequest;
+    if (authHeader.startsWith('Bearer ')) {
+      const payload = verifyAnySessionToken(authHeader.slice(7).trim());
+      if (payload) {
+        fakeReq.viewerId = payload.sub;
+        if (payload.accountKind === 'org' && payload.email) {
+          const orgAcc = orgAccountsByEmail.get(payload.email);
+          if (orgAcc) {
+            fakeReq.orgUser = orgAcc;
+            fakeReq.orgInfo = findOrganizationByCode(orgAcc.organizationCode) || undefined;
+          }
+        }
+      }
+    }
+
+    const socialDb = getSocialDb();
+    const schoolPage = socialDb.officialPages.find(
+      (p) => p.id === req.params.schoolId && p.type !== 'Company' && p.pageType !== 'company'
+    );
+    if (!schoolPage) {
+      res.status(404).json({ error: 'School showcase not found.' });
+      return;
+    }
+
+    const isCoordinator = isCoordinatorForSchoolPage(fakeReq, schoolPage);
+    const activePartnerships = getPublicSchoolPartnerships(schoolPage.id);
+
+    if (!isCoordinator) {
+      res.json({
+        schoolId: schoolPage.id,
+        isCoordinator: false,
+        partnerships: activePartnerships,
+        tournaments: schoolPage.tournaments || [],
+      });
+      return;
+    }
+
+    const allPartnerships = getSchoolPartnershipsForCoordinator(schoolPage.id);
+    const archivedPartnerships = allPartnerships.filter((p) => p.status === 'archived');
+    const outreachApplications = getSchoolOutreachApplications(schoolPage.id);
+    const partnershipInterests = getSchoolPartnershipInterests(schoolPage.id);
+
+    res.json({
+      schoolId: schoolPage.id,
+      isCoordinator: true,
+      partnerships: activePartnerships,
+      archivedPartnerships,
+      outreachApplications,
+      partnershipInterests,
+      tournaments: schoolPage.tournaments || [],
+    });
+  });
+
+  app.post('/api/schools/:schoolId/outreach', requireAnyAuth, (req: AuthenticatedOrgRequest, res) => {
+    const socialDb = getSocialDb();
+    const schoolPage = socialDb.officialPages.find((p) => p.id === req.params.schoolId);
+    if (!schoolPage) {
+      res.status(404).json({ error: 'School not found.' });
+      return;
+    }
+    if (!isCoordinatorForSchoolPage(req, schoolPage)) {
+      res.status(403).json({
+        error: 'Only Verified School Coordinators for this school can log outreach records.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      companyName?: string;
+      industryType?: string;
+      contactPerson?: string;
+      contactEmailOrPhone?: string;
+      opportunityType?: string;
+      targetGrades?: string;
+      dateApproached?: string;
+      notes?: string;
+      status?: OutreachApplicationStatus;
+    };
+
+    const companyName = typeof body.companyName === 'string' ? body.companyName.trim() : '';
+    const opportunityType =
+      typeof body.opportunityType === 'string' ? body.opportunityType.trim() : '';
+    if (!companyName || !opportunityType) {
+      res.status(400).json({ error: 'Company Name and Opportunity Type are required.' });
+      return;
+    }
+
+    const status: OutreachApplicationStatus = OUTREACH_APPLICATION_STATUSES.includes(
+      body.status as OutreachApplicationStatus
+    )
+      ? (body.status as OutreachApplicationStatus)
+      : 'Pending Response';
+
+    const created = createSchoolOutreachApplication({
+      schoolId: schoolPage.id,
+      schoolName: schoolPage.name,
+      companyName,
+      industryType: typeof body.industryType === 'string' ? body.industryType : 'Industry Partner',
+      contactPerson: typeof body.contactPerson === 'string' ? body.contactPerson : '',
+      contactEmailOrPhone:
+        typeof body.contactEmailOrPhone === 'string' ? body.contactEmailOrPhone : '',
+      opportunityType,
+      targetGrades: typeof body.targetGrades === 'string' ? body.targetGrades : 'All Grades',
+      dateApproached: typeof body.dateApproached === 'string' ? body.dateApproached : undefined,
+      notes: typeof body.notes === 'string' ? body.notes : '',
+      status,
+      source: 'coordinator_outreach',
+    });
+
+    res.status(201).json({ application: created });
+  });
+
+  app.patch(
+    '/api/schools/:schoolId/outreach/:appId',
+    requireAnyAuth,
+    (req: AuthenticatedOrgRequest, res) => {
+      const socialDb = getSocialDb();
+      const schoolPage = socialDb.officialPages.find((p) => p.id === req.params.schoolId);
+      if (!schoolPage) {
+        res.status(404).json({ error: 'School not found.' });
+        return;
+      }
+      if (!isCoordinatorForSchoolPage(req, schoolPage)) {
+        res.status(403).json({
+          error: 'Only Verified School Coordinators can update outreach applications.',
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as Record<string, unknown>;
+      const status =
+        typeof body.status === 'string' &&
+        OUTREACH_APPLICATION_STATUSES.includes(body.status as OutreachApplicationStatus)
+          ? (body.status as OutreachApplicationStatus)
+          : undefined;
+
+      const updated = updateSchoolOutreachApplication(schoolPage.id, req.params.appId, {
+        ...(typeof body.companyName === 'string' ? { companyName: body.companyName } : {}),
+        ...(typeof body.industryType === 'string' ? { industryType: body.industryType } : {}),
+        ...(typeof body.contactPerson === 'string' ? { contactPerson: body.contactPerson } : {}),
+        ...(typeof body.contactEmailOrPhone === 'string'
+          ? { contactEmailOrPhone: body.contactEmailOrPhone }
+          : {}),
+        ...(typeof body.opportunityType === 'string'
+          ? { opportunityType: body.opportunityType }
+          : {}),
+        ...(typeof body.targetGrades === 'string' ? { targetGrades: body.targetGrades } : {}),
+        ...(typeof body.dateApproached === 'string' ? { dateApproached: body.dateApproached } : {}),
+        ...(typeof body.notes === 'string' ? { notes: body.notes } : {}),
+        ...(status ? { status } : {}),
+      });
+
+      if (!updated) {
+        res.status(404).json({ error: 'Outreach application not found.' });
+        return;
+      }
+      res.json({ application: updated });
+    }
+  );
+
+  app.post(
+    '/api/schools/:schoolId/outreach/:appId/approve',
+    requireAnyAuth,
+    (req: AuthenticatedOrgRequest, res) => {
+      const viewerId = req.viewerId!;
+      const socialDb = getSocialDb();
+      const schoolPage = socialDb.officialPages.find((p) => p.id === req.params.schoolId);
+      if (!schoolPage) {
+        res.status(404).json({ error: 'School not found.' });
+        return;
+      }
+      if (!isCoordinatorForSchoolPage(req, schoolPage)) {
+        res.status(403).json({
+          error: 'Only Verified School Coordinators can approve and publish partnerships.',
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        learnerSpots?: number;
+        startDate?: string;
+        endDate?: string;
+      };
+      const learnerSpots = Math.max(1, Math.trunc(Number(body.learnerSpots) || 0));
+      const startDate = typeof body.startDate === 'string' ? body.startDate.trim() : '';
+      const endDate = typeof body.endDate === 'string' ? body.endDate.trim() : '';
+
+      if (!learnerSpots || !startDate || !endDate) {
+        res.status(400).json({
+          error: 'Learner Spots, Start Date, and End Date (Valid Until) are required to publish.',
+        });
+        return;
+      }
+
+      const sharedUser = getSharedUserById(viewerId);
+      const approvedByName = req.orgUser?.fullName || sharedUser?.name || 'School Coordinator';
+      const approvedByAvatarKey = sharedUser?.avatarKey || 'avatar-parent';
+
+      const result = approveSchoolOutreachAndPublish({
+        schoolId: schoolPage.id,
+        appId: req.params.appId,
+        learnerSpots,
+        startDate,
+        endDate,
+        approvedById: viewerId,
+        approvedByName,
+        approvedByAvatarKey,
+      });
+
+      if (!result) {
+        res.status(404).json({ error: 'Outreach application not found.' });
+        return;
+      }
+
+      if (result.group && result.groupMessage) {
+        const wsPayload = JSON.stringify({
+          type: 'group:message',
+          groupId: result.group.id,
+          message: result.groupMessage,
+        });
+        for (const [sock, meta] of clients) {
+          if (
+            sock.readyState === WebSocket.OPEN &&
+            result.group.memberIds.includes(meta.userId)
+          ) {
+            sock.send(wsPayload);
+          }
+        }
+      }
+
+      res.json(result);
+    }
+  );
+
+  app.post('/api/schools/:schoolId/partnerships/:partnershipId/interest', (req, res) => {
+    const socialDb = getSocialDb();
+    const schoolPage = socialDb.officialPages.find((p) => p.id === req.params.schoolId);
+    if (!schoolPage) {
+      res.status(404).json({ error: 'School not found.' });
+      return;
+    }
+    const partnership = getPublicSchoolPartnerships(schoolPage.id).find(
+      (p) => p.id === req.params.partnershipId
+    );
+    if (!partnership) {
+      res.status(404).json({ error: 'Active school partnership not found or has expired.' });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      learnerName?: string;
+      grade?: string;
+      guardianName?: string;
+      guardianPhone?: string;
+      notes?: string;
+      consentConfirmed?: boolean;
+    };
+
+    const learnerName = typeof body.learnerName === 'string' ? body.learnerName.trim() : '';
+    const grade = typeof body.grade === 'string' ? body.grade.trim() : '';
+    const guardianName = typeof body.guardianName === 'string' ? body.guardianName.trim() : '';
+    const guardianPhone = typeof body.guardianPhone === 'string' ? body.guardianPhone.trim() : '';
+
+    if (!learnerName || !grade || !guardianName || !guardianPhone || !body.consentConfirmed) {
+      res.status(400).json({
+        error:
+          'Learner Name, Grade, Parent/Guardian Name, Contact Phone, and Parent Consent confirmation are required.',
+      });
+      return;
+    }
+
+    const created = submitSchoolPartnershipInterest({
+      schoolId: schoolPage.id,
+      partnershipId: partnership.id,
+      companyName: partnership.companyName,
+      learnerName,
+      grade,
+      guardianName,
+      guardianPhone,
+      notes: typeof body.notes === 'string' ? body.notes : undefined,
+    });
+
+    res.status(201).json({ interest: created });
   });
 
   // =========================================================================
@@ -4697,13 +5603,46 @@ async function startServer(): Promise<void> {
           }
         }
 
-        if (data.type === 'call:offer' && delivered === 0 && ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            JSON.stringify({
-              type: 'call:peer-unavailable',
-              callId: data.callId,
-            })
-          );
+        if (data.type === 'call:offer' && delivered === 0) {
+          const callType = data.callType === 'video' ? 'video' : 'audio';
+          const callerName =
+            typeof data.fromName === 'string' && data.fromName.trim()
+              ? data.fromName.trim()
+              : senderMeta.userName || 'SchoolStage Contact';
+          const targetThreadId =
+            data.targetType === 'private' && typeof data.targetId === 'string'
+              ? data.targetId
+              : '';
+          const pushRecipients = targetUserId
+            ? [targetUserId]
+            : data.targetType === 'group' && typeof data.targetId === 'string'
+            ? (findGroupById(data.targetId)?.memberIds || []).filter(
+                (uid) => uid !== senderMeta.userId && !isBlockedEitherWay(senderMeta.userId, uid)
+              )
+            : [];
+          if (pushRecipients.length > 0) {
+            void sendFcmWebPushToUsers({
+              recipientUserIds: pushRecipients,
+              title: `Incoming SchoolStage Call from ${callerName}`,
+              body: `${callType === 'video' ? 'Video' : 'Voice'} call · Tap to Answer or Decline`,
+              kind: 'call',
+              callId: typeof data.callId === 'string' ? data.callId : undefined,
+              callType,
+              threadId: targetThreadId || undefined,
+              tag: typeof data.callId === 'string' ? data.callId : 'schoolstage-call',
+              url: `/?call=${encodeURIComponent(String(data.callId || ''))}${
+                targetThreadId ? `&chat=${encodeURIComponent(targetThreadId)}` : ''
+              }`,
+            });
+          }
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'call:peer-unavailable',
+                callId: data.callId,
+              })
+            );
+          }
         }
       }
     });

@@ -25,11 +25,47 @@
           "minLength": 1,
           "maxLength": 80
         },
+        "fullName": {
+          "type": "string",
+          "description": "Full name (First Name and Surname).",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "firstName": {
+          "type": "string",
+          "description": "User first name.",
+          "minLength": 0,
+          "maxLength": 60
+        },
+        "surname": {
+          "type": "string",
+          "description": "User surname.",
+          "minLength": 0,
+          "maxLength": 60
+        },
         "nameLower": {
           "type": "string",
           "description": "Lowercase normalized display name for prefix search.",
           "minLength": 1,
           "maxLength": 80
+        },
+        "searchName": {
+          "type": "string",
+          "description": "Lowercase normalized full name for live search.",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "searchFirstName": {
+          "type": "string",
+          "description": "Lowercase first name for token search.",
+          "minLength": 0,
+          "maxLength": 60
+        },
+        "searchSurname": {
+          "type": "string",
+          "description": "Lowercase surname for token search.",
+          "minLength": 0,
+          "maxLength": 60
         },
         "username": {
           "type": "string",
@@ -49,10 +85,14 @@
           "minLength": 0,
           "maxLength": 120
         },
+        "institutionLowers": {
+          "type": "array",
+          "description": "Bounded list (max 10) of lowercase normalized school/institution names."
+        },
         "educationLevel": {
           "type": "string",
-          "description": "Primary education level (Primary School, High School, College, University / Graduates).",
-          "enum": ["Primary School", "High School", "College", "University / Graduates", ""],
+          "description": "Primary education level.",
+          "enum": ["Primary", "Primary School", "High School", "Special Needs", "TVET", "College", "University", "University / Graduates", ""],
           "maxLength": 32
         },
         "graduationYear": {
@@ -64,6 +104,10 @@
         "educationHistory": {
           "type": "array",
           "description": "Bounded list (max 10) of schools and years attended by the member."
+        },
+        "schoolsAttended": {
+          "type": "array",
+          "description": "Bounded list (max 10) of { schoolName, schoolNameLower, level, startYear, endYear } entries."
         },
         "avatarKey": {
           "type": "string",
@@ -141,7 +185,7 @@
     },
     "PrivateUserRecord": {
       "title": "PrivateUserRecord",
-      "description": "Owner-only PII record containing strict +27 phone number and optional email.",
+      "description": "Owner-only PII record containing strict +27 phone number, normalizedPhone, search fields, and optional email.",
       "type": "object",
       "properties": {
         "uid": {
@@ -161,17 +205,90 @@
           "minLength": 1,
           "maxLength": 80
         },
+        "fullName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "firstName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 60
+        },
+        "surname": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 60
+        },
+        "lastName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 60
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "searchName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "searchFirstName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 60
+        },
+        "searchSurname": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 60
+        },
+        "fullNameLowercase": {
+          "type": "string",
+          "description": "Lowercase concatenated firstName and surname for case-insensitive search.",
+          "minLength": 0,
+          "maxLength": 120
+        },
         "phone": {
           "type": "string",
-          "description": "Strict E.164 phone number (+27XXXXXXXXX for SA).",
-          "minLength": 8,
-          "maxLength": 18,
-          "pattern": "^\\+[1-9][0-9]{7,14}$"
+          "description": "Strict E.164 phone number (+27XXXXXXXXX for SA) or empty if not yet linked.",
+          "minLength": 0,
+          "maxLength": 18
+        },
+        "normalizedPhone": {
+          "type": "string",
+          "description": "Strict normalized E.164 phone number (+27XXXXXXXXX for SA).",
+          "minLength": 0,
+          "maxLength": 18
+        },
+        "phoneNumber": {
+          "type": "string",
+          "description": "Normalized international E.164 phone number (+27XXXXXXXXX for SA).",
+          "minLength": 0,
+          "maxLength": 18
+        },
+        "phoneVerified": {
+          "type": "boolean",
+          "description": "Legacy flag indicating whether phone number was previously verified."
         },
         "email": {
           "type": "string",
           "minLength": 0,
           "maxLength": 120
+        },
+        "authEmail": {
+          "type": "string",
+          "description": "Firebase Email/Password Auth email (real email if provided, or <normalizedPhone>@schoolstages.org).",
+          "minLength": 0,
+          "maxLength": 160
+        },
+        "recoveryEmail": {
+          "type": "string",
+          "description": "Optional real email address used for free password reset and multi-device login.",
+          "minLength": 0,
+          "maxLength": 160
         },
         "schoolName": {
           "type": "string",
@@ -180,7 +297,7 @@
         },
         "educationLevel": {
           "type": "string",
-          "enum": ["Primary School", "High School", "College", "University / Graduates", ""],
+          "enum": ["Primary", "Primary School", "High School", "Special Needs", "TVET", "College", "University", "University / Graduates", ""],
           "maxLength": 32
         },
         "graduationYear": {
@@ -191,6 +308,29 @@
         "educationHistory": {
           "type": "array"
         },
+        "schoolsAttended": {
+          "type": "array"
+        },
+        "avatarKey": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2048
+        },
+        "photoUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2048
+        },
+        "fcmToken": {
+          "type": "string",
+          "description": "Most recent FCM Web Push device token for high-priority background message and call alerts.",
+          "minLength": 20,
+          "maxLength": 512
+        },
+        "fcmTokens": {
+          "type": "array",
+          "description": "Bounded list (max 10) of FCM Web Push device tokens for phone and desktop alerts."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -200,7 +340,25 @@
           "format": "date-time"
         }
       },
-      "required": ["uid", "schoolStageId", "name", "phone", "email", "schoolName", "createdAt", "updatedAt"]
+      "required": ["uid", "schoolStageId", "name", "email", "schoolName", "createdAt", "updatedAt"]
+    },
+    "UserSecurityCredentials": {
+      "title": "UserSecurityCredentials",
+      "description": "Strictly owner-only salted PBKDF2 hash of the user's PIN/password, stored separately from the searchable users directory.",
+      "type": "object",
+      "properties": {
+        "pinOrPasswordHash": {
+          "type": "string",
+          "description": "Salted PBKDF2-SHA256 hash in pbkdf2$100000$<salt>$<hash> format.",
+          "minLength": 16,
+          "maxLength": 256
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["pinOrPasswordHash", "updatedAt"]
     },
     "UserContactEdge": {
       "title": "UserContactEdge",
@@ -312,6 +470,37 @@
       },
       "required": ["ownerUid", "schoolStageId", "claimed", "createdAt", "updatedAt"]
     },
+    "PhoneRegistryRecord": {
+      "title": "PhoneRegistryRecord",
+      "description": "Lightweight lookup document at phoneRegistry/{normalizedPhone} storing uid, authEmail, optional recoveryEmail, and createdAt for duplicate checks, phone login, and password reset.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Authentication UID of the account owning this normalized phone number.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "authEmail": {
+          "type": "string",
+          "description": "Firebase Email/Password login email associated with this normalized phone number.",
+          "minLength": 0,
+          "maxLength": 160
+        },
+        "recoveryEmail": {
+          "type": "string",
+          "description": "Optional real recovery email address for free sendPasswordResetEmail.",
+          "minLength": 0,
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "createdAt"]
+    },
     "PrivateThread": {
       "title": "PrivateThread",
       "description": "1-on-1 chat thread metadata between two authenticated members.",
@@ -397,6 +586,15 @@
           "enum": ["sent", "delivered", "read"],
           "maxLength": 16
         },
+        "isForwarded": {
+          "type": "boolean",
+          "description": "True when copied and forwarded from another conversation."
+        },
+        "forwardedFrom": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80
+        },
         "text": {
           "type": "string",
           "minLength": 0,
@@ -430,6 +628,11 @@
         },
         "readByPeer": {
           "type": "boolean"
+        },
+        "readAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the receiver viewed the unread message."
         },
         "deletedForUids": {
           "type": "array",
@@ -758,8 +961,23 @@
         },
         "pageType": {
           "type": "string",
-          "enum": ["school", "university_department", "company"],
+          "enum": ["school", "university_department"],
           "maxLength": 32
+        },
+        "institutionCategory": {
+          "type": "string",
+          "enum": ["Primary", "High School", "Special Needs", "TVET", "University", "Second-Chance"],
+          "maxLength": 32
+        },
+        "country": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "provinceCity": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
         },
         "institutionName": {
           "type": "string",
@@ -1278,6 +1496,398 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "SchoolShowcaseDoc": {
+      "title": "SchoolShowcaseDoc",
+      "description": "Verified official school document governing coordinator outreach permissions and public partnership metadata.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "institutionCategory": {
+          "type": "string",
+          "enum": ["Primary", "High School", "Special Needs", "TVET", "University", "Second-Chance"],
+          "maxLength": 32
+        },
+        "country": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "provinceCity": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "coordinatorUids": {
+          "type": "array",
+          "description": "Bounded list of verified school coordinator UIDs (1..20)."
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["public"],
+          "maxLength": 16
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "name",
+        "institutionCategory",
+        "country",
+        "provinceCity",
+        "verified",
+        "coordinatorUids",
+        "createdByUid",
+        "visibility",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SchoolOutreachApplicationDoc": {
+      "title": "SchoolOutreachApplicationDoc",
+      "description": "Private school coordinator outreach log and incoming company opportunity offers stored under schools/{schoolId}/outreachApplications.",
+      "type": "object",
+      "properties": {
+        "schoolId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "schoolName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "companyName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "industryType": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "contactPerson": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "contactEmailOrPhone": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "opportunityType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "targetGrades": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "dateApproached": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "learnerSpots": {
+          "type": "integer"
+        },
+        "startDate": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "endDate": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "notes": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2000
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Pending Response", "In Discussion", "Approved", "Closed"],
+          "maxLength": 32
+        },
+        "source": {
+          "type": "string",
+          "enum": ["coordinator_outreach", "company_offer"],
+          "maxLength": 32
+        },
+        "submittedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "schoolId",
+        "schoolName",
+        "companyName",
+        "industryType",
+        "contactPerson",
+        "contactEmailOrPhone",
+        "opportunityType",
+        "targetGrades",
+        "dateApproached",
+        "learnerSpots",
+        "startDate",
+        "endDate",
+        "notes",
+        "status",
+        "source",
+        "submittedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SchoolPartnershipDoc": {
+      "title": "SchoolPartnershipDoc",
+      "description": "Public time-bound Approved Partnership card displayed on a School Page until its End Date passes.",
+      "type": "object",
+      "properties": {
+        "schoolId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "schoolName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "companyName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "opportunityType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "targetGrades": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "learnerSpots": {
+          "type": "integer"
+        },
+        "startDate": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "endDate": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "notes": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1000
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "archived"],
+          "maxLength": 16
+        },
+        "applicationId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "publishedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "publishedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "schoolId",
+        "schoolName",
+        "companyName",
+        "opportunityType",
+        "targetGrades",
+        "learnerSpots",
+        "startDate",
+        "endDate",
+        "notes",
+        "status",
+        "applicationId",
+        "publishedByUid",
+        "publishedByName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SchoolPartnershipInterestDoc": {
+      "title": "SchoolPartnershipInterestDoc",
+      "description": "Learner and parent consent interest submission for an active school partnership card.",
+      "type": "object",
+      "properties": {
+        "schoolId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "partnershipId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "learnerName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "grade": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "guardianName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "contactPhone": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 40
+        },
+        "consentConfirmed": {
+          "type": "boolean"
+        },
+        "submittedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "schoolId",
+        "partnershipId",
+        "companyName",
+        "learnerName",
+        "grade",
+        "guardianName",
+        "contactPhone",
+        "consentConfirmed",
+        "submittedByUid",
+        "createdAt"
+      ]
+    },
+    "FriendRequestDoc": {
+      "title": "FriendRequestDoc",
+      "description": "Shared real-time friend request stored between sender and receiver in Firestore.",
+      "type": "object",
+      "properties": {
+        "senderId": {
+          "type": "string",
+          "description": "Firebase UID of the member sending the friend request.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderName": {
+          "type": "string",
+          "description": "Display name of the sender.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "senderSchool": {
+          "type": "string",
+          "description": "School name of the sender (may be empty).",
+          "minLength": 0,
+          "maxLength": 140
+        },
+        "receiverId": {
+          "type": "string",
+          "description": "Firebase UID of the recipient member.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "accepted", "declined"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["senderId", "senderName", "senderSchool", "receiverId", "status", "createdAt"]
     }
   },
   "firestore": {
@@ -1293,9 +1903,13 @@
       "schema": { "$ref": "#/entities/UserContactEdge" },
       "description": "Owner-managed accepted and blocked relationship edges."
     },
+    "/users/{userId}/security/{docId}": {
+      "schema": { "$ref": "#/entities/UserSecurityCredentials" },
+      "description": "Strictly owner-only salted PBKDF2 PIN/password credential hash."
+    },
     "/users/{userId}/followedPages/{pageId}": {
       "schema": { "$ref": "#/entities/FollowedPageEdge" },
-      "description": "Owner-managed followed School, University Department, and Company pages for instant feed alerts."
+      "description": "Owner-managed followed School and University Department pages for instant feed alerts."
     },
     "/phone_lookup/{phoneHash}": {
       "schema": { "$ref": "#/entities/PhoneLookupEntry" },
@@ -1304,6 +1918,10 @@
     "/registeredPhones/{phoneId}": {
       "schema": { "$ref": "#/entities/RegisteredPhoneClaim" },
       "description": "Unique normalized E.164 phone ownership registry (+27XXXXXXXXX) enforcing one account per phone number."
+    },
+    "/phoneRegistry/{phoneId}": {
+      "schema": { "$ref": "#/entities/PhoneRegistryRecord" },
+      "description": "Lightweight lookup document keyed by normalized phone (+27XXXXXXXXX) storing { uid, createdAt } for instant duplicate phone checks."
     },
     "/privateThreads/{threadId}": {
       "schema": { "$ref": "#/entities/PrivateThread" },
@@ -1351,7 +1969,7 @@
     },
     "/officialPages/{pageId}": {
       "schema": { "$ref": "#/entities/OfficialPageDoc" },
-      "description": "Official School, College/University Department, and Partner Company pages."
+      "description": "Official School and College/University Department pages."
     },
     "/officialPagePosts/{postId}": {
       "schema": { "$ref": "#/entities/OfficialPagePostDoc" },
@@ -1360,6 +1978,26 @@
     "/youngStarPages/{starId}": {
       "schema": { "$ref": "#/entities/YoungStarPageDoc" },
       "description": "Public Young Star Talent Pages linked to schools for official verification, community nudges, and DoE escalation."
+    },
+    "/schools/{schoolId}": {
+      "schema": { "$ref": "#/entities/SchoolShowcaseDoc" },
+      "description": "Verified School showcase registry holding category, country, province/city, and coordinator UIDs."
+    },
+    "/schools/{schoolId}/outreachApplications/{applicationId}": {
+      "schema": { "$ref": "#/entities/SchoolOutreachApplicationDoc" },
+      "description": "Private Coordinator Outreach Tracker and incoming company opportunity offers readable only by Verified School Coordinators."
+    },
+    "/schools/{schoolId}/partnerships/{partnershipId}": {
+      "schema": { "$ref": "#/entities/SchoolPartnershipDoc" },
+      "description": "Public time-bound Approved Partnership cards visible on a School Page until End Date expires."
+    },
+    "/schools/{schoolId}/partnershipInterests/{interestId}": {
+      "schema": { "$ref": "#/entities/SchoolPartnershipInterestDoc" },
+      "description": "Learner and parent consent expressions of interest readable by submitter and school coordinator."
+    },
+    "/friendRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/FriendRequestDoc" },
+      "description": "Shared real-time friend requests scoped strictly to sender and receiver."
     }
   }
 }

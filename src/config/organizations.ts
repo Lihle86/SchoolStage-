@@ -9,17 +9,17 @@ export const VERIFIED_ORGANIZATIONS: VerifiedOrganization[] = [
     location: 'Khayelitsha, Western Cape',
     registrationId: 'EMIS-10948271',
     description:
-      'Verified public secondary school campus portal. Official staff, principals, and SGB administrators register once using their school email after scanning the campus QR poster.',
+      'Verified public secondary school campus portal. Official staff, principals, and SGB coordinators register once using their school email after scanning the campus QR poster.',
   },
   {
-    code: 'COMP456',
-    name: 'Golden Arrow & Cape Youth Logistics',
-    type: 'Company',
-    allowedDomains: ['goldenarrow.co.za', 'gabs.co.za'],
-    location: 'Cape Town Metro, Western Cape',
-    registrationId: 'CIPC-1962/004819/07',
+    code: 'ORLANDO01',
+    name: 'Orlando High School',
+    type: 'School',
+    allowedDomains: ['orlandohigh.edu.za'],
+    location: 'Soweto, Gauteng',
+    registrationId: 'EMIS-70013191',
     description:
-      'Verified private sector fleet and bursary partner. Company communications and youth sponsorship officers register once via the office QR gate and corporate email.',
+      'Verified public secondary school campus portal in Soweto. School coordinators manage official partnerships, outreach, student highlights, and alumni heritage.',
   },
 ];
 

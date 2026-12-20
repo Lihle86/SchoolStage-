@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { CommunityStats } from '../types';
 import {
+  getRememberedFirstName,
   RememberedDeviceSession,
   saveRememberedDevice,
   verifyAppLockPasswordLocal,
@@ -124,14 +125,8 @@ export const SmartUnlockScreen: React.FC<SmartUnlockScreenProps> = ({
         ) => {
           if (cancelled || !data) return;
           if (data.exists === false) {
-            // Keep local device usable if the member has a local App Lock password or fingerprint
-            if (
-              !deviceSession.appLockLocalHash &&
-              !deviceSession.registeredFingerprintId &&
-              !deviceSession.fingerprintRawId
-            ) {
-              onDeviceStale();
-            }
+            // Keep the remembered Name, Surname & +27 phone profile on this device so the
+            // member only needs their password or fingerprint to unlock back into Chats.
             return;
           }
           const singleCredentialId =
@@ -145,6 +140,9 @@ export const SmartUnlockScreen: React.FC<SmartUnlockScreenProps> = ({
             ...deviceSession,
             userId: deviceSession.userId,
             userName: deviceSession.userName,
+            firstName: deviceSession.firstName,
+            surname: deviceSession.surname,
+            phone: deviceSession.phone,
             hasFingerprint: Boolean(singleCredentialId && (data.hasFingerprint ?? deviceSession.hasFingerprint)),
             pinEnabled: data.pinEnabled ?? true,
             hasAppLockPassword: Boolean(
@@ -332,7 +330,7 @@ export const SmartUnlockScreen: React.FC<SmartUnlockScreenProps> = ({
         return;
       }
 
-      // If the account isn't on the backend (e.g. offline or local-only profile), verify against saved PBKDF2 local lock hash
+      // If the account isn't on the backend (e.g. offline or server restart), verify against saved PBKDF2 local lock hash
       if (
         (res.status === 404 || data.notFound) &&
         deviceSession.appLockLocalSalt &&
@@ -346,14 +344,14 @@ export const SmartUnlockScreen: React.FC<SmartUnlockScreenProps> = ({
         );
         if (localOk && onOfflineLocalUnlock()) {
           triggerSuccessVibration();
-          onToast(`Welcome back, ${deviceSession.userName}`);
+          onToast(`Welcome Back, ${getRememberedFirstName(deviceSession)}`);
           return;
         }
       }
 
       triggerFailureVibration();
       setErrorMsg(data.error || 'Incorrect App Lock password. Please try again.');
-      if (data.notFound && !deviceSession.appLockLocalHash) {
+      if (data.notFound && !deviceSession.appLockLocalHash && !canUseFingerprintUnlock) {
         onDeviceStale();
       }
     } catch {
@@ -416,17 +414,31 @@ export const SmartUnlockScreen: React.FC<SmartUnlockScreenProps> = ({
           aria-label="App Lock"
           className="w-full max-w-md bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden"
         >
-          <div className="bg-[#0E1F3D] text-white px-6 py-6 text-center space-y-2">
+          <div className="bg-[#0E1F3D] text-white px-6 py-6 text-center space-y-2.5">
             <div className="w-14 h-14 rounded-2xl bg-[#D4AF37]/15 border border-[#D4AF37] mx-auto flex items-center justify-center">
               <ShieldCheck className="w-7 h-7 text-[#D4AF37]" />
             </div>
             <h1 className="font-display text-2xl font-bold text-white leading-snug">
-              Welcome back, {deviceSession.userName}
+              Welcome Back, {getRememberedFirstName(deviceSession)}
             </h1>
+            <div className="inline-flex flex-wrap items-center justify-center gap-x-2 gap-y-0.5 text-xs text-[#D4AF37] font-semibold">
+              <span>{deviceSession.userName}</span>
+              {deviceSession.phone ? (
+                <>
+                  <span aria-hidden="true" className="text-white/40">·</span>
+                  <span className="font-mono-tabular text-white/90">{deviceSession.phone}</span>
+                </>
+              ) : deviceSession.organizationName ? (
+                <>
+                  <span aria-hidden="true" className="text-white/40">·</span>
+                  <span className="text-white/90">{deviceSession.organizationName}</span>
+                </>
+              ) : null}
+            </div>
             <p className="text-xs text-slate-200">
               {canUseFingerprintUnlock && unlockMethod === 'fingerprint'
                 ? 'Scan your registered fingerprint or unlock with your password'
-                : 'Enter your App Lock password (numbers, letters, or mixed) to open Chats'}
+                : 'Enter your saved App Lock password (numbers, letters, or mixed) to open Chats'}
             </p>
           </div>
 

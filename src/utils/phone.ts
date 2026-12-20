@@ -1,6 +1,6 @@
-export const INVITE_URL = 'https://schoolstage.org';
+export const INVITE_URL = 'https://schoolstages.org';
 export const INVITE_SHARE_MESSAGE =
-  'Join me on SchoolStage to reconnect with old school friends: https://schoolstage.org';
+  'Join me on SchoolStage to reconnect with old school friends: https://schoolstages.org';
 
 export interface CountryDialOption {
   code: string;
@@ -28,7 +28,7 @@ export const STRICT_SA_PHONE_REGEX = /^\+27[1-9]\d{8}$/;
 export const LEADING_ZERO_ERROR = 'Do not start with 0 — enter 9 digits after +27';
 export const SA_HELPER_TEXT = 'Enter 9 digits without the leading 0 (e.g. 841234567)';
 export const DUPLICATE_PHONE_SIGNUP_ERROR =
-  'This phone number is already registered on SchoolStage. Please log in to your existing account, or use a different phone number to create a second account.';
+  'This number is already registered. Please log in with your password.';
 export const DUPLICATE_PHONE_CHANGE_ERROR =
   'This phone number already belongs to another SchoolStage member. Please use a different phone number.';
 
@@ -90,6 +90,33 @@ export function validateStrictPhoneParts(
   const cleanDigits = stripPhoneSpacesAndNonDigits(rawLocalDigits);
 
   if (code === '+27') {
+    if (/^0[1-9]\d{8}$/.test(cleanDigits)) {
+      const trimmedNine = cleanDigits.slice(1);
+      return {
+        valid: true,
+        e164: `+27${trimmedNine}`,
+        cleanDigits: trimmedNine,
+        error: null,
+      };
+    }
+    if (/^270[1-9]\d{8}$/.test(cleanDigits)) {
+      const trimmedNine = cleanDigits.slice(3);
+      return {
+        valid: true,
+        e164: `+27${trimmedNine}`,
+        cleanDigits: trimmedNine,
+        error: null,
+      };
+    }
+    if (/^27[1-9]\d{8}$/.test(cleanDigits)) {
+      const trimmedNine = cleanDigits.slice(2);
+      return {
+        valid: true,
+        e164: `+27${trimmedNine}`,
+        cleanDigits: trimmedNine,
+        error: null,
+      };
+    }
     if (cleanDigits.startsWith('0')) {
       return {
         valid: false,
@@ -188,7 +215,7 @@ export function validateStrictPhoneParts(
  */
 export function normalizePhonePlus27(raw: string): string {
   if (typeof raw !== 'string') return '';
-  const stripped = raw.replace(/\s+/g, '');
+  const stripped = raw.replace(/[\s\-().]+/g, '');
   let digits = stripped.replace(/\D/g, '');
   if (!digits) return '';
   if (digits.startsWith('00')) {

@@ -195,9 +195,9 @@ export const JoinOrgPage: React.FC<JoinOrgPageProps> = ({
                 <div className="text-xs sm:text-sm text-rose-950 space-y-1">
                   <p className="font-bold">Registration cannot proceed without a valid campus or office QR code.</p>
                   <p className="text-rose-900">
-                    To protect schools and companies from scammers, new accounts can only be opened
-                    after scanning an official QR code posted inside a verified school or partner
-                    building (e.g., <span className="font-mono-tabular font-bold">/join?org=SCHOOL123</span>).
+                    To protect learners and educators, new school coordinator accounts can only be
+                    opened after scanning an official QR code posted inside a verified school (e.g.,{' '}
+                    <span className="font-mono-tabular font-bold">/join?org=SCHOOL123</span>).
                   </p>
                 </div>
               </div>
@@ -280,21 +280,23 @@ export const JoinOrgPage: React.FC<JoinOrgPageProps> = ({
           })}
         </div>
 
-        <div className="pt-2 border-t border-slate-200 flex items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={() => onNavigate('/join?org=INVALID999')}
-            className="min-h-[40px] px-3 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-900 text-xs font-bold"
-          >
-            Test Invalid QR
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('/register')}
-            className="min-h-[40px] px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold"
-          >
-            Test /register Without QR
-          </button>
+        <div className="pt-2 border-t border-slate-200 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => onNavigate('/join?org=INVALID999')}
+              className="min-h-[40px] px-3 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-900 text-xs font-bold"
+            >
+              Test Invalid QR
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('/register')}
+              className="min-h-[40px] px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold"
+            >
+              Test /register Without QR
+            </button>
+          </div>
         </div>
       </aside>
     </div>

@@ -5,12 +5,17 @@ import {
   Camera,
   Check,
   CheckCheck,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Cloud,
   Compass,
   Contact,
   Copy,
   Download,
   Film,
   Flag,
+  Forward,
   GraduationCap,
   Image as ImageIcon,
   Lock,
@@ -26,15 +31,18 @@ import {
   PhoneMissed,
   Play,
   Plus,
+  QrCode,
   RefreshCw,
+  ScanLine,
   Search,
   Send,
   Share2,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
-  Square,
   Trash2,
+  UserCheck,
+  UserPlus,
   Users,
   Video,
   X,
@@ -49,6 +57,7 @@ import {
   DiscoveryUser,
   EducationEntry,
   EducationLevel,
+  ForwardChatTarget,
   InviteContactCandidate,
   MatchedSchoolStageContact,
   MissedCallRecord,
@@ -82,10 +91,14 @@ import {
   saveCachedDeviceContacts,
 } from '../utils/deviceSession';
 import { buildPeopleYouMayKnow } from '../utils/suggestedFriends';
+import { onAuthStateChanged } from 'firebase/auth';
 import { auth } from '../firebase';
 import {
+  fetchAllCloudUsersDirect,
+  fetchCloudSameSchoolProfiles,
   matchCloudContactsByPhone,
   searchCloudMembers,
+  subscribeAllCloudUsersDirect,
   uploadMediaToFirebaseStorage,
   uploadVoiceNoteToFirebaseStorage,
 } from '../services/firebaseCloud';
@@ -117,6 +130,7 @@ interface ChatsTabProps {
   blockedUsers: DiscoveryUser[];
   groups: CommunityGroup[];
   contactRequests: ContactRequest[];
+  cloudFriendRequestsReady?: boolean;
   authSessionToken: string | null;
   cloudConnected?: boolean;
   cloudUserEmail?: string | null;
@@ -136,7 +150,10 @@ interface ChatsTabProps {
   chatResetSignal?: number;
   requestedChatId?: string | null;
   onClearRequestedChat?: () => void;
+  requestedGroupId?: string | null;
+  onClearRequestedGroup?: () => void;
   onOpenChatThread?: (chatId: string | null) => void;
+  onOpenGroupThread?: (groupId: string | null) => void;
   onOpenSection?: (section: 'chats' | 'find-friends' | 'people' | 'contacts' | 'same-school') => void;
   schools?: School[];
   onUpdateSchoolName?: (schoolName: string) => Promise<void> | void;
@@ -151,6 +168,7 @@ interface ChatsTabProps {
   t: UiStrings;
   onSendPrivateMessage: (chatId: string, msg: Omit<ChatMessage, 'id' | 'timestamp'>) => void;
   onSendGroupMessage: (groupId: string, msg: Omit<ChatMessage, 'id' | 'timestamp'>) => void;
+  onForwardMessages?: (messages: ChatMessage[], targets: ForwardChatTarget[]) => Promise<void> | void;
   onBroadcastTypingStatus?: (chatId: string, status: TypingActivityStatus) => void;
   onDeletePrivateMessage?: (
     chatId: string,
@@ -158,12 +176,18 @@ interface ChatsTabProps {
     mode: 'me' | 'everyone'
   ) => Promise<void> | void;
   onClearPrivateChat?: (chatId: string) => Promise<void> | void;
-  onCreateGroup: (name: string, description: string, memberIds: string[]) => Promise<void> | void;
+  onCreateGroup: (
+    name: string,
+    description: string,
+    memberIds: string[],
+    photoUrl?: string
+  ) => Promise<void> | void;
   onRespondContactRequest: (requestId: string, decision: 'accepted' | 'declined' | 'blocked') => void;
   onSendContactRequest: (toUserId: string) => void;
   onConnectDiscoveryUser: (user: DiscoveryUser, openChat?: boolean) => void;
   onBlockUser: (userId: string) => void;
   onUnblockUser: (userId: string) => void;
+  onAddGroupMember?: (groupId: string, memberId: string) => Promise<void> | void;
   onRemoveGroupMember: (groupId: string, memberId: string) => void;
   onToggleHideOnline: () => void;
   onReportItem: (targetType: 'chat' | 'group' | 'profile', targetId: string, targetTitle: string) => void;
@@ -176,8 +200,195 @@ interface ChatsTabProps {
     peerAvatarKey: string
   ) => void;
   autoSaveMediaEnabled?: boolean;
+  onOpenQr?: (mode?: 'share' | 'scan') => void;
   onToast: (msg: string) => void;
 }
+
+interface VoiceNoteInlinePlayerProps {
+  id: string;
+  voiceNote: VoiceNotePayload;
+  isMine: boolean;
+  isPlaying: boolean;
+  audioLabel: string;
+  formatAudioTime: (sec: number) => string;
+  onActivatePlay: (id: string, audioEl: HTMLAudioElement) => void;
+  onPausePlay: (id: string) => void;
+  onRegisterAudio: (id: string, audioEl: HTMLAudioElement | null) => void;
+  onToast: (msg: string) => void;
+  compact?: boolean;
+}
+
+const VoiceNoteInlinePlayer: React.FC<VoiceNoteInlinePlayerProps> = ({
+  id,
+  voiceNote,
+  isMine,
+  isPlaying,
+  audioLabel,
+  formatAudioTime,
+  onActivatePlay,
+  onPausePlay,
+  onRegisterAudio,
+  onToast,
+  compact = false,
+}) => {
+  const localAudioRef = useRef<HTMLAudioElement | null>(null);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [measuredDuration, setMeasuredDuration] = useState(0);
+
+  const hasPlayableUrl = Boolean(voiceNote.audioUrl && !voiceNote.audioUrl.startsWith('blob:'));
+  const totalSec =
+    measuredDuration > 0 && Number.isFinite(measuredDuration)
+      ? measuredDuration
+      : voiceNote.durationSec;
+  const pct = totalSec > 0 ? Math.min(100, Math.max(0, (currentTime / totalSec) * 100)) : 0;
+
+  useEffect(() => {
+    const el = localAudioRef.current;
+    if (el) {
+      el.setAttribute('playsinline', 'true');
+      el.setAttribute('webkit-playsinline', 'true');
+      (el as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
+    }
+    onRegisterAudio(id, el);
+    return () => {
+      if (el) {
+        el.pause();
+      }
+      onRegisterAudio(id, null);
+    };
+  }, [id, onRegisterAudio]);
+
+  const handleToggle = () => {
+    const el = localAudioRef.current;
+    if (!hasPlayableUrl || !el) {
+      onToast('Voice note audio is unavailable for playback.');
+      return;
+    }
+    if (isPlaying && !el.paused) {
+      el.pause();
+      onPausePlay(id);
+      return;
+    }
+    el.muted = false;
+    el.volume = 1.0;
+    onActivatePlay(id, el);
+    const playPromise = el.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch(() => {
+        onPausePlay(id);
+        onToast('Tap Play again to listen inline.');
+      });
+    }
+  };
+
+  const handleSeekBarClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    const el = localAudioRef.current;
+    if (!el || totalSec <= 0) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    const nextSec = ratio * totalSec;
+    el.currentTime = nextSec;
+    setCurrentTime(nextSec);
+  };
+
+  return (
+    <div className={`flex items-center gap-2.5 ${compact ? 'min-w-[200px]' : 'min-w-[225px]'}`}>
+      <audio
+        ref={localAudioRef}
+        src={hasPlayableUrl ? voiceNote.audioUrl : undefined}
+        preload="metadata"
+        className="hidden"
+        onLoadedMetadata={(e) => {
+          const d = e.currentTarget.duration;
+          if (Number.isFinite(d) && d > 0) {
+            setMeasuredDuration(d);
+          }
+        }}
+        onTimeUpdate={(e) => {
+          setCurrentTime(e.currentTarget.currentTime || 0);
+        }}
+        onEnded={() => {
+          setCurrentTime(0);
+          onPausePlay(id);
+        }}
+        onPause={() => {
+          if (isPlaying) {
+            onPausePlay(id);
+          }
+        }}
+        onError={() => {
+          onPausePlay(id);
+          onToast('Could not play this voice note on this device.');
+        }}
+      />
+
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          handleToggle();
+        }}
+        className={`min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center shrink-0 transition-transform active:scale-95 ${
+          isMine ? 'bg-[#D4AF37] text-[#0E1F3D]' : 'bg-[#0E1F3D] text-[#D4AF37]'
+        }`}
+        aria-label={isPlaying ? 'Pause voice note' : 'Play voice note'}
+      >
+        {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
+      </button>
+
+      <div className="flex-1 min-w-0 space-y-1">
+        <div className="flex items-end gap-0.5 h-5">
+          {voiceNote.waveform.map((h, i) => {
+            const barPct = ((i + 1) / voiceNote.waveform.length) * 100;
+            const activeBar = (isPlaying || currentTime > 0) && barPct <= pct + 4;
+            return (
+              <span
+                key={i}
+                className={`w-1 rounded-full transition-colors duration-150 ${
+                  activeBar
+                    ? 'bg-[#D4AF37]'
+                    : isMine
+                    ? 'bg-white/45'
+                    : 'bg-[#0E1F3D]/30'
+                }`}
+                style={{ height: `${Math.max(4, h)}px` }}
+              />
+            );
+          })}
+        </div>
+
+        <div
+          role="progressbar"
+          aria-label="Voice note progress"
+          aria-valuemin={0}
+          aria-valuemax={Math.round(totalSec || 0)}
+          aria-valuenow={Math.round(currentTime)}
+          onClick={handleSeekBarClick}
+          className={`h-1.5 w-full rounded-full overflow-hidden cursor-pointer ${
+            isMine ? 'bg-white/25' : 'bg-slate-200'
+          }`}
+        >
+          <div
+            className="h-full rounded-full bg-[#D4AF37] transition-all duration-150"
+            style={{ width: `${pct}%` }}
+          />
+        </div>
+
+        <p
+          className={`text-[10px] font-mono-tabular leading-tight ${
+            isMine ? 'text-slate-200' : 'text-slate-500'
+          }`}
+        >
+          {isPlaying || currentTime > 0
+            ? `${formatAudioTime(currentTime)} / ${formatAudioTime(totalSec)}`
+            : `${audioLabel} · ${formatAudioTime(totalSec)}`}
+        </p>
+      </div>
+    </div>
+  );
+};
 
 export const ChatsTab: React.FC<ChatsTabProps> = ({
   currentUser,
@@ -187,8 +398,10 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   privateChats,
   groups,
   contactRequests,
+  cloudFriendRequestsReady = false,
   authSessionToken,
   cloudConnected = false,
+  onConnectCloudSync,
   matchedPhoneContacts = [],
   missedCalls = [],
   offlineCatchUpSummary = null,
@@ -201,7 +414,10 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   chatResetSignal = 0,
   requestedChatId,
   onClearRequestedChat,
+  requestedGroupId,
+  onClearRequestedGroup,
   onOpenChatThread,
+  onOpenGroupThread,
   onOpenSection,
   schools = [],
   onUpdateSchoolName,
@@ -211,6 +427,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   t,
   onSendPrivateMessage,
   onSendGroupMessage,
+  onForwardMessages,
   onBroadcastTypingStatus,
   onDeletePrivateMessage,
   onClearPrivateChat,
@@ -220,21 +437,30 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   onConnectDiscoveryUser,
   onBlockUser,
   onUnblockUser,
+  onAddGroupMember,
   onRemoveGroupMember,
   onToggleHideOnline,
   onReportItem,
   onStartCall,
   autoSaveMediaEnabled = false,
+  onOpenQr,
   onToast,
 }) => {
   const [subTab, setSubTab] = useState<'private' | 'groups'>('private');
-  const [peopleSubTab, setPeopleSubTab] = useState<'search' | 'contacts' | 'same-school'>('search');
+  const [cloudBannerDismissed, setCloudBannerDismissed] = useState(false);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const [activeThreadMissedBanner, setActiveThreadMissedBanner] = useState<MissedCallRecord | null>(
     null
   );
   const [messageMenuTarget, setMessageMenuTarget] = useState<ChatMessage | null>(null);
+  const [selectedMessageIds, setSelectedMessageIds] = useState<string[]>([]);
+  const [forwardModalOpen, setForwardModalOpen] = useState(false);
+  const [forwardingMessages, setForwardingMessages] = useState<ChatMessage[]>([]);
+  const [forwardSearchQuery, setForwardSearchQuery] = useState('');
+  const [selectedForwardKeys, setSelectedForwardKeys] = useState<string[]>([]);
+  const [forwardingBusy, setForwardingBusy] = useState(false);
+  const [bulkDeleteConfirmOpen, setBulkDeleteConfirmOpen] = useState(false);
   const [chatMenuOpen, setChatMenuOpen] = useState(false);
   const [clearChatConfirmOpen, setClearChatConfirmOpen] = useState(false);
   const [deletingMessageBusy, setDeletingMessageBusy] = useState(false);
@@ -245,28 +471,38 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   });
   const typingIdleTimerRef = useRef<number | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
+  const longPressTriggeredRef = useRef(false);
   const [blockedModalOpen, setBlockedModalOpen] = useState(false);
   const [groupMembersOpen, setGroupMembersOpen] = useState(false);
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [newGroupName, setNewGroupName] = useState('');
   const [newGroupDesc, setNewGroupDesc] = useState('');
+  const [newGroupPhotoUrl, setNewGroupPhotoUrl] = useState('');
+  const [uploadingGroupPhoto, setUploadingGroupPhoto] = useState(false);
+  const groupPhotoInputRef = useRef<HTMLInputElement | null>(null);
+  const [groupAddMemberQuery, setGroupAddMemberQuery] = useState('');
+  const [addingGroupMemberId, setAddingGroupMemberId] = useState<string | null>(null);
   const [selectedGroupMemberIds, setSelectedGroupMemberIds] = useState<string[]>([]);
 
-  // Real-time Find Friends Search (2 Options: Name & Surname OR Phone Number + optional Year) & Contact Sync state
-  const [searchMode, setSearchMode] = useState<'name' | 'phone'>('name');
+  // Real-time Find Friends Search (Name & Surname) & Friend Suggestions state
   const [userSearchQuery, setUserSearchQuery] = useState('');
-  const [searchYearFilter, setSearchYearFilter] = useState('');
-  const [searchCountryCode, setSearchCountryCode] = useState('+27');
-  const [searchPhoneDigits, setSearchPhoneDigits] = useState('');
-  const [searchPhoneError, setSearchPhoneError] = useState<string | null>(null);
+  const [friendsFeedTab, setFriendsFeedTab] = useState<'suggestions' | 'invite'>('suggestions');
   const [searchResults, setSearchResults] = useState<DiscoveryUser[]>([]);
   const [searchingUsers, setSearchingUsers] = useState(false);
+  const [liveFirebaseUid, setLiveFirebaseUid] = useState<string | null>(
+    () => auth.currentUser?.uid || null
+  );
+  const [directCloudUsers, setDirectCloudUsers] = useState<DiscoveryUser[]>([]);
+  const [loadingDirectUsers, setLoadingDirectUsers] = useState(false);
+  const [usersPermissionError, setUsersPermissionError] = useState<string | null>(null);
   const [syncingContacts, setSyncingContacts] = useState(false);
   const [hasSyncedContacts, setHasSyncedContacts] = useState(matchedPhoneContacts.length > 0);
   const [friendsOnSchoolStage, setFriendsOnSchoolStage] = useState<MatchedSchoolStageContact[]>(
     matchedPhoneContacts
   );
   const [inviteToSchoolStage, setInviteToSchoolStage] = useState<InviteContactCandidate[]>([]);
+  const [showManualContactFallback, setShowManualContactFallback] = useState(false);
+  const [cloudSameSchoolProfiles, setCloudSameSchoolProfiles] = useState<DiscoveryUser[]>([]);
   const [contactSyncError, setContactSyncError] = useState<string | null>(null);
   const [copiedInviteLink, setCopiedInviteLink] = useState(false);
   const [manualContactName, setManualContactName] = useState('');
@@ -274,6 +510,11 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   const [manualContactDigits, setManualContactDigits] = useState('');
   const [manualContactPhoneError, setManualContactPhoneError] = useState<string | null>(null);
   const [schoolDraft, setSchoolDraft] = useState(currentUser.schoolName || '');
+  const [startYearDraft, setStartYearDraft] = useState(
+    currentUser.schoolsAttended?.[0]?.startYear ||
+      currentUser.educationHistory?.[0]?.startYear ||
+      ''
+  );
   const [yearDraft, setYearDraft] = useState(currentUser.graduationYear || '');
   const [savingSchoolDraft, setSavingSchoolDraft] = useState(false);
   const [recentSearches, setRecentSearches] = useState<string[]>(() =>
@@ -282,12 +523,14 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   const [dismissedSuggestionIds, setDismissedSuggestionIds] = useState<string[]>(() =>
     readDismissedSuggestions(currentUser.id)
   );
-  const [suggestionFilter, setSuggestionFilter] = useState<
-    'all' | 'classmate' | 'mutual' | 'contact' | 'recent-search' | 'nearby'
-  >('all');
   const [chatListSearch, setChatListSearch] = useState('');
+  const [chatsBarFriendMatches, setChatsBarFriendMatches] = useState<DiscoveryUser[]>([]);
+  const [searchingChatsBarFriends, setSearchingChatsBarFriends] = useState(false);
   const [newChatModalOpen, setNewChatModalOpen] = useState(false);
   const [newChatModalTab, setNewChatModalTab] = useState<'search' | 'contacts' | 'classmates'>('search');
+  const contactsSectionRef = useRef<HTMLElement | null>(null);
+  const searchSectionRef = useRef<HTMLElement | null>(null);
+  const sameSchoolSectionRef = useRef<HTMLDivElement | null>(null);
   const vcfInputRef = useRef<HTMLInputElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const prevSectionModeRef = useRef(sectionMode);
@@ -303,13 +546,77 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
 
   useEffect(() => {
     setSchoolDraft(currentUser.schoolName || '');
+    setStartYearDraft(
+      currentUser.schoolsAttended?.[0]?.startYear ||
+        currentUser.educationHistory?.[0]?.startYear ||
+        ''
+    );
     setYearDraft(currentUser.graduationYear || '');
-  }, [currentUser.schoolName, currentUser.graduationYear]);
+  }, [
+    currentUser.schoolName,
+    currentUser.graduationYear,
+    currentUser.schoolsAttended,
+    currentUser.educationHistory,
+  ]);
 
   useEffect(() => {
     setRecentSearches(readRecentFriendSearches(currentUser.id));
     setDismissedSuggestionIds(readDismissedSuggestions(currentUser.id));
   }, [currentUser.id]);
+
+  useEffect(() => {
+    setLiveFirebaseUid(auth.currentUser?.uid || null);
+    const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
+      setLiveFirebaseUid(fbUser?.uid || null);
+    });
+    return unsubAuth;
+  }, []);
+
+  useEffect(() => {
+    if (!liveFirebaseUid) {
+      setUsersPermissionError(null);
+      return;
+    }
+    let cancelled = false;
+    setLoadingDirectUsers(true);
+
+    void fetchAllCloudUsersDirect()
+      .then((res) => {
+        if (cancelled) return;
+        if (res.permissionError && res.errorMessage) {
+          setUsersPermissionError(res.errorMessage);
+        } else {
+          setUsersPermissionError(null);
+          if (res.users.length > 0) {
+            setDirectCloudUsers(res.users);
+          }
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingDirectUsers(false);
+      });
+
+    const unsub = subscribeAllCloudUsersDirect(
+      (users) => {
+        if (cancelled) return;
+        setUsersPermissionError(null);
+        setDirectCloudUsers(users);
+        setLoadingDirectUsers(false);
+      },
+      (permErr) => {
+        if (cancelled) return;
+        if (permErr) {
+          setUsersPermissionError(permErr);
+        }
+        setLoadingDirectUsers(false);
+      }
+    );
+
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [liveFirebaseUid, cloudConnected, sectionMode, newChatModalOpen]);
 
   useEffect(() => {
     if (matchedPhoneContacts.length > 0) {
@@ -328,11 +635,16 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     const resetChanged = chatResetSignal !== prevChatResetSignalRef.current;
     prevSectionModeRef.current = sectionMode;
     prevChatResetSignalRef.current = chatResetSignal;
-    if (resetChanged && !requestedChatId) {
+    if (resetChanged && !requestedChatId && !requestedGroupId) {
       setActiveChatId(null);
       setActiveGroupId(null);
     }
-  }, [sectionMode, chatResetSignal, requestedChatId]);
+    if (sectionMode === 'contacts') {
+      window.setTimeout(() => contactsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60);
+    } else if (sectionMode === 'same-school') {
+      window.setTimeout(() => sameSchoolSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60);
+    }
+  }, [sectionMode, chatResetSignal, requestedChatId, requestedGroupId]);
 
   useEffect(() => {
     if (!requestedChatId) return;
@@ -343,8 +655,20 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   }, [requestedChatId, onClearRequestedChat]);
 
   useEffect(() => {
+    if (!requestedGroupId) return;
+    setSubTab('groups');
+    setActiveChatId(null);
+    setActiveGroupId(requestedGroupId);
+    onClearRequestedGroup?.();
+  }, [requestedGroupId, onClearRequestedGroup]);
+
+  useEffect(() => {
     onOpenChatThread?.(isVisible && sectionMode === 'chats' ? activeChatId : null);
   }, [activeChatId, isVisible, sectionMode, onOpenChatThread]);
+
+  useEffect(() => {
+    onOpenGroupThread?.(isVisible && sectionMode === 'chats' ? activeGroupId : null);
+  }, [activeGroupId, isVisible, sectionMode, onOpenGroupThread]);
 
   // Preserve a missed-call banner inside the opened thread while clearing the Chats list badge
   useEffect(() => {
@@ -386,6 +710,8 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
 
   // Voice note & inline music playback state
   const [isRecording, setIsRecording] = useState(false);
+  const [isRecordingLocked, setIsRecordingLocked] = useState(false);
+  const [lockDragOffsetY, setLockDragOffsetY] = useState(0);
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [draftVoice, setDraftVoice] = useState<VoiceNotePayload | null>(null);
   const [playingId, setPlayingId] = useState<string | null>(null);
@@ -399,14 +725,17 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   const timerRef = useRef<number | null>(null);
   const recordSecondsRef = useRef<number>(0);
   const recordingCancelledRef = useRef<boolean>(false);
+  const autoSendVoiceOnUploadRef = useRef<boolean>(false);
+  const micPointerStartYRef = useRef<number | null>(null);
+  const micPointerIdRef = useRef<number | null>(null);
+  const micPressStartMsRef = useRef<number>(0);
+  const micMaxDragYRef = useRef<number>(0);
+  const micLockedRef = useRef<boolean>(false);
+  const micHoldingRef = useRef<boolean>(false);
+  const micReleasedBeforeStartRef = useRef<boolean>(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const voiceAudioRefs = useRef<Record<string, HTMLAudioElement | null>>({});
   const autoSavedMessageIdsRef = useRef<Set<string>>(new Set());
-
-  useEffect(() => {
-    if (sectionMode === 'contacts' || sectionMode === 'people') setPeopleSubTab('contacts');
-    if (sectionMode === 'same-school') setPeopleSubTab('same-school');
-    if (sectionMode === 'find-friends') setPeopleSubTab('search');
-  }, [sectionMode]);
 
   const emitTypingTransition = (chatId: string | null, nextStatus: TypingActivityStatus) => {
     if (!chatId || !onBroadcastTypingStatus) return;
@@ -457,7 +786,12 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     }
     setChatMenuOpen(false);
     setMessageMenuTarget(null);
-  }, [activeChatId]);
+    setSelectedMessageIds([]);
+    setForwardModalOpen(false);
+    setForwardingMessages([]);
+    setSelectedForwardKeys([]);
+    setBulkDeleteConfirmOpen(false);
+  }, [activeChatId, activeGroupId]);
 
   useEffect(() => {
     const hasAnyPeerActivity = privateChats.some((c) => {
@@ -522,6 +856,15 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     threadId?: string
   ): Promise<string> => {
     const resolvedMime = mimeType || fileOrBlob.type || 'application/octet-stream';
+    const maxOfflineBytes = 1.8 * 1024 * 1024;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      if (fileOrBlob.size <= maxOfflineBytes) {
+        return await blobToDataUrl(fileOrBlob);
+      }
+      throw new Error(
+        'You are offline. Photos and songs under 1.8 MB can queue offline; larger files require data or Wi-Fi.'
+      );
+    }
     if (auth.currentUser?.emailVerified) {
       try {
         const folder = threadId ? `chatMedia/${threadId}` : undefined;
@@ -532,22 +875,30 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     }
     const dataUrl = await blobToDataUrl(fileOrBlob);
     if (!authSessionToken) {
-      if (dataUrl.length <= 2048) return dataUrl;
+      if (fileOrBlob.size <= maxOfflineBytes) return dataUrl;
       throw new Error('Connect Google Cloud Sync or sign in to upload media files.');
     }
-    const res = await fetch('/api/media/upload', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${authSessionToken}`,
-      },
-      body: JSON.stringify({ dataUrl, mimeType: resolvedMime, fileName }),
-    });
-    const data = (await res.json().catch(() => ({}))) as { url?: string; error?: string };
-    if (!res.ok || !data.url) {
-      throw new Error(data.error || 'Could not upload media to cloud storage.');
+    try {
+      const res = await fetch('/api/media/upload', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authSessionToken}`,
+        },
+        body: JSON.stringify({ dataUrl, mimeType: resolvedMime, fileName }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { url?: string; error?: string };
+      if (!res.ok || !data.url) {
+        if (fileOrBlob.size <= maxOfflineBytes) return dataUrl;
+        throw new Error(data.error || 'Could not upload media to cloud storage.');
+      }
+      return data.url;
+    } catch (err) {
+      if (fileOrBlob.size <= maxOfflineBytes) {
+        return dataUrl;
+      }
+      throw err instanceof Error ? err : new Error('Could not upload media to cloud storage.');
     }
-    return data.url;
   };
 
   const uploadVoiceNoteBlob = async (
@@ -555,21 +906,23 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     mimeType: string,
     threadId: string
   ): Promise<string> => {
+    const cleanMime = (mimeType || blob.type || 'audio/webm').split(';')[0].trim().toLowerCase() || 'audio/webm';
     const msgId = `vn_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     if (auth.currentUser?.emailVerified) {
       try {
-        return await uploadVoiceNoteToFirebaseStorage(blob, threadId, msgId, mimeType);
+        return await uploadVoiceNoteToFirebaseStorage(blob, threadId, msgId, cleanMime);
       } catch {
         // Fallback to Express media endpoint if Firebase Storage fails
       }
     }
-    const ext = mimeType.includes('mp4')
+    const ext = cleanMime.includes('mp4') || cleanMime.includes('aac')
       ? 'm4a'
-      : mimeType.includes('ogg')
+      : cleanMime.includes('ogg')
       ? 'ogg'
       : 'webm';
     const dataUrl = await blobToDataUrl(blob);
     if (!authSessionToken) {
+      if (blob.size <= 1.8 * 1024 * 1024) return dataUrl;
       throw new Error('Could not upload voice note. Please check your connection and try again.');
     }
     const res = await fetch('/api/media/upload', {
@@ -580,12 +933,13 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
       },
       body: JSON.stringify({
         dataUrl,
-        mimeType,
+        mimeType: cleanMime,
         fileName: `${msgId}.${ext}`,
       }),
     });
     const data = (await res.json().catch(() => ({}))) as { url?: string; error?: string };
     if (!res.ok || !data.url) {
+      if (blob.size <= 1.8 * 1024 * 1024) return dataUrl;
       throw new Error(data.error || 'Could not upload voice note.');
     }
     return data.url;
@@ -686,12 +1040,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
       })
     : visibleChats;
 
-  const visibleGroups = groups.filter(
-    (g) =>
-      g.memberIds.includes(currentUser.id) ||
-      currentUser.role === 'School Admin' ||
-      currentUser.role === 'Platform Moderator'
-  );
+  const visibleGroups = groups.filter((g) => g.memberIds.includes(currentUser.id));
 
   const filteredVisibleGroups = normalizedChatSearch
     ? visibleGroups.filter((g) =>
@@ -709,9 +1058,84 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   const activeGroup = visibleGroups.find((g) => g.id === activeGroupId) || null;
   const totalUnreadMessages = visibleChats.reduce((sum, c) => sum + (c.unreadCount || 0), 0);
 
+  const normalizeSchoolKey = (raw?: string) =>
+    typeof raw === 'string'
+      ? raw.trim().toLowerCase().replace(/['’.,]/g, '').replace(/\s+/g, ' ')
+      : '';
+
+  const currentUserSchoolEntries = (() => {
+    const list: Array<{ norm: string; name: string; startYear: string; endYear: string; year: string }> = [];
+    const seen = new Set<string>();
+    const pushSchool = (displayName: string, rawNorm?: string, rawStart?: string, rawEnd?: string) => {
+      const cleanDisplay = displayName.trim();
+      const norm = normalizeSchoolKey(rawNorm || cleanDisplay);
+      if (norm.length < 2) return;
+      const startYear = (rawStart || '').replace(/\D/g, '').slice(0, 4);
+      const endYear = (rawEnd || '').replace(/\D/g, '').slice(0, 4);
+      const year = endYear || startYear;
+      const key = `${norm}|${startYear}|${endYear}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      list.push({
+        norm,
+        name: cleanDisplay,
+        startYear,
+        endYear,
+        year,
+      });
+    };
+    if (Array.isArray(currentUser.schoolsAttended)) {
+      for (const sa of currentUser.schoolsAttended) {
+        pushSchool(sa.schoolName, sa.schoolNameLower, sa.startYear, sa.endYear);
+      }
+    }
+    if (Array.isArray(currentUser.educationHistory)) {
+      for (const item of currentUser.educationHistory) {
+        pushSchool(
+          item.institutionName || item.schoolName || '',
+          item.institutionLower,
+          item.startYear,
+          item.endYear || item.year
+        );
+      }
+    }
+    const primaryNorm = normalizeSchoolKey(currentUser.schoolName);
+    const primaryYear = (currentUser.graduationYear || '').replace(/\D/g, '').slice(0, 4);
+    if (
+      primaryNorm.length >= 2 &&
+      !list.some((entry) => entry.norm === primaryNorm && entry.year === primaryYear)
+    ) {
+      pushSchool(currentUser.schoolName || '', primaryNorm, '', primaryYear);
+    }
+    return list;
+  })();
+
+  const currentUserSchoolsSignature = currentUserSchoolEntries
+    .map((s) => `${s.norm}:${s.startYear}:${s.year}`)
+    .join('|');
+
+  useEffect(() => {
+    if (sectionMode === 'chats' && !newChatModalOpen) return;
+    if (!auth.currentUser?.emailVerified || currentUserSchoolEntries.length === 0) {
+      setCloudSameSchoolProfiles([]);
+      return;
+    }
+    let cancelled = false;
+    fetchCloudSameSchoolProfiles(currentUserSchoolEntries.map((s) => s.name))
+      .then((profiles) => {
+        if (!cancelled) {
+          setCloudSameSchoolProfiles(profiles);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [sectionMode, newChatModalOpen, cloudConnected, currentUserSchoolsSignature]);
+
   const visibleSuggestedFriends = buildPeopleYouMayKnow({
     currentUser,
-    serverSuggestedFriends: suggestedFriends,
+    serverSuggestedFriends: [...suggestedFriends, ...cloudSameSchoolProfiles, ...directCloudUsers],
     directoryUsers,
     matchedPhoneContacts: friendsOnSchoolStage,
     cachedDeviceContacts: readCachedDeviceContacts(),
@@ -721,60 +1145,300 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     schools,
   });
 
-  const suggestionCounts = {
-    all: visibleSuggestedFriends.length,
-    classmate: visibleSuggestedFriends.filter((u) => u.suggestionReason === 'classmate').length,
-    mutual: visibleSuggestedFriends.filter((u) => (u.mutualFriendsCount || 0) > 0).length,
-    contact: visibleSuggestedFriends.filter((u) => u.suggestionReason === 'contact').length,
-    'recent-search': visibleSuggestedFriends.filter((u) => u.suggestionReason === 'recent-search')
-      .length,
-    nearby: visibleSuggestedFriends.filter(
-      (u) => u.suggestionReason === 'same-school' || u.suggestionReason === 'community'
-    ).length,
+  const isExistingFriendOrChatted = (userId: string) =>
+    currentUser.acceptedContactIds.includes(userId) ||
+    privateChats.some(
+      (c) => c.participantIds.includes(currentUser.id) && c.participantIds.includes(userId)
+    );
+
+  const formatSchoolYearRange = (startYear?: string, endYear?: string) => {
+    const s = (startYear || '').replace(/\D/g, '').slice(0, 4);
+    const e = (endYear || '').replace(/\D/g, '').slice(0, 4);
+    if (s && e && s !== e) return `${s}–${e}`;
+    return e || s;
   };
 
-  const filteredSuggestedFriends = visibleSuggestedFriends.filter((person) => {
-    if (suggestionFilter === 'all') return true;
-    if (suggestionFilter === 'mutual') return (person.mutualFriendsCount || 0) > 0;
-    if (suggestionFilter === 'nearby') {
-      return person.suggestionReason === 'same-school' || person.suggestionReason === 'community';
-    }
-    return person.suggestionReason === suggestionFilter;
-  });
+  const sameSchoolSuggestions = visibleSuggestedFriends
+    .filter((u) => {
+      if (u.id === currentUser.id || currentUser.blockedUserIds.includes(u.id)) return false;
+      if (isExistingFriendOrChatted(u.id)) return false;
+      if (u.suggestionReason === 'classmate' || u.suggestionReason === 'same-school') {
+        return true;
+      }
+      if (currentUserSchoolEntries.length === 0) return false;
+      const candSchools: string[] = [];
+      if (u.schoolName) candSchools.push(normalizeSchoolKey(u.schoolName));
+      if (Array.isArray(u.schoolsAttended)) {
+        u.schoolsAttended.forEach((sa) => {
+          const k = normalizeSchoolKey(sa.schoolNameLower || sa.schoolName);
+          if (k) candSchools.push(k);
+        });
+      }
+      if (Array.isArray(u.educationHistory)) {
+        u.educationHistory.forEach((e) => {
+          const k = normalizeSchoolKey(e.institutionLower || e.institutionName || e.schoolName);
+          if (k) candSchools.push(k);
+        });
+      }
+      return candSchools.some((cs) =>
+        currentUserSchoolEntries.some(
+          (vs) =>
+            cs === vs.norm ||
+            (cs.length >= 4 && vs.norm.length >= 4 && (cs.includes(vs.norm) || vs.norm.includes(cs)))
+        )
+      );
+    })
+    .map((person) => {
+      const candEntries: Array<{ norm: string; name: string; startYear: string; endYear: string; year: string }> = [];
+      const seenCand = new Set<string>();
+      const pushCand = (display: string, rawNorm?: string, rawStart?: string, rawEnd?: string) => {
+        const displayName = display.trim();
+        const norm = normalizeSchoolKey(rawNorm || displayName);
+        if (norm.length < 2) return;
+        const startY = (rawStart || '').replace(/\D/g, '').slice(0, 4);
+        const endY = (rawEnd || '').replace(/\D/g, '').slice(0, 4);
+        const key = `${norm}|${startY}|${endY}`;
+        if (seenCand.has(key)) return;
+        seenCand.add(key);
+        candEntries.push({
+          norm,
+          name: displayName,
+          startYear: startY,
+          endYear: endY,
+          year: endY || startY,
+        });
+      };
+      if (Array.isArray(person.schoolsAttended)) {
+        for (const sa of person.schoolsAttended) {
+          pushCand(sa.schoolName, sa.schoolNameLower, sa.startYear, sa.endYear);
+        }
+      }
+      if (Array.isArray(person.educationHistory)) {
+        for (const e of person.educationHistory) {
+          pushCand(
+            e.institutionName || e.schoolName || '',
+            e.institutionLower,
+            e.startYear,
+            e.endYear || e.year
+          );
+        }
+      }
+      const pNorm = normalizeSchoolKey(person.schoolName);
+      const pYear = (person.graduationYear || '').replace(/\D/g, '').slice(0, 4);
+      if (pNorm.length >= 2 && !candEntries.some((c) => c.norm === pNorm && c.year === pYear)) {
+        pushCand(person.schoolName || '', pNorm, '', pYear);
+      }
+
+      let bestSchool = person.schoolName || '';
+      let bestYear = pYear;
+      let isSameYear = false;
+      for (const vs of currentUserSchoolEntries) {
+        for (const cs of candEntries) {
+          const matches =
+            vs.norm === cs.norm ||
+            (vs.norm.length >= 4 &&
+              cs.norm.length >= 4 &&
+              (vs.norm.includes(cs.norm) || cs.norm.includes(vs.norm)));
+          if (!matches) continue;
+
+          const vStart = Number(vs.startYear || vs.year || 0);
+          const vEnd = Number(vs.endYear || vs.year || vs.startYear || 0);
+          const cStart = Number(cs.startYear || cs.year || 0);
+          const cEnd = Number(cs.endYear || cs.year || cs.startYear || 0);
+          const exactYear = Boolean(vs.year && cs.year && vs.year === cs.year);
+          const overlappingRange = Boolean(
+            vStart >= 1950 &&
+              vEnd >= vStart &&
+              cStart >= 1950 &&
+              cEnd >= cStart &&
+              Math.max(vStart, cStart) <= Math.min(vEnd, cEnd)
+          );
+          if (exactYear || overlappingRange || !bestSchool) {
+            bestSchool = cs.name || vs.name;
+            bestYear =
+              formatSchoolYearRange(cs.startYear, cs.endYear) ||
+              formatSchoolYearRange(vs.startYear, vs.endYear) ||
+              cs.year ||
+              vs.year ||
+              pYear;
+            if (exactYear || overlappingRange) isSameYear = true;
+          }
+        }
+      }
+      const sameYearClassmate = isSameYear || person.suggestionReason === 'classmate';
+      const badge = bestSchool
+        ? `Same School • ${bestSchool}`
+        : person.matchBadge || 'Same School';
+
+      return {
+        ...person,
+        sharedSchoolDisplay: bestSchool || person.schoolName || 'Same School',
+        sharedYearDisplay: bestYear,
+        isSameYearClassmate: sameYearClassmate,
+        attendedBadge: badge,
+      };
+    })
+    .sort(
+      (a, b) =>
+        Number(b.isSameYearClassmate) - Number(a.isSameYearClassmate) ||
+        (b.suggestionScore || 0) - (a.suggestionScore || 0) ||
+        a.name.localeCompare(b.name)
+    );
 
   const handleDismissSuggestedPerson = (person: DiscoveryUser) => {
     const next = addDismissedSuggestion(currentUser.id, person.id);
     setDismissedSuggestionIds(next);
     onDismissSuggestedFriend?.(person.id);
-    onToast(`Removed ${person.name} from People You May Know.`);
+    onToast(`Removed ${person.name} from Old Friends suggestions.`);
   };
 
   const handleRestoreDismissedSuggestions = () => {
     clearDismissedSuggestions(currentUser.id);
     setDismissedSuggestionIds([]);
     onResetDismissedSuggestions?.();
-    onToast('Restored removed friend suggestions.');
+    onToast('Restored hidden friend suggestions.');
   };
 
-  const registeredMembers: DiscoveryUser[] = directoryUsers
-    .filter((u) => u.id !== currentUser.id && !currentUser.blockedUserIds.includes(u.id))
-    .map((u) => ({
-      id: u.id,
-      name: u.name,
-      username: u.username || u.name.toLowerCase().replace(/\s+/g, ''),
-      phone: u.phone,
-      accountKind: u.accountKind || 'public',
-      role: u.role,
-      schoolName: u.schoolName,
-      educationLevel: u.educationLevel,
-      graduationYear: u.graduationYear,
-      educationHistory: u.educationHistory,
-      avatarKey: u.avatarKey,
-      isUnder18: u.isUnder18,
-      isVerifiedAdult: u.isVerifiedAdult,
-      isOnline: u.isOnline,
-      lastSeen: u.lastSeen || (u.isOnline ? 'Online' : 'Last seen recently'),
-    }));
+  const myNormalizedPhone = currentUser.phone ? normalizePhonePlus27(currentUser.phone) : '';
+  const myFbUidForSelf = liveFirebaseUid || auth.currentUser?.uid || '';
+  const isSelfUser = (uidCandidate?: string, idCandidate?: string, phoneCandidate?: string) => {
+    if (idCandidate && idCandidate === currentUser.id) return true;
+    if (uidCandidate && uidCandidate === currentUser.id) return true;
+    if (myFbUidForSelf && (uidCandidate === myFbUidForSelf || idCandidate === myFbUidForSelf)) {
+      return true;
+    }
+    if (myNormalizedPhone && phoneCandidate && normalizePhonePlus27(phoneCandidate) === myNormalizedPhone) {
+      return true;
+    }
+    return false;
+  };
+
+  const matchesUniversalNameFilter = (user: DiscoveryUser, queryText: string): boolean => {
+    const words = queryText.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (words.length === 0) return true;
+    const personName = `${user.firstName || ''} ${user.surname || ''} ${user.lastName || ''} ${user.fullName || ''} ${user.fullNameLowercase || ''} ${user.displayName || ''} ${user.name || ''}`
+      .trim()
+      .toLowerCase();
+    return words.every((word) => personName.includes(word));
+  };
+
+  const registeredMembers: DiscoveryUser[] = (() => {
+    const map = new Map<string, DiscoveryUser>();
+
+    for (const u of directoryUsers) {
+      if (isSelfUser(undefined, u.id, u.phone) || currentUser.blockedUserIds.includes(u.id)) continue;
+      const fullName = (u.fullName || u.name || '').trim();
+      const parts = fullName.split(/\s+/).filter(Boolean);
+      const firstName = (u.firstName || parts[0] || '').trim();
+      const surname = (u.surname || (parts.length > 1 ? parts.slice(1).join(' ') : '')).trim();
+      map.set(u.id, {
+        id: u.id,
+        uid: u.id,
+        name: fullName || u.name,
+        fullName: fullName || u.name,
+        displayName: fullName || u.name,
+        firstName: firstName || undefined,
+        surname: surname || undefined,
+        lastName: surname || undefined,
+        searchName: (u.searchName || fullName || u.name).toLowerCase(),
+        searchFirstName: (u.searchFirstName || firstName).toLowerCase() || undefined,
+        searchSurname: (u.searchSurname || surname).toLowerCase() || undefined,
+        username: u.username || u.name.toLowerCase().replace(/\s+/g, ''),
+        phone: u.phone,
+        accountKind: u.accountKind || 'public',
+        role: u.role,
+        schoolName: u.schoolName,
+        educationLevel: u.educationLevel,
+        graduationYear: u.graduationYear,
+        educationHistory: u.educationHistory,
+        schoolsAttended: u.schoolsAttended,
+        avatarKey: u.avatarKey,
+        isUnder18: u.isUnder18,
+        isVerifiedAdult: u.isVerifiedAdult,
+        isOnline: u.isOnline,
+        lastSeen: u.lastSeen || (u.isOnline ? 'Online' : 'Last seen recently'),
+      });
+    }
+    for (const d of directCloudUsers) {
+      const targetId = d.uid || d.id;
+      if (!targetId || isSelfUser(d.uid, targetId, d.phone) || currentUser.blockedUserIds.includes(targetId)) {
+        continue;
+      }
+      const existing = map.get(targetId);
+      map.set(targetId, {
+        ...existing,
+        ...d,
+        id: targetId,
+        uid: targetId,
+        isCloudUser: true,
+        name: d.fullName || d.displayName || d.name || existing?.name || 'SchoolStage Member',
+        fullName: d.fullName || d.displayName || d.name || existing?.fullName,
+        fullNameLowercase: d.fullNameLowercase || existing?.fullNameLowercase,
+        displayName: d.displayName || d.fullName || d.name || existing?.displayName,
+        phone: d.phone || existing?.phone,
+        schoolName: d.schoolName || existing?.schoolName,
+        photoUrl: d.photoUrl || existing?.photoUrl,
+        avatarKey: d.photoUrl || d.avatarKey || existing?.avatarKey || 'avatar-parent',
+      });
+    }
+    for (const c of cloudSameSchoolProfiles) {
+      if (isSelfUser(c.uid, c.id, c.phone) || currentUser.blockedUserIds.includes(c.id)) continue;
+      if (!map.has(c.id)) {
+        map.set(c.id, { ...c, isCloudUser: true });
+      }
+    }
+    return Array.from(map.values());
+  })();
+
+  // Strictly online friends (excluding the current user's own account and blocked users)
+  const onlineFriendsList: DiscoveryUser[] = (() => {
+    if (currentUser.hideOnlineStatus) return [];
+    const seen = new Set<string>();
+    const list: DiscoveryUser[] = [];
+    const addCandidate = (person?: DiscoveryUser | null) => {
+      if (!person) return;
+      const targetId = person.uid || person.id;
+      if (!targetId || seen.has(targetId)) return;
+      if (isSelfUser(person.uid, targetId, person.phone)) return;
+      if (currentUser.blockedUserIds.includes(targetId) || currentUser.blockedUserIds.includes(person.id)) return;
+      if (!person.isOnline) return;
+      const profile = getUser(person.id) || getUser(targetId);
+      if (profile?.hideOnlineStatus) return;
+      seen.add(targetId);
+      list.push(person);
+    };
+
+    for (const chat of visibleChats) {
+      const otherId = chat.participantIds.find((id) => id !== currentUser.id);
+      if (!otherId) continue;
+      const p = getUser(otherId);
+      if (p && !isSelfUser(undefined, p.id, p.phone) && isUserVisiblyOnline(p)) {
+        addCandidate({
+          id: p.id,
+          uid: p.id,
+          name: p.fullName || p.name,
+          fullName: p.fullName || p.name,
+          displayName: p.fullName || p.name,
+          phone: p.phone,
+          avatarKey: p.avatarKey,
+          role: p.role,
+          schoolName: p.schoolName,
+          isOnline: p.isOnline,
+          lastSeen: p.lastSeen || 'Online',
+          isUnder18: p.isUnder18,
+          isVerifiedAdult: p.isVerifiedAdult,
+          accountKind: p.accountKind || 'public',
+          username: p.username || '',
+        });
+      }
+    }
+    for (const member of registeredMembers) {
+      if (isExistingFriendOrChatted(member.id) || friendsOnSchoolStage.some((m) => m.user.id === member.id)) {
+        addCandidate(member);
+      }
+    }
+    return list;
+  })();
 
   useEffect(() => {
     if (activeChat || activeGroup) {
@@ -829,13 +1493,26 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
       return '';
     }
-    const candidates = [
-      'audio/mp4',
-      'audio/webm;codecs=opus',
-      'audio/webm',
-      'audio/ogg;codecs=opus',
-      'audio/ogg',
-    ];
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+    const isAppleSafari =
+      /iPad|iPhone|iPod/i.test(ua) ||
+      (/Safari/i.test(ua) && !/Chrome|Chromium|CriOS|Android|Edg/i.test(ua));
+    const candidates = isAppleSafari
+      ? [
+          'audio/mp4',
+          'audio/aac',
+          'audio/webm;codecs=opus',
+          'audio/webm',
+          'audio/ogg;codecs=opus',
+          'audio/ogg',
+        ]
+      : [
+          'audio/webm;codecs=opus',
+          'audio/ogg;codecs=opus',
+          'audio/webm',
+          'audio/ogg',
+          'audio/mp4',
+        ];
     for (const mime of candidates) {
       try {
         if (MediaRecorder.isTypeSupported(mime)) return mime;
@@ -853,7 +1530,18 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     return `${mins}:${String(rem).padStart(2, '0')}`;
   };
 
-  const handleStartRecording = async () => {
+  const resetMicGestureState = () => {
+    setIsRecordingLocked(false);
+    setLockDragOffsetY(0);
+    micLockedRef.current = false;
+    micHoldingRef.current = false;
+    micPointerStartYRef.current = null;
+    micPointerIdRef.current = null;
+    micMaxDragYRef.current = 0;
+    micReleasedBeforeStartRef.current = false;
+  };
+
+  const handleStartRecording = async (options?: { fromPointerHold?: boolean }) => {
     if (popiaDirectRestricted) {
       onToast('POPIA Child Protection: Direct messaging with under-18 learners is blocked.');
       return;
@@ -868,8 +1556,15 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     setDraftMedia(null);
     setUploadingVoice(false);
     recordingCancelledRef.current = false;
+    autoSendVoiceOnUploadRef.current = false;
+    micLockedRef.current = false;
+    setIsRecordingLocked(false);
+    setLockDragOffsetY(0);
     recordSecondsRef.current = 0;
     setRecordSeconds(0);
+
+    const capturedPrivateChatId = activeChat?.id || null;
+    const capturedGroupId = activeGroup?.id || null;
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -879,11 +1574,16 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
           autoGainControl: true,
         },
       });
+      if (options?.fromPointerHold && micReleasedBeforeStartRef.current && !micLockedRef.current) {
+        stream.getTracks().forEach((tr) => tr.stop());
+        resetMicGestureState();
+        return;
+      }
       const preferredMime = detectSupportedVoiceMime();
       const recorder = preferredMime
         ? new MediaRecorder(stream, { mimeType: preferredMime })
         : new MediaRecorder(stream);
-      const targetThreadId = activeChat?.id || activeGroup?.id || currentUser.id;
+      const targetThreadId = capturedPrivateChatId || capturedGroupId || currentUser.id;
       chunksRef.current = [];
 
       recorder.ondataavailable = (e) => {
@@ -894,6 +1594,8 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
 
       recorder.onstop = async () => {
         stream.getTracks().forEach((tr) => tr.stop());
+        const shouldAutoSend = autoSendVoiceOnUploadRef.current;
+        autoSendVoiceOnUploadRef.current = false;
         if (recordingCancelledRef.current) {
           chunksRef.current = [];
           setUploadingVoice(false);
@@ -914,12 +1616,29 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
         try {
           const permanentUrl = await uploadVoiceNoteBlob(blob, resolvedType, targetThreadId);
           const waveform = Array.from({ length: 16 }, (_, idx) => 5 + ((idx * 7 + dur * 3) % 13));
-          setDraftVoice({
+          const voicePayload: VoiceNotePayload = {
             durationSec: dur,
             waveform,
             label: `${t.audioMessage} (${formatAudioTime(dur)})`,
             audioUrl: permanentUrl,
-          });
+          };
+          if (shouldAutoSend && (capturedPrivateChatId || capturedGroupId)) {
+            const msg: Omit<ChatMessage, 'id' | 'timestamp'> = {
+              senderId: currentUser.id,
+              senderName: currentUser.name,
+              senderAvatarKey: currentUser.avatarKey,
+              kind: 'voice',
+              voiceNote: voicePayload,
+            };
+            if (capturedPrivateChatId) {
+              onSendPrivateMessage(capturedPrivateChatId, msg);
+            } else if (capturedGroupId) {
+              onSendGroupMessage(capturedGroupId, msg);
+            }
+            setDraftVoice(null);
+          } else {
+            setDraftVoice(voicePayload);
+          }
         } catch (err) {
           onToast(
             err instanceof Error && err.message
@@ -950,16 +1669,21 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
       }, 1000);
     } catch {
       setIsRecording(false);
+      resetMicGestureState();
       onToast('Microphone permission is required to record voice notes.');
     }
   };
 
-  const handleStopRecording = () => {
+  const handleStopRecording = (opts?: { autoSend?: boolean }) => {
+    if (opts?.autoSend) {
+      autoSendVoiceOnUploadRef.current = true;
+    }
     if (timerRef.current) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
     }
     setIsRecording(false);
+    resetMicGestureState();
     if (activeChatId) {
       emitTypingTransition(activeChatId, null);
     }
@@ -974,13 +1698,19 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     }
   };
 
+  const handleSendLockedRecording = () => {
+    handleStopRecording({ autoSend: true });
+  };
+
   const handleCancelRecording = () => {
     recordingCancelledRef.current = true;
+    autoSendVoiceOnUploadRef.current = false;
     if (timerRef.current) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
     }
     setIsRecording(false);
+    resetMicGestureState();
     setUploadingVoice(false);
     setDraftVoice(null);
     if (activeChatId) emitTypingTransition(activeChatId, null);
@@ -990,6 +1720,129 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     }
   };
 
+  const handleMicPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (popiaDirectRestricted || uploadingVoice) return;
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore unsupported capture
+    }
+    micPointerIdRef.current = e.pointerId;
+    micPointerStartYRef.current = e.clientY;
+    micPressStartMsRef.current = Date.now();
+    micMaxDragYRef.current = 0;
+    micHoldingRef.current = true;
+    micReleasedBeforeStartRef.current = false;
+
+    if (!isRecording) {
+      void handleStartRecording({ fromPointerHold: true });
+    } else if (isRecordingLocked) {
+      handleSendLockedRecording();
+    }
+  };
+
+  const handleMicPointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (!micHoldingRef.current || micPointerIdRef.current !== e.pointerId) return;
+    if (micPointerStartYRef.current === null || micLockedRef.current) return;
+    const rawDeltaY = micPointerStartYRef.current - e.clientY;
+    const clamped = Math.max(0, Math.min(72, rawDeltaY));
+    if (clamped > micMaxDragYRef.current) {
+      micMaxDragYRef.current = clamped;
+    }
+    setLockDragOffsetY(clamped);
+
+    if (rawDeltaY >= 56 && !micLockedRef.current) {
+      micLockedRef.current = true;
+      setIsRecordingLocked(true);
+      setLockDragOffsetY(0);
+      try {
+        navigator.vibrate?.([35]);
+      } catch {
+        // ignore unsupported vibrate
+      }
+    }
+  };
+
+  const handleMicPointerUp = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (micPointerIdRef.current !== e.pointerId) return;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    const elapsedMs = Date.now() - micPressStartMsRef.current;
+    const maxDrag = micMaxDragYRef.current;
+    const wasLocked = micLockedRef.current;
+    micHoldingRef.current = false;
+    micPointerIdRef.current = null;
+    micPointerStartYRef.current = null;
+    setLockDragOffsetY(0);
+
+    if (wasLocked) {
+      // Keep recording hands-free until user taps Send or Delete
+      return;
+    }
+    if (elapsedMs < 300 && maxDrag < 12) {
+      // Quick tap locks recording hands-free so both tap & slide-to-lock feel effortless
+      micLockedRef.current = true;
+      setIsRecordingLocked(true);
+      return;
+    }
+    if (isRecording) {
+      handleStopRecording({ autoSend: recordSecondsRef.current >= 1 });
+    } else {
+      micReleasedBeforeStartRef.current = true;
+    }
+  };
+
+  const handleMicPointerCancel = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (micPointerIdRef.current !== e.pointerId) return;
+    micHoldingRef.current = false;
+    micPointerIdRef.current = null;
+    micPointerStartYRef.current = null;
+    setLockDragOffsetY(0);
+    if (!micLockedRef.current && isRecording) {
+      handleCancelRecording();
+    }
+  };
+
+  const pauseAllOtherAudio = React.useCallback((activeId: string | null) => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+    }
+    Object.entries(voiceAudioRefs.current).forEach(([vid, el]) => {
+      if (el && vid !== activeId && !el.paused) {
+        el.pause();
+      }
+    });
+  }, []);
+
+  const handleRegisterVoiceAudio = React.useCallback(
+    (id: string, audioEl: HTMLAudioElement | null) => {
+      if (audioEl) {
+        voiceAudioRefs.current[id] = audioEl;
+      } else {
+        delete voiceAudioRefs.current[id];
+      }
+    },
+    []
+  );
+
+  const handleActivateVoicePlay = React.useCallback(
+    (id: string) => {
+      pauseAllOtherAudio(id);
+      setAudioProgress(null);
+      setPlayingId(id);
+    },
+    [pauseAllOtherAudio]
+  );
+
+  const handlePauseVoicePlay = React.useCallback((id: string) => {
+    setPlayingId((prev) => (prev === id ? null : prev));
+  }, []);
+
   const handleTogglePlayAudio = (id: string, audioUrl?: string, fallbackDurationSec = 0) => {
     if (playingId === id && audioRef.current) {
       audioRef.current.pause();
@@ -997,6 +1850,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
       return;
     }
 
+    pauseAllOtherAudio(null);
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.currentTime = 0;
@@ -1012,7 +1866,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     audio.src = audioUrl;
     audio.muted = false;
     audio.volume = 1.0;
-    audio.preload = 'auto';
+    audio.preload = 'metadata';
     audio.setAttribute('playsinline', 'true');
     (audio as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
     audioRef.current = audio;
@@ -1046,7 +1900,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
       if (audioRef.current !== audio) return;
       setPlayingId(null);
       setAudioProgress(null);
-      onToast('Could not play audio on this device. Tap Save to Phone to open locally.');
+      onToast('Could not play audio on this device.');
     };
 
     // Trigger playback directly inside the user's tap gesture for loud mobile speaker playback
@@ -1054,7 +1908,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     if (playPromise && typeof playPromise.catch === 'function') {
       playPromise.catch(() => {
         setPlayingId(null);
-        onToast('Tap Play again to enable loud speaker audio playback.');
+        onToast('Tap Play again to enable audio playback.');
       });
     }
   };
@@ -1066,11 +1920,10 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     }
   };
 
-  const handleTogglePlayVoice = (id: string, payload: VoiceNotePayload) => {
-    handleTogglePlayAudio(id, payload.audioUrl, payload.durationSec);
-  };
-
-  const handlePickMediaFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handlePickMediaFile = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    options?: { immediateSend?: boolean }
+  ) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     setAttachMenuOpen(false);
@@ -1091,13 +1944,30 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     const resolvedMime =
       file.type || (isAudio ? 'audio/mpeg' : isVideo ? 'video/mp4' : 'image/jpeg');
     const targetThreadId = activeChat?.id || activeGroup?.id || currentUser.id;
+    const mediaKind: 'audio' | 'video' | 'image' = isAudio ? 'audio' : isVideo ? 'video' : 'image';
 
     setUploadingMedia(true);
     try {
       const cloudUrl = await uploadMediaToCloud(file, resolvedMime, file.name, targetThreadId);
       setDraftVoice(null);
+      if (options?.immediateSend && (activeChat || activeGroup)) {
+        const msg: Omit<ChatMessage, 'id' | 'timestamp'> = {
+          senderId: currentUser.id,
+          senderName: currentUser.name,
+          senderAvatarKey: currentUser.avatarKey,
+          kind: mediaKind,
+          mediaUrl: cloudUrl,
+          mediaCaption: draftText.trim() || undefined,
+          fileName: file.name,
+        };
+        if (activeChat) onSendPrivateMessage(activeChat.id, msg);
+        if (activeGroup) onSendGroupMessage(activeGroup.id, msg);
+        setDraftMedia(null);
+        setDraftText('');
+        return;
+      }
       setDraftMedia({
-        kind: isAudio ? 'audio' : isVideo ? 'video' : 'image',
+        kind: mediaKind,
         mediaUrl: cloudUrl,
         fileName: file.name,
       });
@@ -1220,26 +2090,11 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     );
   };
 
-  const effectiveSearchQuery =
-    searchMode === 'phone'
-      ? (() => {
-          const check = validateStrictPhoneParts(searchCountryCode, searchPhoneDigits, {
-            allowPartialForSearch: true,
-          });
-          return check.valid ? check.e164 : '';
-        })()
-      : userSearchQuery.trim();
-
-  const cleanYearFilter = searchYearFilter.replace(/\D/g, '').slice(0, 4);
+  const effectiveSearchQuery = userSearchQuery.trim();
 
   useEffect(() => {
     const rawQuery = effectiveSearchQuery.trim();
-    if (!authSessionToken) {
-      setSearchResults([]);
-      setSearchingUsers(false);
-      return;
-    }
-    if (searchMode === 'phone' && searchPhoneDigits.startsWith('0')) {
+    if (!authSessionToken && !auth.currentUser) {
       setSearchResults([]);
       setSearchingUsers(false);
       return;
@@ -1250,35 +2105,24 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     const timer = window.setTimeout(async () => {
       try {
         const params = new URLSearchParams({
-          mode: searchMode,
+          mode: 'name',
           q: rawQuery,
         });
-        if (cleanYearFilter) {
-          params.set('year', cleanYearFilter);
-        }
 
         const [apiUsers, cloudUsers] = await Promise.all([
-          fetch(`/api/users/search?${params.toString()}`, {
-            headers: { Authorization: `Bearer ${authSessionToken}` },
-          })
-            .then(async (res) => {
-              if (!res.ok) return [] as DiscoveryUser[];
-              const data = (await res.json()) as { users?: DiscoveryUser[] };
-              return Array.isArray(data.users) ? data.users : [];
-            })
-            .catch(() => [] as DiscoveryUser[]),
-          (rawQuery || cleanYearFilter) && auth.currentUser?.emailVerified
-            ? searchCloudMembers(searchMode, rawQuery)
-                .then((list) =>
-                  cleanYearFilter
-                    ? list.filter(
-                        (u) =>
-                          u.graduationYear === cleanYearFilter ||
-                          u.educationHistory?.some((e) => e.year === cleanYearFilter)
-                      )
-                    : list
-                )
+          authSessionToken
+            ? fetch(`/api/users/search?${params.toString()}`, {
+                headers: { Authorization: `Bearer ${authSessionToken}` },
+              })
+                .then(async (res) => {
+                  if (!res.ok) return [] as DiscoveryUser[];
+                  const data = (await res.json()) as { users?: DiscoveryUser[] };
+                  return Array.isArray(data.users) ? data.users : [];
+                })
                 .catch(() => [] as DiscoveryUser[])
+            : Promise.resolve([] as DiscoveryUser[]),
+          rawQuery && auth.currentUser
+            ? searchCloudMembers('name', rawQuery).catch(() => [] as DiscoveryUser[])
             : Promise.resolve([] as DiscoveryUser[]),
         ]);
 
@@ -1286,7 +2130,10 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
           const merged: DiscoveryUser[] = [];
           const seenIds = new Set<string>();
           for (const u of [...cloudUsers, ...apiUsers]) {
-            if (u.id === currentUser.id || currentUser.blockedUserIds.includes(u.id)) continue;
+            if (isSelfUser(u.uid, u.id, u.phone) || currentUser.blockedUserIds.includes(u.id)) {
+              continue;
+            }
+            if (!matchesUniversalNameFilter(u, rawQuery)) continue;
             if (seenIds.has(u.id)) continue;
             seenIds.add(u.id);
             merged.push(u);
@@ -1310,19 +2157,16 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     };
   }, [
     effectiveSearchQuery,
-    cleanYearFilter,
-    searchMode,
-    searchPhoneDigits,
     authSessionToken,
     cloudConnected,
     currentUser.id,
     currentUser.blockedUserIds.length,
     directoryUsers.length,
+    directCloudUsers.length,
   ]);
 
-  // Remember recent Name & Surname searches so matching members appear in People You May Know
+  // Remember recent Name & Surname searches so matching members appear in Friend Suggestions
   useEffect(() => {
-    if (searchMode !== 'name') return;
     const trimmed = userSearchQuery.trim();
     if (trimmed.length < 2 || /^[+\d\s()-]+$/.test(trimmed)) return;
     const timer = window.setTimeout(() => {
@@ -1330,7 +2174,81 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
       setRecentSearches(updated);
     }, 650);
     return () => window.clearTimeout(timer);
-  }, [userSearchQuery, searchMode, currentUser.id]);
+  }, [userSearchQuery, currentUser.id]);
+
+  // Live Facebook-Style Name & Surname friend search directly from the main Chats search bar
+  useEffect(() => {
+    if (sectionMode !== 'chats') return;
+    const raw = chatListSearch.trim();
+    if (!raw) {
+      setChatsBarFriendMatches([]);
+      setSearchingChatsBarFriends(false);
+      return;
+    }
+
+    let cancelled = false;
+    setSearchingChatsBarFriends(true);
+
+    const localMatches = registeredMembers.filter((u) => matchesUniversalNameFilter(u, raw));
+    setChatsBarFriendMatches(localMatches);
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const params = new URLSearchParams({ mode: 'name', q: raw });
+        const [apiUsers, cloudUsers] = await Promise.all([
+          authSessionToken
+            ? fetch(`/api/users/search?${params.toString()}`, {
+                headers: { Authorization: `Bearer ${authSessionToken}` },
+              })
+                .then(async (res) => {
+                  if (!res.ok) return [] as DiscoveryUser[];
+                  const data = (await res.json()) as { users?: DiscoveryUser[] };
+                  return Array.isArray(data.users) ? data.users : [];
+                })
+                .catch(() => [] as DiscoveryUser[])
+            : Promise.resolve([] as DiscoveryUser[]),
+          auth.currentUser
+            ? searchCloudMembers('name', raw).catch(() => [] as DiscoveryUser[])
+            : Promise.resolve([] as DiscoveryUser[]),
+        ]);
+
+        if (!cancelled) {
+          const merged = new Map<string, DiscoveryUser>();
+          for (const u of [...cloudUsers, ...apiUsers, ...localMatches]) {
+            if (isSelfUser(u.uid, u.id, u.phone) || currentUser.blockedUserIds.includes(u.id)) {
+              continue;
+            }
+            if (!matchesUniversalNameFilter(u, raw)) continue;
+            if (!merged.has(u.id)) merged.set(u.id, u);
+          }
+          setChatsBarFriendMatches(Array.from(merged.values()));
+          if (raw.length >= 2 && !/^[+\d\s()-]+$/.test(raw)) {
+            const updated = recordRecentFriendSearch(currentUser.id, raw);
+            setRecentSearches(updated);
+          }
+        }
+      } finally {
+        if (!cancelled) {
+          setSearchingChatsBarFriends(false);
+        }
+      }
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    chatListSearch,
+    sectionMode,
+    authSessionToken,
+    cloudConnected,
+    currentUser.id,
+    currentUser.blockedUserIds.length,
+    directoryUsers.length,
+    directCloudUsers,
+    liveFirebaseUid,
+  ]);
 
   const isPopiaBlockedDiscovery = (user: DiscoveryUser) => {
     const existingProfile = getUser(user.id);
@@ -1343,54 +2261,193 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     return true;
   };
 
-  const hasPendingOutgoingRequest = (userId: string) =>
-    contactRequests.some(
-      (r) => r.fromUserId === currentUser.id && r.toUserId === userId && r.status === 'pending'
+  const isExistingFriend = (userId: string) =>
+    currentUser.acceptedContactIds.includes(userId) ||
+    privateChats.some(
+      (c) => c.participantIds.includes(currentUser.id) && c.participantIds.includes(userId)
     );
+
+  // Only show "Request Sent" when backed by a real Firestore pending friendRequests doc
+  const hasPendingOutgoingRequest = (userId: string) => {
+    if (!cloudFriendRequestsReady && contactRequests.length === 0) return false;
+    return contactRequests.some(
+      (r) =>
+        r.fromUserId === currentUser.id &&
+        r.toUserId === userId &&
+        r.status === 'pending' &&
+        r.source === 'firestore'
+    );
+  };
+
+  const getIncomingPendingRequest = (userId: string) =>
+    contactRequests.find(
+      (r) => r.fromUserId === userId && r.toUserId === currentUser.id && r.status === 'pending'
+    );
+
+  const getPersonSchoolsSummary = (person: DiscoveryUser): string[] => {
+    const labels: string[] = [];
+    const seen = new Set<string>();
+    const primarySchool = (person.schoolName || '').trim();
+    const primaryYear = (person.graduationYear || '').replace(/\D/g, '').slice(0, 4);
+    const matchesPrimary = (school: string) =>
+      Boolean(primarySchool && school.toLowerCase() === primarySchool.toLowerCase());
+
+    if (Array.isArray(person.schoolsAttended)) {
+      for (const sa of person.schoolsAttended) {
+        const cleanSchool = (sa.schoolName || '').trim();
+        if (!cleanSchool) continue;
+        const yrText = formatSchoolYearRange(
+          sa.startYear,
+          sa.endYear || (matchesPrimary(cleanSchool) ? primaryYear : '')
+        );
+        const key = `${cleanSchool.toLowerCase()}|${yrText}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          labels.push(yrText ? `${cleanSchool} (${yrText})` : cleanSchool);
+        }
+      }
+    }
+    if (Array.isArray(person.educationHistory)) {
+      for (const entry of person.educationHistory) {
+        const cleanSchool = (entry.institutionName || entry.schoolName || '').trim();
+        if (!cleanSchool) continue;
+        const yrText = formatSchoolYearRange(
+          entry.startYear,
+          entry.endYear || entry.year || (matchesPrimary(cleanSchool) ? primaryYear : '')
+        );
+        const key = `${cleanSchool.toLowerCase()}|${yrText}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          labels.push(yrText ? `${cleanSchool} (${yrText})` : cleanSchool);
+        }
+      }
+    }
+    if (primarySchool) {
+      const lowerPrimary = primarySchool.toLowerCase();
+      const alreadyListed = Array.from(seen).some((k) => k.startsWith(`${lowerPrimary}|`));
+      if (!alreadyListed) {
+        labels.unshift(primaryYear ? `${primarySchool} (${primaryYear})` : primarySchool);
+      }
+    } else if (primaryYear && labels.length === 0) {
+      labels.push(`Class of ${primaryYear}`);
+    }
+    return labels;
+  };
+
+  const getPersonSchoolAndYearLabel = (person: DiscoveryUser): string => {
+    const lines = getPersonSchoolsSummary(person);
+    if (lines.length > 0) return lines.join(' · ');
+    const school = (person.schoolName || '').trim();
+    const year = (person.graduationYear || '').replace(/\D/g, '').slice(0, 4);
+    if (school && year) return `${school} (${year})`;
+    if (school) return school;
+    if (year) return `Class of ${year}`;
+    return 'SchoolStage Member';
+  };
 
   const matchFormattedContacts = async (
     formatted: NormalizedDeviceContact[],
     appendMode = false
   ) => {
-    if (!authSessionToken) {
-      throw new Error('Sign in first to compare contacts with SchoolStage.');
+    const localPhoneMap = new Map<string, DiscoveryUser>();
+    for (const member of registeredMembers) {
+      if (member.phone) {
+        const norm = normalizePhonePlus27(member.phone);
+        if (norm) localPhoneMap.set(norm, member);
+      }
     }
 
     const [apiData, cloudMatches] = await Promise.all([
-      fetch('/api/users/match-contacts', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authSessionToken}`,
-        },
-        body: JSON.stringify({ contacts: formatted }),
-      }).then(async (res) => {
-        if (!res.ok) {
-          throw new Error('Could not compare contacts with SchoolStage directory.');
-        }
-        return (await res.json()) as {
-          friendsOnSchoolStage?: MatchedSchoolStageContact[];
-          inviteToSchoolStage?: InviteContactCandidate[];
-        };
-      }),
-      auth.currentUser?.emailVerified
+      authSessionToken
+        ? fetch('/api/users/match-contacts', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${authSessionToken}`,
+            },
+            body: JSON.stringify({ contacts: formatted }),
+          })
+            .then(async (res) => {
+              if (!res.ok) {
+                return {
+                  friendsOnSchoolStage: [] as MatchedSchoolStageContact[],
+                  inviteToSchoolStage: [] as InviteContactCandidate[],
+                };
+              }
+              return (await res.json()) as {
+                friendsOnSchoolStage?: MatchedSchoolStageContact[];
+                inviteToSchoolStage?: InviteContactCandidate[];
+              };
+            })
+            .catch(() => ({
+              friendsOnSchoolStage: [] as MatchedSchoolStageContact[],
+              inviteToSchoolStage: [] as InviteContactCandidate[],
+            }))
+        : Promise.resolve({
+            friendsOnSchoolStage: [] as MatchedSchoolStageContact[],
+            inviteToSchoolStage: [] as InviteContactCandidate[],
+          }),
+      auth.currentUser
         ? matchCloudContactsByPhone(formatted).catch(() => [] as MatchedSchoolStageContact[])
         : Promise.resolve([] as MatchedSchoolStageContact[]),
     ]);
 
+    const localMatched: MatchedSchoolStageContact[] = [];
+    const localInvites: InviteContactCandidate[] = [];
+    const localMatchedPhones = new Set<string>();
+
+    formatted.forEach((contact, index) => {
+      const normalizedTels = (contact.tel || [])
+        .map((t) => normalizePhonePlus27(t) || t.trim())
+        .filter(Boolean);
+      const matchedTel = normalizedTels.find((t) => localPhoneMap.has(t));
+      if (matchedTel) {
+        const user = localPhoneMap.get(matchedTel)!;
+        localMatchedPhones.add(matchedTel);
+        localMatched.push({
+          contactName: contact.name || user.name,
+          matchedBy: 'phone',
+          user,
+        });
+      } else if (normalizedTels[0] || contact.name) {
+        localInvites.push({
+          id: `inv-local-${index}-${(normalizedTels[0] || contact.name).replace(/\W/g, '').slice(0, 12)}`,
+          name: contact.name || normalizedTels[0] || 'Phone Contact',
+          phone: normalizedTels[0],
+          email: contact.email?.[0],
+        });
+      }
+    });
+
     const matchedById = new Map<string, MatchedSchoolStageContact>();
-    for (const m of [...cloudMatches, ...(apiData.friendsOnSchoolStage || [])]) {
+    for (const m of [...cloudMatches, ...(apiData.friendsOnSchoolStage || []), ...localMatched]) {
+      if (isSelfUser(m.user.uid, m.user.id, m.user.phone) || currentUser.blockedUserIds.includes(m.user.id)) {
+        continue;
+      }
       if (!matchedById.has(m.user.id)) {
         matchedById.set(m.user.id, m);
       }
     }
     const nextMatched = Array.from(matchedById.values());
-    const matchedPhones = new Set(
-      nextMatched.map((m) => normalizePhonePlus27(m.user.phone || '')).filter(Boolean)
-    );
-    const nextInvite = (apiData.inviteToSchoolStage || []).filter((cand) => {
+    const matchedPhones = new Set<string>(localMatchedPhones);
+    if (myNormalizedPhone) matchedPhones.add(myNormalizedPhone);
+    nextMatched.forEach((m) => {
+      const p = m.user.phone ? normalizePhonePlus27(m.user.phone) : '';
+      if (p) matchedPhones.add(p);
+    });
+
+    const rawInvites =
+      apiData.inviteToSchoolStage && apiData.inviteToSchoolStage.length > 0
+        ? apiData.inviteToSchoolStage
+        : localInvites;
+    const seenInviteKeys = new Set<string>();
+    const nextInvite = rawInvites.filter((cand) => {
       const p = cand.phone ? normalizePhonePlus27(cand.phone) : '';
-      return !p || !matchedPhones.has(p);
+      if (p && matchedPhones.has(p)) return false;
+      const key = `${p || cand.phone || ''}|${cand.name.toLowerCase()}`;
+      if (seenInviteKeys.has(key)) return false;
+      seenInviteKeys.add(key);
+      return true;
     });
 
     if (appendMode) {
@@ -1425,8 +2482,8 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     return { nextMatched, nextInvite };
   };
 
-  const handleSyncPickContacts = async (stayInCurrentView: boolean | React.MouseEvent = false) => {
-    const shouldStay = stayInCurrentView === true;
+  const handleSyncPickContacts = async (stayInCurrentView: boolean | React.MouseEvent = true) => {
+    const shouldStay = stayInCurrentView !== false;
     if (!shouldStay && sectionMode !== 'contacts') {
       onOpenSection?.('contacts');
     }
@@ -1438,6 +2495,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
         const formatted = await readCapacitorNativeContacts();
         if (formatted && formatted.length > 0) {
           const { nextMatched } = await matchFormattedContacts(formatted, false);
+          setShowManualContactFallback(false);
           onToast(
             `Synced ${formatted.length} device contact${formatted.length === 1 ? '' : 's'}: ${nextMatched.length} already on SchoolStage.`
           );
@@ -1449,6 +2507,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
             ? err.message
             : 'Could not read Android phone contacts.';
         setContactSyncError(message);
+        setShowManualContactFallback(true);
         setSyncingContacts(false);
         return;
       } finally {
@@ -1458,15 +2517,17 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
 
     const nav = navigator as NavigatorWithContacts;
     if (!nav.contacts?.select) {
+      setShowManualContactFallback(true);
       setContactSyncError(
-        'Direct phonebook permission is supported on Android / Chrome mobile. Here in this browser, you can import a phone contacts file (.vcf) or check any friend’s phone number below.'
+        'Phonebook Contact Picker works on Android & Chrome Mobile. On this browser, you can import a phone contacts file (.vcf) or check any friend’s +27 / 0XX phone number below.'
       );
+      contactsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       return;
     }
 
     setSyncingContacts(true);
     try {
-      const picked = await nav.contacts.select(['name', 'tel', 'email'], { multiple: true });
+      const picked = await nav.contacts.select(['name', 'tel'], { multiple: true });
       if (!picked || picked.length === 0) {
         setSyncingContacts(false);
         return;
@@ -1481,15 +2542,20 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
       }));
 
       const { nextMatched } = await matchFormattedContacts(formatted, false);
+      setShowManualContactFallback(false);
       onToast(
         `Synced ${formatted.length} contact${formatted.length === 1 ? '' : 's'}: ${nextMatched.length} already on SchoolStage.`
       );
+      contactsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     } catch (err) {
       const message =
         err instanceof Error && err.name === 'AbortError'
           ? null
-          : 'Contact selection was cancelled or could not be completed.';
-      if (message) setContactSyncError(message);
+          : 'Contact selection was cancelled or is unavailable on this browser. You can check any +27 number or import a .vcf file below.';
+      if (message) {
+        setContactSyncError(message);
+        setShowManualContactFallback(true);
+      }
     } finally {
       setSyncingContacts(false);
     }
@@ -1571,27 +2637,6 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     }
   };
 
-  const handleInviteContactCandidate = async (candidate: InviteContactCandidate) => {
-    if (supportsNativeShare) {
-      try {
-        await navigator.share({
-          title: 'Join SchoolStage',
-          text: INVITE_SHARE_MESSAGE,
-          url: INVITE_URL,
-        });
-        onToast(`Invite shared with ${candidate.name}!`);
-        return;
-      } catch {
-        // Fallback link below
-      }
-    }
-    const anchor = document.createElement('a');
-    anchor.href = buildWhatsAppInviteHref(candidate.phone, candidate.name);
-    anchor.target = '_blank';
-    anchor.rel = 'noopener noreferrer';
-    anchor.click();
-  };
-
   const handleCopyInviteLink = async () => {
     try {
       await navigator.clipboard.writeText(INVITE_SHARE_MESSAGE);
@@ -1628,6 +2673,14 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     partnerId?: string,
     isGroup?: boolean
   ) => {
+    if (msg.pendingOffline) {
+      return (
+        <Clock
+          className="w-3.5 h-3.5 text-amber-300 shrink-0"
+          aria-label="Queued offline"
+        />
+      );
+    }
     const isRead =
       msg.status === 'read' ||
       (partnerId ? Boolean(msg.readBy?.includes(partnerId)) : false) ||
@@ -1635,23 +2688,23 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     if (isRead) {
       return (
         <CheckCheck
-          className="w-3.5 h-3.5 text-[#38BDF8] shrink-0"
+          className="w-3.5 h-3.5 text-[#34B7F1] shrink-0"
           aria-label="Read"
         />
       );
     }
-    if (msg.status === 'delivered') {
+    if (msg.status === 'sending') {
       return (
-        <CheckCheck
+        <Check
           className="w-3.5 h-3.5 text-slate-400 shrink-0"
-          aria-label="Delivered"
+          aria-label="Sending"
         />
       );
     }
     return (
-      <Check
+      <CheckCheck
         className="w-3.5 h-3.5 text-slate-400 shrink-0"
-        aria-label="Sent"
+        aria-label={msg.status === 'delivered' ? 'Delivered' : 'Sent'}
       />
     );
   };
@@ -1675,21 +2728,125 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     const headerTitle = activeChat
       ? activeChatPartner?.name || 'Private Chat'
       : activeGroup?.name || 'Community Group';
-    const isGroupAdminViewer =
-      activeGroup &&
-      (currentUser.id === activeGroup.adminUserId ||
-        currentUser.role === 'School Admin' ||
-        currentUser.role === 'Platform Moderator');
+    const isGroupAdminViewer = Boolean(
+      activeGroup && currentUser.id === activeGroup.adminUserId
+    );
+    const selectedMessages = messages.filter(
+      (m) => selectedMessageIds.includes(m.id) && !m.deletedForEveryone
+    );
+    const isSelectionMode = selectedMessages.length > 0;
+
+    const toggleSelectMessage = (msgId: string) => {
+      setSelectedMessageIds((prev) =>
+        prev.includes(msgId) ? prev.filter((id) => id !== msgId) : [...prev, msgId]
+      );
+    };
+
+    const openForwardModal = (msgsToForward: ChatMessage[]) => {
+      const valid = msgsToForward.filter((m) => !m.deletedForEveryone);
+      if (!valid.length) return;
+      setForwardingMessages(valid);
+      setForwardSearchQuery('');
+      setSelectedForwardKeys([]);
+      setForwardModalOpen(true);
+    };
+
+    const formatMessagesForCopy = (msgsToCopy: ChatMessage[]): string =>
+      msgsToCopy
+        .filter((m) => !m.deletedForEveryone)
+        .map((m) => {
+          if (m.kind === 'text') return m.text || '';
+          if (m.kind === 'location' && m.location) {
+            return `${m.location.placeName} — ${m.location.address} (${m.location.lat}, ${m.location.lng})`;
+          }
+          if (m.kind === 'voice' && m.voiceNote) {
+            return `${t.audioMessage} (${formatAudioTime(m.voiceNote.durationSec)})`;
+          }
+          if (m.kind === 'audio') {
+            return [m.fileName || 'Shared Music Track', m.mediaCaption].filter(Boolean).join(' — ');
+          }
+          return [m.mediaCaption || m.fileName || (m.kind === 'video' ? 'Video' : 'Photo'), m.mediaUrl]
+            .filter(Boolean)
+            .join('\n');
+        })
+        .filter(Boolean)
+        .join('\n\n');
+
+    const handleCopyMessages = async (msgsToCopy: ChatMessage[]) => {
+      const textToCopy = formatMessagesForCopy(msgsToCopy);
+      if (!textToCopy) {
+        onToast('Nothing to copy from selected message.');
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(textToCopy);
+        onToast(
+          msgsToCopy.length > 1
+            ? `Copied ${msgsToCopy.length} messages to clipboard.`
+            : 'Message copied to clipboard.'
+        );
+      } catch {
+        onToast('Could not access clipboard.');
+      }
+      setSelectedMessageIds([]);
+    };
 
     return (
       <div className="max-w-4xl mx-auto flex flex-col h-[calc(100dvh-176px)] bg-[#F8FAFC]">
-        {/* Conversation Header */}
+        {/* Conversation Header OR Multi-Select Top Action Bar */}
+        {isSelectionMode ? (
+          <div className="bg-[#0E1F3D] text-white border-b border-[#D4AF37]/50 px-3 py-2.5 flex items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={() => setSelectedMessageIds([])}
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-white/10 text-white shrink-0"
+                aria-label="Cancel message selection"
+              >
+                <X className="w-5 h-5" />
+              </button>
+              <span className="font-sans font-bold text-sm text-white truncate">
+                {selectedMessages.length} selected
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => openForwardModal(selectedMessages)}
+                className="min-h-[40px] px-3 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Forward className="w-3.5 h-3.5 shrink-0" />
+                <span>Forward</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopyMessages(selectedMessages)}
+                className="min-h-[40px] px-3 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Copy className="w-3.5 h-3.5 shrink-0" />
+                <span>Copy</span>
+              </button>
+              {activeChat && (
+                <button
+                  type="button"
+                  onClick={() => setBulkDeleteConfirmOpen(true)}
+                  className="min-h-[40px] px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Delete</span>
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
         <div className="bg-white border-b border-slate-200 px-3 py-2.5 flex items-center justify-between gap-2 shrink-0 relative">
           <div className="flex items-center gap-2.5 min-w-0">
             <button
               type="button"
               onClick={() => {
                 clearOwnActivityStatus(activeChat?.id);
+                setSelectedMessageIds([]);
                 setActiveChatId(null);
                 setActiveGroupId(null);
               }}
@@ -1712,13 +2869,27 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                   />
                 )}
               </div>
+            ) : activeGroup?.photoUrl ? (
+              <img
+                src={activeGroup.photoUrl}
+                alt={activeGroup.name}
+                referrerPolicy="no-referrer"
+                className="w-9 h-9 rounded-full object-cover border border-[#D4AF37]/60 shrink-0"
+              />
             ) : (
               <div className="w-9 h-9 rounded-full bg-[#0E1F3D] text-[#D4AF37] flex items-center justify-center shrink-0">
                 <Users className="w-4 h-4" />
               </div>
             )}
             <div className="min-w-0">
-              <h2 className="font-sans font-bold text-sm text-[#0E1F3D] truncate">{headerTitle}</h2>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <h2 className="font-sans font-bold text-sm text-[#0E1F3D] truncate">{headerTitle}</h2>
+                {isGroupAdminViewer && (
+                  <span className="px-1.5 py-0.5 rounded bg-[#D4AF37]/25 text-[#0E1F3D] text-[10px] font-bold shrink-0">
+                    Admin
+                  </span>
+                )}
+              </div>
               {activeChat && activeChatPartner && (
                 <p className="text-[11px] text-slate-500 truncate flex items-center gap-1.5">
                   {activePartnerActivity === 'typing' ? (
@@ -1756,7 +2927,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
               )}
               {activeGroup && (
                 <p className="text-[11px] text-slate-500 truncate">
-                  Group Admin: {activeGroup.adminName} · {activeGroup.memberIds.length} members
+                  Admin: {activeGroup.adminName} · {activeGroup.memberIds.length} members
                 </p>
               )}
             </div>
@@ -1828,10 +2999,18 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
             {activeGroup && (
               <button
                 type="button"
-                onClick={() => setGroupMembersOpen(true)}
-                className="min-h-[44px] px-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-[#0E1F3D] text-xs font-bold"
+                onClick={() => {
+                  setGroupAddMemberQuery('');
+                  setGroupMembersOpen(true);
+                }}
+                className="min-h-[44px] px-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1 whitespace-nowrap"
+                title={isGroupAdminViewer ? 'Manage Group Members (Admin)' : 'View Group Members'}
               >
-                {activeGroup.memberIds.length}
+                <Users className="w-3.5 h-3.5 text-[#0E1F3D]" />
+                <span>
+                  {activeGroup.memberIds.length}
+                  {isGroupAdminViewer ? ' · Manage' : ''}
+                </span>
               </button>
             )}
 
@@ -1898,6 +3077,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
             )}
           </div>
         </div>
+        )}
 
         {/* Red Missed Call Banner inside Active Chat Thread */}
         {activeChat &&
@@ -1985,53 +3165,114 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
             const isMine = msg.senderId === currentUser.id;
             const isGroupAdminSender = activeGroup && msg.senderId === activeGroup.adminUserId;
             const isTombstoned = Boolean(msg.deletedForEveryone);
+            const isSelected = !isTombstoned && selectedMessageIds.includes(msg.id);
+
+            const startLongPress = () => {
+              if (isTombstoned) return;
+              longPressTriggeredRef.current = false;
+              if (longPressTimerRef.current) window.clearTimeout(longPressTimerRef.current);
+              longPressTimerRef.current = window.setTimeout(() => {
+                longPressTriggeredRef.current = true;
+                setSelectedMessageIds((prev) =>
+                  prev.includes(msg.id) ? prev : [...prev, msg.id]
+                );
+              }, 450);
+            };
+
+            const cancelLongPress = () => {
+              if (longPressTimerRef.current) {
+                window.clearTimeout(longPressTimerRef.current);
+                longPressTimerRef.current = null;
+              }
+            };
 
             return (
               <div
                 key={msg.id}
-                className={`group flex items-end gap-2 ${isMine ? 'justify-end' : 'justify-start'}`}
+                onClick={() => {
+                  if (longPressTriggeredRef.current) {
+                    longPressTriggeredRef.current = false;
+                    return;
+                  }
+                  if (isSelectionMode && !isTombstoned) {
+                    toggleSelectMessage(msg.id);
+                  }
+                }}
+                className={`group flex items-end gap-2 rounded-2xl px-1 py-0.5 transition-colors ${
+                  isMine ? 'justify-end' : 'justify-start'
+                } ${
+                  isSelected
+                    ? 'bg-[#D4AF37]/15'
+                    : isSelectionMode && !isTombstoned
+                    ? 'cursor-pointer hover:bg-slate-200/50'
+                    : ''
+                }`}
               >
+                {isSelectionMode && !isTombstoned && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleSelectMessage(msg.id);
+                    }}
+                    aria-label={isSelected ? 'Deselect message' : 'Select message'}
+                    className={`min-h-[32px] min-w-[32px] self-center rounded-full border-2 flex items-center justify-center shrink-0 transition-colors ${
+                      isSelected
+                        ? 'bg-[#0E1F3D] border-[#0E1F3D] text-[#D4AF37]'
+                        : 'bg-white border-slate-300 text-transparent'
+                    }`}
+                  >
+                    <Check className="w-4 h-4" />
+                  </button>
+                )}
+
                 {!isMine && (
                   <UserAvatar avatarKey={msg.senderAvatarKey} name={msg.senderName} size="xs" />
                 )}
 
-                {activeChat && isMine && (
-                  <button
-                    type="button"
-                    onClick={() => setMessageMenuTarget(msg)}
-                    aria-label="Message actions"
-                    title="Delete options"
-                    className="min-h-[36px] min-w-[36px] rounded-xl text-slate-400 hover:text-[#0E1F3D] hover:bg-slate-200/70 flex items-center justify-center opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-opacity shrink-0"
-                  >
-                    <MoreVertical className="w-3.5 h-3.5" />
-                  </button>
+                {!isSelectionMode && isMine && (!isTombstoned || activeChat) && (
+                  <div className="flex items-center gap-0.5 opacity-80 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
+                    {!isTombstoned && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openForwardModal([msg]);
+                        }}
+                        aria-label="Forward message"
+                        title="Forward message"
+                        className="min-h-[34px] min-w-[34px] rounded-xl text-slate-400 hover:text-[#0E1F3D] hover:bg-slate-200/70 flex items-center justify-center shrink-0"
+                      >
+                        <Forward className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setMessageMenuTarget(msg);
+                      }}
+                      aria-label="Message actions"
+                      title="Message options"
+                      className="min-h-[34px] min-w-[34px] rounded-xl text-slate-400 hover:text-[#0E1F3D] hover:bg-slate-200/70 flex items-center justify-center shrink-0"
+                    >
+                      <MoreVertical className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 )}
 
                 <div
-                  onTouchStart={() => {
-                    if (!activeChat) return;
-                    if (longPressTimerRef.current) window.clearTimeout(longPressTimerRef.current);
-                    longPressTimerRef.current = window.setTimeout(() => {
-                      setMessageMenuTarget(msg);
-                    }, 480);
-                  }}
-                  onTouchEnd={() => {
-                    if (longPressTimerRef.current) {
-                      window.clearTimeout(longPressTimerRef.current);
-                      longPressTimerRef.current = null;
-                    }
-                  }}
-                  onTouchMove={() => {
-                    if (longPressTimerRef.current) {
-                      window.clearTimeout(longPressTimerRef.current);
-                      longPressTimerRef.current = null;
-                    }
-                  }}
-                  className={`max-w-[80%] sm:max-w-[68%] rounded-2xl p-3 shadow-sm ${
+                  onTouchStart={startLongPress}
+                  onTouchEnd={cancelLongPress}
+                  onTouchMove={cancelLongPress}
+                  onMouseDown={startLongPress}
+                  onMouseUp={cancelLongPress}
+                  onMouseLeave={cancelLongPress}
+                  className={`max-w-[78%] sm:max-w-[68%] rounded-2xl p-3 shadow-sm select-none sm:select-text ${
                     isMine
                       ? 'bg-[#0E1F3D] text-white rounded-br-sm'
                       : 'bg-white text-[#0E1F3D] border border-slate-200 rounded-bl-sm'
-                  }`}
+                  } ${isSelected ? 'ring-2 ring-[#D4AF37]' : ''}`}
                 >
                   {!isMine && (
                     <div className="flex items-center gap-1.5 mb-1">
@@ -2041,6 +3282,17 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                           Group Admin
                         </span>
                       )}
+                    </div>
+                  )}
+
+                  {!isTombstoned && msg.isForwarded && (
+                    <div
+                      className={`flex items-center gap-1 text-[10px] italic font-medium mb-1 ${
+                        isMine ? 'text-slate-300' : 'text-slate-500'
+                      }`}
+                    >
+                      <Forward className="w-3 h-3 shrink-0" />
+                      <span>Forwarded</span>
                     </div>
                   )}
 
@@ -2130,33 +3382,45 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
 
                   {msg.kind === 'location' && msg.location && (
                     <div className="rounded-xl overflow-hidden bg-[#F8FAFC] text-[#0E1F3D] border border-[#D4AF37]/60 mt-1">
-                      {/* Interactive Map Preview Graphic */}
-                      <div className="h-24 bg-[#0E1F3D] relative flex items-center justify-center overflow-hidden">
+                      {/* Clickable Google Maps Pin Card */}
+                      <a
+                        href={`https://www.google.com/maps?q=${msg.location.lat},${msg.location.lng}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="h-24 bg-[#0E1F3D] relative flex items-center justify-center overflow-hidden group"
+                        aria-label={`Open ${msg.location.placeName} in Google Maps`}
+                      >
                         <svg viewBox="0 0 240 96" className="w-full h-full opacity-35" aria-hidden="true">
                           <path d="M0 30 L240 60 M60 0 L90 96 M160 0 L130 96 M0 72 L240 20" stroke="#D4AF37" strokeWidth="2" fill="none" />
                           <circle cx="120" cy="48" r="26" stroke="#FFFFFF" strokeDasharray="3 3" fill="none" />
                         </svg>
                         <div className="absolute flex flex-col items-center">
-                          <MapPin className="w-7 h-7 text-[#D4AF37] fill-[#D4AF37]/30" />
-                          <span className="text-[10px] font-mono-tabular text-white bg-black/50 px-1.5 rounded">
+                          <MapPin className="w-7 h-7 text-[#D4AF37] fill-[#D4AF37]/30 group-hover:scale-110 transition-transform" />
+                          <span className="text-[10px] font-mono-tabular text-white bg-black/55 px-1.5 rounded">
                             {msg.location.lat}, {msg.location.lng}
                           </span>
                         </div>
-                      </div>
+                      </a>
                       <div className="p-2.5 space-y-1.5">
                         <p className="font-bold text-xs text-[#0E1F3D]">{msg.location.placeName}</p>
                         <p className="text-[11px] text-slate-600">{msg.location.address}</p>
-                        <div className="flex items-center justify-between pt-1">
-                          <span className="text-[10px] text-slate-500 font-mono-tabular">
-                            Pin · {msg.location.timestamp}
-                          </span>
+                        <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1">
+                          <a
+                            href={`https://www.google.com/maps?q=${msg.location.lat},${msg.location.lng}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="px-2.5 py-1.5 rounded-lg bg-[#D4AF37] text-[#0E1F3D] text-[11px] font-bold inline-flex items-center gap-1"
+                          >
+                            <MapPin className="w-3 h-3" />
+                            <span>Open in Google Maps</span>
+                          </a>
                           <button
                             type="button"
                             onClick={() => setDirectionsLocation(msg.location!)}
                             className="px-2.5 py-1.5 rounded-lg bg-[#0E1F3D] text-white text-[11px] font-bold inline-flex items-center gap-1"
                           >
                             <Navigation className="w-3 h-3 text-[#D4AF37]" />
-                            <span>Get Directions</span>
+                            <span>Directions</span>
                           </button>
                         </div>
                       </div>
@@ -2246,89 +3510,20 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                     );
                   })()}
 
-                  {msg.kind === 'voice' && msg.voiceNote && (() => {
-                    const isPlayingVoice = playingId === msg.id;
-                    const prog = audioProgress?.id === msg.id ? audioProgress : null;
-                    const totalSec =
-                      prog?.duration && prog.duration > 0
-                        ? prog.duration
-                        : msg.voiceNote.durationSec;
-                    const pct =
-                      isPlayingVoice && totalSec > 0
-                        ? Math.min(100, ((prog?.currentTime || 0) / totalSec) * 100)
-                        : 0;
-                    return (
-                      <div className="flex items-center gap-2.5 min-w-[220px]">
-                        <button
-                          type="button"
-                          onClick={() => handleTogglePlayVoice(msg.id, msg.voiceNote!)}
-                          className={`min-h-[42px] min-w-[42px] rounded-full flex items-center justify-center shrink-0 ${
-                            isMine ? 'bg-[#D4AF37] text-[#0E1F3D]' : 'bg-[#0E1F3D] text-[#D4AF37]'
-                          }`}
-                          aria-label={isPlayingVoice ? 'Pause voice note' : 'Play voice note'}
-                        >
-                          {isPlayingVoice ? (
-                            <Pause className="w-4 h-4" />
-                          ) : (
-                            <Play className="w-4 h-4 ml-0.5" />
-                          )}
-                        </button>
-                        <div className="flex-1 min-w-0">
-                          <div className="flex items-end gap-0.5 h-5">
-                            {msg.voiceNote.waveform.map((h, i) => {
-                              const barPct = ((i + 1) / msg.voiceNote!.waveform.length) * 100;
-                              const activeBar = isPlayingVoice && barPct <= pct + 8;
-                              return (
-                                <span
-                                  key={i}
-                                  className={`w-1 rounded-full transition-all ${
-                                    activeBar
-                                      ? 'bg-[#D4AF37]'
-                                      : isMine
-                                      ? 'bg-white/55'
-                                      : 'bg-[#0E1F3D]/35'
-                                  }`}
-                                  style={{ height: `${Math.max(4, h)}px` }}
-                                />
-                              );
-                            })}
-                          </div>
-                          <p
-                            className={`text-[10px] font-mono-tabular mt-0.5 ${
-                              isMine ? 'text-slate-300' : 'text-slate-500'
-                            }`}
-                          >
-                            {isPlayingVoice
-                              ? `${formatAudioTime(prog?.currentTime || 0)} / ${formatAudioTime(totalSec)}`
-                              : `${t.audioMessage} · ${formatAudioTime(msg.voiceNote.durationSec)}`}
-                          </p>
-                        </div>
-                        {msg.voiceNote.audioUrl && !msg.voiceNote.audioUrl.startsWith('blob:') && (
-                          <button
-                            type="button"
-                            disabled={savingMediaId === msg.id}
-                            onClick={() =>
-                              void handleSaveMediaToPhone(
-                                msg.id,
-                                msg.voiceNote!.audioUrl!,
-                                'voice',
-                                `VoiceNote_${msg.id}.m4a`
-                              )
-                            }
-                            aria-label="Save voice note to phone"
-                            title="Save voice note to phone"
-                            className={`min-h-[34px] min-w-[34px] rounded-lg flex items-center justify-center shrink-0 ${
-                              isMine
-                                ? 'bg-white/10 hover:bg-white/20 text-[#D4AF37]'
-                                : 'bg-slate-100 hover:bg-slate-200 text-[#0E1F3D]'
-                            }`}
-                          >
-                            <Download className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })()}
+                  {msg.kind === 'voice' && msg.voiceNote && (
+                    <VoiceNoteInlinePlayer
+                      id={msg.id}
+                      voiceNote={msg.voiceNote}
+                      isMine={isMine}
+                      isPlaying={playingId === msg.id}
+                      audioLabel={t.audioMessage}
+                      formatAudioTime={formatAudioTime}
+                      onActivatePlay={handleActivateVoicePlay}
+                      onPausePlay={handlePauseVoicePlay}
+                      onRegisterAudio={handleRegisterVoiceAudio}
+                      onToast={onToast}
+                    />
+                  )}
                     </>
                   )}
 
@@ -2348,16 +3543,35 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                   </div>
                 </div>
 
-                {activeChat && !isMine && (
-                  <button
-                    type="button"
-                    onClick={() => setMessageMenuTarget(msg)}
-                    aria-label="Message actions"
-                    title="Delete options"
-                    className="min-h-[36px] min-w-[36px] rounded-xl text-slate-400 hover:text-[#0E1F3D] hover:bg-slate-200/70 flex items-center justify-center opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-opacity shrink-0"
-                  >
-                    <MoreVertical className="w-3.5 h-3.5" />
-                  </button>
+                {!isSelectionMode && !isMine && (!isTombstoned || activeChat) && (
+                  <div className="flex items-center gap-0.5 opacity-80 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
+                    {!isTombstoned && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openForwardModal([msg]);
+                        }}
+                        aria-label="Forward message"
+                        title="Forward message"
+                        className="min-h-[34px] min-w-[34px] rounded-xl text-slate-400 hover:text-[#0E1F3D] hover:bg-slate-200/70 flex items-center justify-center shrink-0"
+                      >
+                        <Forward className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setMessageMenuTarget(msg);
+                      }}
+                      aria-label="Message actions"
+                      title="Message options"
+                      className="min-h-[34px] min-w-[34px] rounded-xl text-slate-400 hover:text-[#0E1F3D] hover:bg-slate-200/70 flex items-center justify-center shrink-0"
+                    >
+                      <MoreVertical className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 )}
               </div>
             );
@@ -2410,29 +3624,26 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
         {/* Draft Voice Note Preview */}
         {draftVoice && (
           <div className="bg-white border-t border-slate-200 px-3 py-2 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => handleTogglePlayVoice('draft-voice', draftVoice)}
-                className="min-h-[40px] min-w-[40px] rounded-full bg-[#0E1F3D] text-[#D4AF37] flex items-center justify-center"
-                aria-label="Play draft voice note"
-              >
-                {playingId === 'draft-voice' ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
-              </button>
-              <div>
-                <p className="text-xs font-bold text-[#0E1F3D]">{t.audioMessage} Ready</p>
-                <p className="text-[11px] font-mono-tabular text-slate-500">
-                  Duration: 0:{String(draftVoice.durationSec).padStart(2, '0')}
-                </p>
-              </div>
-            </div>
+            <VoiceNoteInlinePlayer
+              id="draft-voice"
+              voiceNote={draftVoice}
+              isMine={false}
+              isPlaying={playingId === 'draft-voice'}
+              audioLabel={`${t.audioMessage} Ready`}
+              formatAudioTime={formatAudioTime}
+              onActivatePlay={handleActivateVoicePlay}
+              onPausePlay={handlePauseVoicePlay}
+              onRegisterAudio={handleRegisterVoiceAudio}
+              onToast={onToast}
+              compact
+            />
             <button
               type="button"
               onClick={() => {
                 setDraftVoice(null);
                 if (activeChatId) emitTypingTransition(activeChatId, null);
               }}
-              className="min-h-[40px] px-3 rounded-xl bg-rose-50 text-rose-700 text-xs font-bold flex items-center gap-1"
+              className="min-h-[40px] px-3 rounded-xl bg-rose-50 text-rose-700 text-xs font-bold flex items-center gap-1 shrink-0"
             >
               <Trash2 className="w-3.5 h-3.5" />
               <span>Delete</span>
@@ -2440,33 +3651,52 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
           </div>
         )}
 
-        {/* Recording Indicator */}
-        {isRecording && (
-          <div className="bg-[#0E1F3D] text-white px-4 py-2.5 flex items-center justify-between gap-2">
-            <span className="text-xs font-bold text-[#D4AF37] font-mono-tabular flex items-center gap-2">
-              <Mic className="w-3.5 h-3.5 text-emerald-400" />
-              <span>
-                Recording {t.audioMessage}... {formatAudioTime(recordSeconds)}
+        {/* Recording Indicator (Holding & Hands-Free Locked Mode) */}
+        {isRecording && isRecordingLocked && (
+          <div className="bg-[#0E1F3D] text-white px-3.5 py-2.5 flex items-center justify-between gap-2 border-t border-[#D4AF37]/40 shrink-0">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-pulse shrink-0" />
+              <span className="text-sm font-bold text-white font-mono-tabular">
+                {formatAudioTime(recordSeconds)}
               </span>
-            </span>
-            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-semibold text-slate-300 truncate inline-flex items-center gap-1">
+                <Lock className="w-3 h-3 text-[#D4AF37] shrink-0" />
+                <span>Hands-free</span>
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={handleCancelRecording}
-                className="px-2.5 py-1.5 rounded-lg bg-white/15 text-slate-200 text-xs font-bold flex items-center gap-1"
+                className="min-h-[40px] px-3 rounded-xl bg-white/15 hover:bg-rose-600/80 text-white text-xs font-bold flex items-center gap-1.5 transition-colors"
+                aria-label="Delete recording"
               >
-                <Trash2 className="w-3 h-3" />
-                <span>Cancel</span>
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete</span>
               </button>
               <button
                 type="button"
-                onClick={handleStopRecording}
-                className="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-bold flex items-center gap-1"
+                onClick={handleSendLockedRecording}
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold flex items-center gap-1.5 transition-colors"
+                aria-label="Send voice note"
               >
-                <Square className="w-3 h-3 fill-white" />
-                <span>Stop</span>
+                <Send className="w-3.5 h-3.5" />
+                <span>Send</span>
               </button>
             </div>
+          </div>
+        )}
+
+        {isRecording && !isRecordingLocked && (
+          <div className="bg-[#0E1F3D] text-white px-4 py-2.5 flex items-center justify-between gap-2 border-t border-[#D4AF37]/40 shrink-0">
+            <span className="text-xs font-bold text-white font-mono-tabular flex items-center gap-2">
+              <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-pulse shrink-0" />
+              <span>{formatAudioTime(recordSeconds)}</span>
+            </span>
+            <span className="text-[11px] font-semibold text-[#D4AF37] flex items-center gap-1">
+              <ChevronUp className="w-3.5 h-3.5 animate-bounce" />
+              <span>Slide up to lock hands-free</span>
+            </span>
           </div>
         )}
 
@@ -2482,10 +3712,19 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
           </div>
         )}
 
-        {/* Unified Attachment Popover Menu (+ / Paperclip) */}
+        {/* Unified Attachment Popover Menu (+) */}
         {attachMenuOpen && (
           <div className="bg-white border-t border-slate-200 px-3 py-3 shrink-0">
             <div className="grid grid-cols-5 gap-2">
+              <button
+                type="button"
+                disabled={popiaDirectRestricted || uploadingMedia}
+                onClick={() => cameraInputRef.current?.click()}
+                className="flex flex-col items-center justify-center gap-1 py-2.5 px-1 rounded-2xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 text-[#0E1F3D] disabled:opacity-40"
+              >
+                <Camera className="w-5 h-5 text-[#0E1F3D]" />
+                <span className="text-[11px] font-bold leading-tight text-center">Take Photo</span>
+              </button>
               <button
                 type="button"
                 disabled={popiaDirectRestricted || uploadingMedia}
@@ -2493,7 +3732,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                 className="flex flex-col items-center justify-center gap-1 py-2.5 px-1 rounded-2xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 text-[#0E1F3D] disabled:opacity-40"
               >
                 <ImageIcon className="w-5 h-5 text-[#0E1F3D]" />
-                <span className="text-[11px] font-bold">Photo</span>
+                <span className="text-[11px] font-bold leading-tight text-center">Gallery</span>
               </button>
               <button
                 type="button"
@@ -2502,7 +3741,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                 className="flex flex-col items-center justify-center gap-1 py-2.5 px-1 rounded-2xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 text-[#0E1F3D] disabled:opacity-40"
               >
                 <Film className="w-5 h-5 text-[#0E1F3D]" />
-                <span className="text-[11px] font-bold">Video</span>
+                <span className="text-[11px] font-bold leading-tight text-center">Video</span>
               </button>
               <button
                 type="button"
@@ -2511,16 +3750,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                 className="flex flex-col items-center justify-center gap-1 py-2.5 px-1 rounded-2xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 text-[#0E1F3D] disabled:opacity-40"
               >
                 <Music className="w-5 h-5 text-[#D4AF37]" />
-                <span className="text-[11px] font-bold">Music</span>
-              </button>
-              <button
-                type="button"
-                disabled={popiaDirectRestricted || uploadingMedia}
-                onClick={() => cameraInputRef.current?.click()}
-                className="flex flex-col items-center justify-center gap-1 py-2.5 px-1 rounded-2xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 text-[#0E1F3D] disabled:opacity-40"
-              >
-                <Camera className="w-5 h-5 text-[#0E1F3D]" />
-                <span className="text-[11px] font-bold">Camera</span>
+                <span className="text-[11px] font-bold leading-tight text-center">Share Song</span>
               </button>
               <button
                 type="button"
@@ -2532,7 +3762,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                 className="flex flex-col items-center justify-center gap-1 py-2.5 px-1 rounded-2xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 text-[#0E1F3D] disabled:opacity-40"
               >
                 <MapPin className="w-5 h-5 text-[#0E1F3D]" />
-                <span className="text-[11px] font-bold">Location</span>
+                <span className="text-[11px] font-bold leading-tight text-center">Location</span>
               </button>
             </div>
           </div>
@@ -2546,7 +3776,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
           <input
             ref={photoInputRef}
             type="file"
-            accept="image/*"
+            accept="image/*,video/*"
             onChange={(e) => void handlePickMediaFile(e)}
             className="hidden"
           />
@@ -2554,21 +3784,22 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
             ref={videoInputRef}
             type="file"
             accept="video/*"
+            capture="environment"
             onChange={(e) => void handlePickMediaFile(e)}
             className="hidden"
           />
           <input
             ref={cameraInputRef}
             type="file"
-            accept="image/*,video/*"
+            accept="image/*"
             capture="environment"
-            onChange={(e) => void handlePickMediaFile(e)}
+            onChange={(e) => void handlePickMediaFile(e, { immediateSend: true })}
             className="hidden"
           />
           <input
             ref={audioInputRef}
             type="file"
-            accept="audio/*,.mp3,.m4a,.wav,.aac,.ogg"
+            accept="audio/*,.mp3,.m4a,.wav,.aac,.ogg,.flac"
             onChange={(e) => void handlePickMediaFile(e)}
             className="hidden"
           />
@@ -2588,20 +3819,54 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
             {attachMenuOpen ? <X className="w-4 h-4" /> : <Plus className="w-5 h-5" />}
           </button>
 
-          <button
-            type="button"
-            disabled={popiaDirectRestricted || uploadingVoice}
-            onClick={isRecording ? handleStopRecording : () => void handleStartRecording()}
-            className={`min-h-[44px] min-w-[44px] rounded-xl border flex items-center justify-center disabled:opacity-40 shrink-0 ${
-              isRecording
-                ? 'bg-rose-600 text-white border-rose-600'
-                : 'bg-[#F8FAFC] text-[#0E1F3D] border-slate-200'
-            }`}
-            aria-label={isRecording ? 'Stop recording audio message' : 'Record audio message'}
-            title={t.audioMessage}
-          >
-            <Mic className="w-4 h-4" />
-          </button>
+          <div className="relative shrink-0">
+            {isRecording && !isRecordingLocked && (
+              <div
+                aria-hidden="true"
+                style={{
+                  transform: `translate(-50%, ${Math.round(-lockDragOffsetY * 0.35)}px)`,
+                }}
+                className={`absolute left-1/2 bottom-[calc(100%+12px)] z-30 flex flex-col items-center gap-1 px-2 py-2.5 rounded-full border shadow-xl pointer-events-none transition-colors ${
+                  lockDragOffsetY >= 40
+                    ? 'bg-[#D4AF37] text-[#0E1F3D] border-[#D4AF37]'
+                    : 'bg-[#0E1F3D] text-white border-[#D4AF37]/60'
+                }`}
+              >
+                <Lock className="w-4 h-4" />
+                <ChevronUp className="w-3.5 h-3.5 animate-bounce" />
+              </div>
+            )}
+            <button
+              type="button"
+              disabled={popiaDirectRestricted || uploadingVoice}
+              onPointerDown={handleMicPointerDown}
+              onPointerMove={handleMicPointerMove}
+              onPointerUp={handleMicPointerUp}
+              onPointerCancel={handleMicPointerCancel}
+              onContextMenu={(e) => e.preventDefault()}
+              className={`min-h-[44px] min-w-[44px] rounded-xl border flex items-center justify-center disabled:opacity-40 shrink-0 touch-none select-none transition-colors ${
+                isRecording
+                  ? isRecordingLocked
+                    ? 'bg-[#D4AF37] text-[#0E1F3D] border-[#D4AF37]'
+                    : 'bg-rose-600 text-white border-rose-600 scale-105'
+                  : 'bg-[#F8FAFC] text-[#0E1F3D] border-slate-200'
+              }`}
+              aria-label={
+                isRecording
+                  ? isRecordingLocked
+                    ? 'Send locked voice note'
+                    : 'Recording — slide up to lock hands-free'
+                  : 'Hold to record voice note, slide up to lock'
+              }
+              title="Hold to record, slide up to lock"
+            >
+              {isRecording && isRecordingLocked ? (
+                <Lock className="w-4 h-4" />
+              ) : (
+                <Mic className="w-4 h-4" />
+              )}
+            </button>
+          </div>
 
           <input
             type="text"
@@ -2635,8 +3900,8 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
           </button>
         </form>
 
-        {/* Message Deletion Action Bottom Sheet */}
-        {activeChat && messageMenuTarget && (
+        {/* Message Actions Bottom Sheet (Forward, Select, Copy & Delete) */}
+        {messageMenuTarget && (
           <div
             className="fixed inset-0 z-50 bg-[#0E1F3D]/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
             onClick={() => !deletingMessageBusy && setMessageMenuTarget(null)}
@@ -2648,7 +3913,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
               <div className="w-10 h-1.5 bg-slate-300 rounded-full mx-auto mb-1 sm:hidden" />
               <div>
                 <h3 className="font-display font-bold text-base text-[#0E1F3D]">
-                  Delete message?
+                  Message Options
                 </h3>
                 <p className="text-xs text-slate-600 mt-0.5 line-clamp-2">
                   {messageMenuTarget.deletedForEveryone
@@ -2659,7 +3924,53 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                 </p>
               </div>
               <div className="space-y-2 pt-1">
-                {messageMenuTarget.senderId === currentUser.id &&
+                {!messageMenuTarget.deletedForEveryone && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={deletingMessageBusy}
+                      onClick={() => {
+                        const target = messageMenuTarget;
+                        setMessageMenuTarget(null);
+                        openForwardModal([target]);
+                      }}
+                      className="w-full min-h-[46px] px-4 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-[#D4AF37] text-sm font-bold flex items-center justify-center gap-2"
+                    >
+                      <Forward className="w-4 h-4" />
+                      <span>Forward</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deletingMessageBusy}
+                      onClick={() => {
+                        const id = messageMenuTarget.id;
+                        setMessageMenuTarget(null);
+                        setSelectedMessageIds((prev) =>
+                          prev.includes(id) ? prev : [...prev, id]
+                        );
+                      }}
+                      className="w-full min-h-[46px] px-4 rounded-xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 text-[#0E1F3D] text-sm font-bold flex items-center justify-center gap-2"
+                    >
+                      <Check className="w-4 h-4 text-[#0E1F3D]" />
+                      <span>Select multiple</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deletingMessageBusy}
+                      onClick={() => {
+                        const target = messageMenuTarget;
+                        setMessageMenuTarget(null);
+                        void handleCopyMessages([target]);
+                      }}
+                      className="w-full min-h-[46px] px-4 rounded-xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 text-[#0E1F3D] text-sm font-bold flex items-center justify-center gap-2"
+                    >
+                      <Copy className="w-4 h-4 text-[#0E1F3D]" />
+                      <span>Copy</span>
+                    </button>
+                  </>
+                )}
+                {activeChat &&
+                  messageMenuTarget.senderId === currentUser.id &&
                   !messageMenuTarget.deletedForEveryone && (
                     <button
                       type="button"
@@ -2677,38 +3988,40 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                           setDeletingMessageBusy(false);
                         }
                       }}
-                      className="w-full min-h-[48px] px-4 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-sm font-bold flex items-center justify-center gap-2"
+                      className="w-full min-h-[46px] px-4 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-sm font-bold flex items-center justify-center gap-2"
                     >
                       <Trash2 className="w-4 h-4" />
                       <span>Delete for everyone</span>
                     </button>
                   )}
-                <button
-                  type="button"
-                  disabled={deletingMessageBusy}
-                  onClick={async () => {
-                    setDeletingMessageBusy(true);
-                    try {
-                      await onDeletePrivateMessage?.(
-                        activeChat.id,
-                        messageMenuTarget.id,
-                        'me'
-                      );
-                      setMessageMenuTarget(null);
-                    } finally {
-                      setDeletingMessageBusy(false);
-                    }
-                  }}
-                  className="w-full min-h-[48px] px-4 rounded-xl bg-rose-50 hover:bg-rose-100 disabled:opacity-50 text-rose-700 text-sm font-bold flex items-center justify-center gap-2"
-                >
-                  <Trash2 className="w-4 h-4" />
-                  <span>Delete for me</span>
-                </button>
+                {activeChat && (
+                  <button
+                    type="button"
+                    disabled={deletingMessageBusy}
+                    onClick={async () => {
+                      setDeletingMessageBusy(true);
+                      try {
+                        await onDeletePrivateMessage?.(
+                          activeChat.id,
+                          messageMenuTarget.id,
+                          'me'
+                        );
+                        setMessageMenuTarget(null);
+                      } finally {
+                        setDeletingMessageBusy(false);
+                      }
+                    }}
+                    className="w-full min-h-[46px] px-4 rounded-xl bg-rose-50 hover:bg-rose-100 disabled:opacity-50 text-rose-700 text-sm font-bold flex items-center justify-center gap-2"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    <span>Delete for me</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={deletingMessageBusy}
                   onClick={() => setMessageMenuTarget(null)}
-                  className="w-full min-h-[46px] px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-[#0E1F3D] text-sm font-bold"
+                  className="w-full min-h-[44px] px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-[#0E1F3D] text-sm font-bold"
                 >
                   Cancel
                 </button>
@@ -2716,6 +4029,365 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
             </div>
           </div>
         )}
+
+        {/* Bulk Delete Selected Messages Modal */}
+        {activeChat && bulkDeleteConfirmOpen && selectedMessages.length > 0 && (() => {
+          const allSelectedMine = selectedMessages.every(
+            (m) => m.senderId === currentUser.id && !m.deletedForEveryone
+          );
+          return (
+            <div
+              className="fixed inset-0 z-50 bg-[#0E1F3D]/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+              onClick={() => !deletingMessageBusy && setBulkDeleteConfirmOpen(false)}
+            >
+              <div
+                className="w-full sm:max-w-sm bg-white rounded-t-3xl sm:rounded-3xl p-5 space-y-3 shadow-2xl pb-safe"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="w-10 h-1.5 bg-slate-300 rounded-full mx-auto mb-1 sm:hidden" />
+                <h3 className="font-display font-bold text-base text-[#0E1F3D]">
+                  Delete {selectedMessages.length}{' '}
+                  {selectedMessages.length === 1 ? 'message' : 'messages'}?
+                </h3>
+                <div className="space-y-2 pt-1">
+                  {allSelectedMine && (
+                    <button
+                      type="button"
+                      disabled={deletingMessageBusy}
+                      onClick={async () => {
+                        setDeletingMessageBusy(true);
+                        try {
+                          for (const m of selectedMessages) {
+                            await onDeletePrivateMessage?.(activeChat.id, m.id, 'everyone');
+                          }
+                          setBulkDeleteConfirmOpen(false);
+                          setSelectedMessageIds([]);
+                        } finally {
+                          setDeletingMessageBusy(false);
+                        }
+                      }}
+                      className="w-full min-h-[46px] px-4 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-sm font-bold flex items-center justify-center gap-2"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                      <span>Delete for everyone</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={deletingMessageBusy}
+                    onClick={async () => {
+                      setDeletingMessageBusy(true);
+                      try {
+                        for (const m of selectedMessages) {
+                          await onDeletePrivateMessage?.(activeChat.id, m.id, 'me');
+                        }
+                        setBulkDeleteConfirmOpen(false);
+                        setSelectedMessageIds([]);
+                      } finally {
+                        setDeletingMessageBusy(false);
+                      }
+                    }}
+                    className="w-full min-h-[46px] px-4 rounded-xl bg-rose-50 hover:bg-rose-100 disabled:opacity-50 text-rose-700 text-sm font-bold flex items-center justify-center gap-2"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    <span>Delete for me</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deletingMessageBusy}
+                    onClick={() => setBulkDeleteConfirmOpen(false)}
+                    className="w-full min-h-[44px] px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-[#0E1F3D] text-sm font-bold"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* Forward to... Modal (Chats, Groups & SchoolStage Friends) */}
+        {forwardModalOpen && forwardingMessages.length > 0 && (() => {
+          const q = forwardSearchQuery.trim().toLowerCase();
+          const chatPeerIds = new Set<string>();
+          const chatEntries: Array<{
+            key: string;
+            label: string;
+            subtitle: string;
+            avatarKey?: string;
+            isGroup?: boolean;
+            target: ForwardChatTarget;
+          }> = [];
+
+          for (const thread of privateChats) {
+            const peerId = thread.participantIds.find((id) => id !== currentUser.id);
+            if (!peerId || currentUser.blockedUserIds.includes(peerId)) continue;
+            const peer = getUser(peerId);
+            if (!peer || isPopiaBlockedDirect(peer)) continue;
+            chatPeerIds.add(peer.id);
+            const entry = {
+              key: `private:${peer.id}:${thread.id}`,
+              label: peer.name,
+              subtitle: peer.schoolName || formatRoleLabel(peer.role),
+              avatarKey: peer.avatarKey,
+              target: {
+                type: 'private' as const,
+                userId: peer.id,
+                chatId: thread.id,
+                name: peer.name,
+              },
+            };
+            if (
+              !q ||
+              entry.label.toLowerCase().includes(q) ||
+              entry.subtitle.toLowerCase().includes(q)
+            ) {
+              chatEntries.push(entry);
+            }
+          }
+
+          for (const grp of groups) {
+            const entry = {
+              key: `group:${grp.id}`,
+              label: grp.name,
+              subtitle: `${grp.memberIds.length} members · Group`,
+              isGroup: true,
+              target: {
+                type: 'group' as const,
+                groupId: grp.id,
+                name: grp.name,
+              },
+            };
+            if (
+              !q ||
+              entry.label.toLowerCase().includes(q) ||
+              entry.subtitle.toLowerCase().includes(q)
+            ) {
+              chatEntries.push(entry);
+            }
+          }
+
+          const friendEntries = registeredMembers
+            .filter((friend) => !chatPeerIds.has(friend.id) && !isPopiaBlockedDiscovery(friend))
+            .map((friend) => ({
+              key: `friend:${friend.id}`,
+              label: friend.name,
+              subtitle: friend.schoolName || formatRoleLabel(friend.role),
+              avatarKey: friend.avatarKey,
+              target: {
+                type: 'private' as const,
+                userId: friend.id,
+                name: friend.name,
+              },
+            }))
+            .filter(
+              (entry) =>
+                !q ||
+                entry.label.toLowerCase().includes(q) ||
+                entry.subtitle.toLowerCase().includes(q)
+            );
+
+          const allEntries = [...chatEntries, ...friendEntries];
+          const toggleTargetKey = (key: string) => {
+            setSelectedForwardKeys((prev) =>
+              prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+            );
+          };
+
+          const handleConfirmForward = async () => {
+            if (selectedForwardKeys.length === 0 || forwardingBusy) return;
+            const chosenTargets = allEntries
+              .filter((e) => selectedForwardKeys.includes(e.key))
+              .map((e) => e.target);
+            if (!chosenTargets.length) return;
+            setForwardingBusy(true);
+            try {
+              await onForwardMessages?.(forwardingMessages, chosenTargets);
+              setForwardModalOpen(false);
+              setForwardingMessages([]);
+              setSelectedForwardKeys([]);
+              setSelectedMessageIds([]);
+            } finally {
+              setForwardingBusy(false);
+            }
+          };
+
+          return (
+            <div
+              className="fixed inset-0 z-50 bg-[#0E1F3D]/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+              onClick={() => !forwardingBusy && setForwardModalOpen(false)}
+            >
+              <div
+                className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl flex flex-col max-h-[85vh] pb-safe"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="bg-[#0E1F3D] text-white px-5 py-4 flex items-center justify-between gap-3 shrink-0">
+                  <div className="min-w-0">
+                    <h3 className="font-display font-bold text-base sm:text-lg truncate">
+                      Forward to...
+                    </h3>
+                    <p className="text-[11px] text-[#D4AF37] truncate">
+                      {forwardingMessages.length}{' '}
+                      {forwardingMessages.length === 1 ? 'message selected' : 'messages selected'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={forwardingBusy}
+                    onClick={() => setForwardModalOpen(false)}
+                    aria-label="Close forward modal"
+                    className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full hover:bg-white/10 shrink-0"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                <div className="p-4 border-b border-slate-200 shrink-0">
+                  <div className="relative">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={forwardSearchQuery}
+                      onChange={(e) => setForwardSearchQuery(e.target.value)}
+                      placeholder="Search chats, groups, or friends..."
+                      className="w-full min-h-[42px] pl-9 pr-3 rounded-xl bg-[#F8FAFC] border border-slate-200 focus:border-[#0E1F3D] focus:outline-none text-xs text-[#0E1F3D]"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                  {chatEntries.length > 0 && (
+                    <div className="space-y-1.5">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 px-1">
+                        Chats &amp; Groups
+                      </p>
+                      {chatEntries.map((entry) => {
+                        const checked = selectedForwardKeys.includes(entry.key);
+                        return (
+                          <button
+                            key={entry.key}
+                            type="button"
+                            onClick={() => toggleTargetKey(entry.key)}
+                            className={`w-full p-2.5 rounded-2xl border text-left flex items-center justify-between gap-2.5 transition-colors ${
+                              checked
+                                ? 'bg-[#FFFDF7] border-[#D4AF37]'
+                                : 'bg-white border-slate-200 hover:bg-slate-50'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              {entry.isGroup ? (
+                                <div className="w-9 h-9 rounded-full bg-[#0E1F3D] text-[#D4AF37] flex items-center justify-center shrink-0">
+                                  <Users className="w-4 h-4" />
+                                </div>
+                              ) : (
+                                <UserAvatar
+                                  avatarKey={entry.avatarKey || 'avatar-parent'}
+                                  name={entry.label}
+                                  size="sm"
+                                />
+                              )}
+                              <div className="min-w-0">
+                                <p className="text-xs font-bold text-[#0E1F3D] truncate">
+                                  {entry.label}
+                                </p>
+                                <p className="text-[11px] text-slate-500 truncate">
+                                  {entry.subtitle}
+                                </p>
+                              </div>
+                            </div>
+                            <span
+                              className={`w-6 h-6 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                                checked
+                                  ? 'bg-[#0E1F3D] border-[#0E1F3D] text-[#D4AF37]'
+                                  : 'border-slate-300 text-transparent'
+                              }`}
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {friendEntries.length > 0 && (
+                    <div className="space-y-1.5">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 px-1">
+                        SchoolStage Friends
+                      </p>
+                      {friendEntries.map((entry) => {
+                        const checked = selectedForwardKeys.includes(entry.key);
+                        return (
+                          <button
+                            key={entry.key}
+                            type="button"
+                            onClick={() => toggleTargetKey(entry.key)}
+                            className={`w-full p-2.5 rounded-2xl border text-left flex items-center justify-between gap-2.5 transition-colors ${
+                              checked
+                                ? 'bg-[#FFFDF7] border-[#D4AF37]'
+                                : 'bg-white border-slate-200 hover:bg-slate-50'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <UserAvatar
+                                avatarKey={entry.avatarKey || 'avatar-parent'}
+                                name={entry.label}
+                                size="sm"
+                              />
+                              <div className="min-w-0">
+                                <p className="text-xs font-bold text-[#0E1F3D] truncate">
+                                  {entry.label}
+                                </p>
+                                <p className="text-[11px] text-slate-500 truncate">
+                                  {entry.subtitle}
+                                </p>
+                              </div>
+                            </div>
+                            <span
+                              className={`w-6 h-6 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                                checked
+                                  ? 'bg-[#0E1F3D] border-[#0E1F3D] text-[#D4AF37]'
+                                  : 'border-slate-300 text-transparent'
+                              }`}
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {allEntries.length === 0 && (
+                    <p className="text-xs text-slate-500 text-center py-6">
+                      No matching chats or SchoolStage friends found.
+                    </p>
+                  )}
+                </div>
+
+                <div className="p-4 border-t border-slate-200 bg-white shrink-0">
+                  <button
+                    type="button"
+                    disabled={selectedForwardKeys.length === 0 || forwardingBusy}
+                    onClick={() => void handleConfirmForward()}
+                    className="w-full min-h-[46px] px-4 rounded-2xl bg-[#0E1F3D] hover:bg-[#17305C] disabled:opacity-40 text-[#D4AF37] text-sm font-bold inline-flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <Send className="w-4 h-4" />
+                    <span>
+                      {forwardingBusy
+                        ? 'Forwarding...'
+                        : selectedForwardKeys.length > 0
+                        ? `Forward to ${selectedForwardKeys.length} ${
+                            selectedForwardKeys.length === 1 ? 'chat' : 'chats'
+                          }`
+                        : 'Select a chat or friend'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Clear Chat Confirmation Modal */}
         {activeChat && clearChatConfirmOpen && (
@@ -2928,99 +4600,247 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
           </div>
         )}
 
-        {/* Group Members & Group Admin Moderation Modal */}
-        {activeGroup && groupMembersOpen && (
-          <div className="fixed inset-0 z-50 bg-[#0E1F3D]/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
-            <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl">
-              <div className="bg-[#0E1F3D] text-white px-5 py-4 flex items-center justify-between">
-                <div>
-                  <h3 className="font-display font-bold text-lg">Group Participants</h3>
-                  <p className="text-xs text-[#D4AF37]">Admin-Moderated Safe Community Group</p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setGroupMembersOpen(false)}
-                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full hover:bg-white/10"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-              <div className="p-4 space-y-2.5 max-h-[70vh] overflow-y-auto">
-                {activeGroup.memberIds.map((memberId) => {
-                  const member = getUser(memberId);
-                  if (!member) return null;
-                  const isAdmin = member.id === activeGroup.adminUserId;
+        {/* Group Members & Single Creator Group Admin Modal */}
+        {activeGroup && groupMembersOpen && (() => {
+          const addCandidates = isGroupAdminViewer
+            ? registeredMembers.filter((u) => {
+                if (activeGroup.memberIds.includes(u.id)) return false;
+                if (!groupAddMemberQuery.trim()) return true;
+                const q = groupAddMemberQuery.trim().toLowerCase();
+                return (
+                  u.name.toLowerCase().includes(q) ||
+                  (u.schoolName || '').toLowerCase().includes(q)
+                );
+              })
+            : [];
 
-                  return (
-                    <div
-                      key={member.id}
-                      className="p-3 rounded-2xl border border-slate-200 flex items-center justify-between gap-2"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <div className="relative shrink-0">
-                          <UserAvatar avatarKey={member.avatarKey} name={member.name} size="sm" />
-                          {isUserVisiblyOnline(member) && (
-                            <span
-                              className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-500 border-2 border-white"
-                              title="Online"
-                            />
-                          )}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <p className="text-sm font-bold text-[#0E1F3D] truncate">{member.name}</p>
-                            {isAdmin && (
-                              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#D4AF37]/25 text-[#0E1F3D]">
-                                Group Admin
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-[11px] text-slate-500">
-                            {formatRoleLabel(member.role)} ·{' '}
-                            {isUserVisiblyOnline(member)
-                              ? 'Online'
-                              : member.lastSeen || 'Last seen recently'}
-                          </p>
-                        </div>
+          return (
+            <div className="fixed inset-0 z-50 bg-[#0E1F3D]/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+              <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl">
+                <div className="bg-[#0E1F3D] text-white px-5 py-4 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    {activeGroup.photoUrl ? (
+                      <img
+                        src={activeGroup.photoUrl}
+                        alt={activeGroup.name}
+                        referrerPolicy="no-referrer"
+                        className="w-10 h-10 rounded-full object-cover border border-[#D4AF37]/60 shrink-0"
+                      />
+                    ) : (
+                      <div className="w-10 h-10 rounded-full bg-white/10 text-[#D4AF37] flex items-center justify-center shrink-0">
+                        <Users className="w-5 h-5" />
                       </div>
+                    )}
+                    <div className="min-w-0">
+                      <h3 className="font-display font-bold text-base sm:text-lg truncate">
+                        {activeGroup.name}
+                      </h3>
+                      <p className="text-xs text-[#D4AF37] truncate">
+                        {activeGroup.memberIds.length} Participants · Admin: {activeGroup.adminName}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setGroupMembersOpen(false)}
+                    className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full hover:bg-white/10 shrink-0"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
 
-                      {isGroupAdminViewer && !isAdmin && member.id !== currentUser.id && (
-                        <button
-                          type="button"
-                          onClick={() => onRemoveGroupMember(activeGroup.id, member.id)}
-                          className="min-h-[38px] px-3 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold shrink-0"
-                        >
-                          Remove Member
-                        </button>
+                <div className="p-4 space-y-4 max-h-[75vh] overflow-y-auto">
+                  {!isGroupAdminViewer && (
+                    <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 px-3 py-2 text-xs text-slate-600 flex items-center gap-2">
+                      <Lock className="w-3.5 h-3.5 text-[#0E1F3D] shrink-0" />
+                      <span>
+                        Only <strong className="text-[#0E1F3D]">{activeGroup.adminName}</strong> (Admin) can add or remove group members.
+                      </span>
+                    </div>
+                  )}
+
+                  {isGroupAdminViewer && onAddGroupMember && (
+                    <div className="rounded-2xl bg-[#FFFDF7] border border-[#D4AF37] p-3 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-xs font-bold text-[#0E1F3D] flex items-center gap-1.5">
+                          <UserPlus className="w-4 h-4 text-[#D4AF37]" />
+                          <span>Add Members (Group Admin)</span>
+                        </p>
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#0E1F3D] text-[#D4AF37]">
+                          Admin Only
+                        </span>
+                      </div>
+                      <input
+                        type="text"
+                        value={groupAddMemberQuery}
+                        onChange={(e) => setGroupAddMemberQuery(e.target.value)}
+                        placeholder="Search member by Name & Surname to add..."
+                        className="w-full min-h-[40px] px-3 rounded-xl bg-white border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-xs text-[#0E1F3D]"
+                      />
+                      {addCandidates.length === 0 ? (
+                        <p className="text-[11px] text-slate-600">
+                          {groupAddMemberQuery.trim()
+                            ? `No available members matched "${groupAddMemberQuery.trim()}".`
+                            : 'All visible registered members are already in this group.'}
+                        </p>
+                      ) : (
+                        <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                          {addCandidates.slice(0, 12).map((candidate) => (
+                            <div
+                              key={candidate.id}
+                              className="p-2 rounded-xl bg-white border border-slate-200 flex items-center justify-between gap-2"
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <UserAvatar
+                                  avatarKey={candidate.avatarKey}
+                                  name={candidate.name}
+                                  size="xs"
+                                />
+                                <div className="min-w-0">
+                                  <p className="text-xs font-bold text-[#0E1F3D] truncate">
+                                    {candidate.name}
+                                  </p>
+                                  {candidate.schoolName && (
+                                    <p className="text-[10px] text-slate-500 truncate">
+                                      {candidate.schoolName}
+                                      {candidate.graduationYear ? ` (${candidate.graduationYear})` : ''}
+                                    </p>
+                                  )}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={addingGroupMemberId === candidate.id}
+                                onClick={async () => {
+                                  setAddingGroupMemberId(candidate.id);
+                                  try {
+                                    await onAddGroupMember(activeGroup.id, candidate.id);
+                                  } finally {
+                                    setAddingGroupMemberId(null);
+                                  }
+                                }}
+                                className="min-h-[36px] px-3 rounded-lg bg-[#0E1F3D] hover:bg-[#17305C] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1 shrink-0"
+                              >
+                                <Plus className="w-3.5 h-3.5 text-[#D4AF37]" />
+                                <span>
+                                  {addingGroupMemberId === candidate.id ? 'Adding…' : 'Add'}
+                                </span>
+                              </button>
+                            </div>
+                          ))}
+                        </div>
                       )}
                     </div>
-                  );
-                })}
+                  )}
+
+                  <div className="space-y-2">
+                    <p className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                      Current Members ({activeGroup.memberIds.length})
+                    </p>
+                    {activeGroup.memberIds.map((memberId) => {
+                      const member = getUser(memberId);
+                      if (!member) return null;
+                      const isAdmin = member.id === activeGroup.adminUserId;
+
+                      return (
+                        <div
+                          key={member.id}
+                          className="p-3 rounded-2xl border border-slate-200 flex items-center justify-between gap-2"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="relative shrink-0">
+                              <UserAvatar avatarKey={member.avatarKey} name={member.name} size="sm" />
+                              {isUserVisiblyOnline(member) && (
+                                <span
+                                  className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-500 border-2 border-white"
+                                  title="Online"
+                                />
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <p className="text-sm font-bold text-[#0E1F3D] truncate">{member.name}</p>
+                                {isAdmin && (
+                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#D4AF37]/25 text-[#0E1F3D]">
+                                    Admin
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-slate-500">
+                                {formatRoleLabel(member.role)} ·{' '}
+                                {isUserVisiblyOnline(member)
+                                  ? 'Online'
+                                  : member.lastSeen || 'Last seen recently'}
+                              </p>
+                            </div>
+                          </div>
+
+                          {isGroupAdminViewer && !isAdmin && member.id !== currentUser.id && (
+                            <button
+                              type="button"
+                              onClick={() => onRemoveGroupMember(activeGroup.id, member.id)}
+                              className="min-h-[38px] px-3 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold shrink-0"
+                            >
+                              Remove
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
       </div>
     );
   }
 
-  const displayedFindResults = effectiveSearchQuery || cleanYearFilter ? searchResults : registeredMembers;
+  const localFilteredMembers = (() => {
+    const raw = effectiveSearchQuery.trim();
+    if (!raw) return registeredMembers;
+    return registeredMembers.filter((u) => matchesUniversalNameFilter(u, raw));
+  })();
+
+  const displayedFindResults = (() => {
+    if (!effectiveSearchQuery) return registeredMembers;
+    const merged = new Map<string, DiscoveryUser>();
+    for (const u of searchResults) {
+      if (u.id !== currentUser.id && !currentUser.blockedUserIds.includes(u.id)) {
+        merged.set(u.id, u);
+      }
+    }
+    for (const u of localFilteredMembers) {
+      if (!merged.has(u.id)) {
+        merged.set(u.id, u);
+      }
+    }
+    const qLower = effectiveSearchQuery.trim().toLowerCase();
+    const tokens = qLower.split(/\s+/).filter(Boolean);
+    const list = Array.from(merged.values());
+    if (qLower) {
+      const scoreResult = (u: DiscoveryUser): number => {
+        const full = (u.searchName || u.fullName || u.name || '').toLowerCase();
+        const first = (u.searchFirstName || u.firstName || '').toLowerCase();
+        const sur = (u.searchSurname || u.surname || '').toLowerCase();
+        if (full === qLower) return 100;
+        if (first === qLower || sur === qLower) return 90;
+        if (full.startsWith(qLower)) return 80;
+        if (first.startsWith(qLower) || sur.startsWith(qLower)) return 75;
+        if (tokens.length >= 2 && tokens.every((t) => first.includes(t) || sur.includes(t))) return 70;
+        if (tokens.every((t) => full.includes(t))) return 60;
+        return 20;
+      };
+      list.sort((a, b) => scoreResult(b) - scoreResult(a) || a.name.localeCompare(b.name));
+    }
+    return list;
+  })();
 
   const openNewChatFinder = (prefillQuery?: string, initialTab: 'search' | 'contacts' | 'classmates' = 'search') => {
     setNewChatModalTab(initialTab);
     if (typeof prefillQuery === 'string' && prefillQuery.trim()) {
-      const cleaned = prefillQuery.trim();
-      const digitsOnly = cleaned.replace(/[\s()-]/g, '');
-      if (/^(\+27|27|0)?[6-8]\d{4,}$/.test(digitsOnly)) {
-        setSearchMode('phone');
-        setSearchCountryCode('+27');
-        const stripped = digitsOnly.replace(/^\+?27/, '').replace(/^0/, '').slice(0, 9);
-        setSearchPhoneDigits(stripped);
-        setSearchPhoneError(null);
-      } else {
-        setSearchMode('name');
-        setUserSearchQuery(cleaned);
-      }
+      setUserSearchQuery(prefillQuery.trim());
     }
     setNewChatModalOpen(true);
   };
@@ -3034,1072 +4854,69 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   // Main Screen Views routed by Bottom Navigation Bar
   return (
     <div className="pb-24 sm:pb-10">
-      {/* POPIA Safety Banner */}
-      <div className="bg-[#0E1F3D] text-white px-4 py-2.5 border-b border-[#D4AF37]/50">
-        <div className="max-w-5xl mx-auto flex items-center justify-between gap-2 text-xs font-semibold">
-          <div className="flex items-center gap-2 min-w-0">
-            <ShieldCheck className="w-4 h-4 text-[#D4AF37] shrink-0" />
-            <span className="truncate">{t.popiaBanner}</span>
-          </div>
-          <span className="inline-flex items-center gap-1.5 text-[11px] text-emerald-300 shrink-0">
-            <span className="w-2 h-2 rounded-full bg-emerald-400" />
-            <span>{currentUser.hideOnlineStatus ? 'Status Hidden' : 'Online'}</span>
-          </span>
-        </div>
-      </div>
-
-      <div className="max-w-5xl mx-auto px-3 sm:px-4 pt-4 space-y-4">
+      <div className="max-w-5xl mx-auto px-3 sm:px-4 pt-3 sm:pt-4 space-y-3 sm:space-y-4">
         {sectionMode === 'chats' && (
-          <>
-            {/* Quick Search Bar at the Top of Chats Screen */}
-            <div className="flex items-center gap-2">
-              <div className="relative flex-1">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="text"
-                  value={chatListSearch}
-                  onChange={(e) => setChatListSearch(e.target.value)}
-                  placeholder="Search chats, friends, or messages..."
-                  aria-label="Search chats or friends"
-                  className="w-full min-h-[44px] pl-10 pr-10 rounded-2xl bg-white border border-slate-200 focus:border-[#0E1F3D] focus:outline-none text-sm text-[#0E1F3D] placeholder:text-slate-400 shadow-sm"
-                />
-                {chatListSearch && (
-                  <button
-                    type="button"
-                    onClick={() => setChatListSearch('')}
-                    aria-label="Clear chat search"
-                    className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] rounded-xl flex items-center justify-center text-slate-400 hover:text-[#0E1F3D]"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => openNewChatFinder(chatListSearch)}
-                className="min-h-[44px] px-3.5 rounded-2xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap shadow-sm"
-              >
-                <Plus className="w-4 h-4 text-[#D4AF37]" />
-                <span>Add Friend</span>
-              </button>
+          <div className="space-y-3">
+            {/* Minimal Name & Surname Search Bar */}
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={chatListSearch}
+                onChange={(e) => setChatListSearch(e.target.value)}
+                placeholder="Search by Name and Surname..."
+                aria-label="Search by Name and Surname"
+                className="w-full min-h-[44px] pl-10 pr-10 rounded-full bg-white border border-slate-200 focus:border-[#0E1F3D] focus:outline-none text-sm text-[#0E1F3D] placeholder:text-slate-400 shadow-sm"
+              />
+              {chatListSearch && (
+                <button
+                  type="button"
+                  onClick={() => setChatListSearch('')}
+                  aria-label="Clear search"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] rounded-full flex items-center justify-center text-slate-400 hover:text-[#0E1F3D]"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
             </div>
 
-            {/* Automatic Offline Catch-Up Summary ("While You Were Offline") */}
-            {offlineCatchUpSummary &&
-              (offlineCatchUpSummary.totalMessages > 0 ||
-                offlineCatchUpSummary.totalMissedCalls > 0 ||
-                offlineCatchUpSummary.totalFollowedPosts > 0) && (
-                <section className="bg-white rounded-2xl border border-[#D4AF37] p-3.5 sm:p-4 shadow-sm space-y-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-start gap-2.5 min-w-0">
-                      <div className="w-9 h-9 rounded-xl bg-[#0E1F3D] text-[#D4AF37] flex items-center justify-center shrink-0 mt-0.5">
-                        <RefreshCw className="w-4 h-4" />
-                      </div>
-                      <div className="min-w-0">
-                        <p className="text-xs font-bold uppercase tracking-wider text-[#0E1F3D]">
-                          While You Were Offline
-                        </p>
-                        <p className="text-xs text-slate-600 mt-0.5">
-                          {[
-                            offlineCatchUpSummary.totalMessages > 0
-                              ? `${offlineCatchUpSummary.totalMessages} new ${
-                                  offlineCatchUpSummary.totalMessages === 1 ? 'message' : 'messages'
-                                }`
-                              : null,
-                            offlineCatchUpSummary.totalMissedCalls > 0
-                              ? `${offlineCatchUpSummary.totalMissedCalls} missed ${
-                                  offlineCatchUpSummary.totalMissedCalls === 1 ? 'call' : 'calls'
-                                }`
-                              : null,
-                            offlineCatchUpSummary.totalFollowedPosts > 0
-                              ? `${offlineCatchUpSummary.totalFollowedPosts} new ${
-                                  offlineCatchUpSummary.totalFollowedPosts === 1 ? 'post' : 'posts'
-                                } from followed pages`
-                              : null,
-                          ]
-                            .filter(Boolean)
-                            .join(' · ')}{' '}
-                          <span className="font-mono-tabular text-slate-400">
-                            (Synced {offlineCatchUpSummary.syncedAt})
-                          </span>
-                        </p>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => onDismissOfflineCatchUp?.()}
-                      className="min-h-[40px] min-w-[40px] rounded-xl text-slate-500 hover:bg-slate-100 flex items-center justify-center shrink-0"
-                      aria-label="Dismiss offline catch-up summary"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
+            {/* Live Search Results (Name & Surname Only) */}
+            {normalizedChatSearch ? (
+              <section className="bg-white rounded-2xl border border-slate-200 divide-y divide-slate-100 shadow-sm overflow-hidden">
+                {usersPermissionError && (
+                  <div
+                    role="alert"
+                    className="bg-red-50 text-red-800 px-4 py-2.5 text-xs font-bold flex items-center gap-2"
+                  >
+                    <ShieldAlert className="w-4 h-4 text-red-600 shrink-0" />
+                    <span>{usersPermissionError}</span>
                   </div>
-
-                  <div className="space-y-2">
-                    {offlineCatchUpSummary.missedCallItems.map((mc) => {
-                      const peer = getUser(mc.peerUserId);
-                      return (
-                        <div
-                          key={mc.id}
-                          className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 flex items-center justify-between gap-2"
-                        >
-                          <div className="flex items-center gap-2 min-w-0">
-                            <PhoneMissed className="w-4 h-4 text-rose-600 shrink-0" />
-                            <div className="min-w-0">
-                              <p className="text-xs font-bold text-rose-900 truncate">
-                                {mc.callType === 'video'
-                                  ? 'Missed Video Call'
-                                  : 'Missed Voice Call'}{' '}
-                                · {mc.peerName}
-                              </p>
-                              <p className="text-[11px] font-mono-tabular text-rose-700">
-                                {mc.timestamp}
-                              </p>
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            {mc.threadId && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setActiveThreadMissedBanner(mc);
-                                  onClearMissedCallsForPeer?.(mc.peerUserId);
-                                  setSubTab('private');
-                                  setActiveChatId(mc.threadId!);
-                                }}
-                                className="min-h-[38px] px-2.5 rounded-lg bg-white border border-rose-200 text-rose-900 text-[11px] font-bold whitespace-nowrap shrink-0"
-                              >
-                                Chat
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => {
-                                onClearMissedCallsForPeer?.(mc.peerUserId);
-                                onStartCall(
-                                  mc.callType,
-                                  'private',
-                                  mc.threadId || mc.peerUserId,
-                                  mc.peerUserId,
-                                  mc.peerName,
-                                  peer?.avatarKey || 'avatar-parent'
-                                );
-                              }}
-                              className="min-h-[38px] px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap shrink-0"
-                            >
-                              {mc.callType === 'video' ? (
-                                <Video className="w-3.5 h-3.5" />
-                              ) : (
-                                <Phone className="w-3.5 h-3.5" />
-                              )}
-                              <span>Call Back</span>
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-
-                    {offlineCatchUpSummary.messageItems.map((item) => (
-                      <button
-                        key={item.threadId}
-                        type="button"
-                        onClick={() => {
-                          setSubTab('private');
-                          setActiveChatId(item.threadId);
-                        }}
-                        className="w-full min-h-[44px] p-2.5 rounded-xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 flex items-center justify-between gap-2 text-left transition-colors"
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <MessageCircle className="w-4 h-4 text-[#0E1F3D] shrink-0" />
-                          <div className="min-w-0">
-                            <p className="text-xs font-bold text-[#0E1F3D] truncate">
-                              {item.peerName}
-                            </p>
-                            <p className="text-[11px] text-slate-600 truncate">{item.preview}</p>
-                          </div>
-                        </div>
-                        <span className="min-w-[22px] h-5 px-1.5 rounded-full bg-emerald-600 text-white text-[11px] font-mono-tabular font-bold flex items-center justify-center shrink-0">
-                          {item.unreadCount}
-                        </span>
-                      </button>
-                    ))}
-
-                    {offlineCatchUpSummary.totalFollowedPosts > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onDismissOfflineCatchUp?.();
-                          onOpenUpdates?.();
-                        }}
-                        className="w-full min-h-[44px] p-2.5 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-white flex items-center justify-between gap-2 text-left transition-colors"
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <Megaphone className="w-4 h-4 text-[#D4AF37] shrink-0" />
-                          <div className="min-w-0">
-                            <p className="text-xs font-bold truncate">
-                              {offlineCatchUpSummary.totalFollowedPosts} New{' '}
-                              {offlineCatchUpSummary.totalFollowedPosts === 1 ? 'Post' : 'Posts'}{' '}
-                              from Followed Pages
-                            </p>
-                            {offlineCatchUpSummary.pageItems[0] && (
-                              <p className="text-[11px] text-slate-300 truncate">
-                                {offlineCatchUpSummary.pageItems[0].organizationName}:{' '}
-                                {offlineCatchUpSummary.pageItems[0].title}
-                              </p>
-                            )}
-                          </div>
-                        </div>
-                        <span className="px-2 py-1 rounded-lg bg-[#D4AF37] text-[#0E1F3D] text-[11px] font-bold whitespace-nowrap shrink-0">
-                          View Updates
-                        </span>
-                      </button>
-                    )}
-                  </div>
-                </section>
-              )}
-
-            {/* Top Quick Controls + Private Chats / Community Groups Toggle */}
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex-1 min-w-[220px] grid grid-cols-2 gap-1.5 p-1 bg-white border border-slate-200 rounded-2xl">
-                <button
-                  type="button"
-                  onClick={() => setSubTab('private')}
-                  className={`min-h-[44px] px-2.5 rounded-xl text-xs sm:text-sm font-bold transition-colors flex items-center justify-center gap-1.5 truncate ${
-                    subTab === 'private' ? 'bg-[#0E1F3D] text-white' : 'text-[#0E1F3D]'
-                  }`}
-                >
-                  <span className="truncate">{t.privateChats} ({visibleChats.length})</span>
-                  {totalUnreadMessages > 0 && (
-                    <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#D4AF37] text-[#0E1F3D] text-[10px] font-mono-tabular font-bold flex items-center justify-center shrink-0">
-                      {totalUnreadMessages}
-                    </span>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSubTab('groups')}
-                  className={`min-h-[44px] px-2.5 rounded-xl text-xs sm:text-sm font-bold transition-colors truncate ${
-                    subTab === 'groups' ? 'bg-[#0E1F3D] text-white' : 'text-[#0E1F3D]'
-                  }`}
-                >
-                  {t.communityGroups} ({visibleGroups.length})
-                </button>
-              </div>
-
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={onToggleHideOnline}
-                  className={`min-h-[44px] px-3 rounded-xl border text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
-                    currentUser.hideOnlineStatus
-                      ? 'bg-[#0E1F3D]/10 border-[#0E1F3D] text-[#0E1F3D]'
-                      : 'bg-white border-slate-200 text-slate-700'
-                  }`}
-                >
-                  {currentUser.hideOnlineStatus ? t.onlineHidden : t.hideOnline}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setBlockedModalOpen(true)}
-                  className="min-h-[44px] px-3 rounded-xl bg-white border border-rose-200 text-rose-700 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                >
-                  <Ban className="w-3.5 h-3.5" />
-                  <span>{t.blockedUsers} ({currentUser.blockedUserIds.length})</span>
-                </button>
-              </div>
-            </div>
-
-            {/* Incoming Contact Requests */}
-            {pendingIncomingRequests.length > 0 && (
-              <section className="bg-white rounded-2xl border border-[#D4AF37] p-4 space-y-3 shadow-sm">
-                <h2 className="font-sans text-xs font-bold uppercase tracking-wider text-[#0E1F3D]">
-                  Contact Requests ({pendingIncomingRequests.length})
-                </h2>
-                {pendingIncomingRequests.map((req) => {
-                  const sender = getUser(req.fromUserId);
-                  if (!sender) return null;
-                  return (
-                    <div
-                      key={req.id}
-                      className="p-3 rounded-xl bg-[#F8FAFC] border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                    >
-                      <div className="flex items-start gap-2.5">
-                        <UserAvatar avatarKey={sender.avatarKey} name={sender.name} size="sm" />
-                        <div>
-                          <p className="text-sm font-bold text-[#0E1F3D]">{sender.name}</p>
-                          <p className="text-xs text-slate-600">{req.message}</p>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => onRespondContactRequest(req.id, 'accepted')}
-                          className="min-h-[40px] px-3 rounded-lg bg-[#0E1F3D] text-white text-xs font-bold flex items-center gap-1"
-                        >
-                          <Check className="w-3.5 h-3.5 text-[#D4AF37]" /> {t.accept}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onRespondContactRequest(req.id, 'declined')}
-                          className="min-h-[40px] px-3 rounded-lg bg-white border border-slate-200 text-slate-700 text-xs font-bold"
-                        >
-                          {t.decline}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onRespondContactRequest(req.id, 'blocked')}
-                          className="min-h-[40px] px-3 rounded-lg bg-rose-50 text-rose-700 text-xs font-bold"
-                        >
-                          {t.block}
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </section>
-            )}
-
-            {subTab === 'private' ? (
-              <div className="space-y-4">
-                {/* Active Chats Section */}
-                {filteredVisibleChats.length === 0 ? (
-                  <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center space-y-3 shadow-sm">
-                    <MessageCircle className="w-8 h-8 text-[#D4AF37] mx-auto" />
-                    <p className="font-bold text-[#0E1F3D]">
-                      {normalizedChatSearch
-                        ? `No existing chats matching "${chatListSearch.trim()}"`
-                        : 'No conversations yet — tap New Chat to message a friend or classmate'}
-                    </p>
-                    <p className="text-xs text-slate-600 max-w-md mx-auto">
-                      {normalizedChatSearch
-                        ? 'Search all registered SchoolStage members by Name & Surname or +27 phone number to start a new conversation right away.'
-                        : 'Start chatting with synced phone contacts, classmates from your school & graduation year, or search any registered member.'}
-                    </p>
-                    <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => openNewChatFinder(chatListSearch, 'search')}
-                        className="min-h-[44px] px-4 rounded-xl bg-[#0E1F3D] text-white text-xs font-bold inline-flex items-center gap-1.5"
-                      >
-                        <Plus className="w-4 h-4 text-[#D4AF37]" />
-                        <span>
-                          {normalizedChatSearch
-                            ? `Find "${chatListSearch.trim()}" on SchoolStage`
-                            : 'New Chat / Add Friend'}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openNewChatFinder('', 'contacts')}
-                        className="min-h-[44px] px-3.5 rounded-xl bg-[#F8FAFC] border border-slate-200 text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5"
-                      >
-                        <Contact className="w-3.5 h-3.5 text-[#D4AF37]" />
-                        <span>Phone Contacts</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleShareInviteGroups}
-                        className="min-h-[44px] px-3.5 rounded-xl bg-[#D4AF37] text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5"
-                      >
-                        <Share2 className="w-3.5 h-3.5" />
-                        <span>Invite Friends</span>
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <section className="space-y-2">
-                    <div className="flex items-center justify-between gap-2 px-1">
-                      <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                        {normalizedChatSearch
-                          ? `Matching Conversations (${filteredVisibleChats.length})`
-                          : `Chats (${filteredVisibleChats.length})`}
-                      </h2>
-                      {normalizedChatSearch && (
-                        <button
-                          type="button"
-                          onClick={() => openNewChatFinder(chatListSearch, 'search')}
-                          className="text-xs font-bold text-[#0E1F3D] underline"
-                        >
-                          Search new people for &ldquo;{chatListSearch.trim()}&rdquo;
-                        </button>
-                      )}
-                    </div>
-                    {filteredVisibleChats.map((chat) => {
-                      const otherId = chat.participantIds.find((id) => id !== currentUser.id) || '';
-                      const other: UserProfile = getUser(otherId) || {
-                        id: otherId,
-                        name:
-                          chat.messages.find((m) => m.senderId !== currentUser.id)?.senderName ||
-                          'SchoolStage Member',
-                        role: 'Public / Parent / Elder',
-                        phone: '',
-                        avatarKey:
-                          chat.messages.find((m) => m.senderId !== currentUser.id)?.senderAvatarKey ||
-                          'avatar-parent',
-                        isOnline: false,
-                        lastSeen: 'Last seen recently',
-                        hideOnlineStatus: false,
-                        followedSchoolIds: [],
-                        followedPartnerIds: [],
-                        acceptedContactIds: [],
-                        blockedUserIds: [],
-                        inviteCode: '',
-                      };
-                      const clearedCutoff = chat.clearedAtByUserId?.[currentUser.id] ?? 0;
-                      const visibleThreadMessages = chat.messages.filter((m) => {
-                        if (m.deletedForUserIds?.includes(currentUser.id)) return false;
-                        if (
-                          clearedCutoff > 0 &&
-                          typeof m.createdAtMs === 'number' &&
-                          m.createdAtMs <= clearedCutoff
-                        ) {
-                          return false;
-                        }
-                        return true;
-                      });
-                      const lastMsg = visibleThreadMessages[visibleThreadMessages.length - 1];
-                      const online = isUserVisiblyOnline(other);
-                      const unread = chat.unreadCount || 0;
-                      const peerMissedCalls = missedCalls.filter((mc) => mc.peerUserId === other.id);
-                      const peerMissedCall = peerMissedCalls[0];
-                      const peerActivity = getPartnerActivityStatus(chat, other.id);
-
-                      return (
-                        <div
-                          key={chat.id}
-                          className={`bg-white rounded-2xl border p-3.5 flex items-center justify-between gap-3 transition-colors ${
-                            peerMissedCall
-                              ? 'border-rose-300 bg-rose-50/40'
-                              : unread > 0
-                              ? 'border-[#D4AF37] bg-[#FFFDF7]'
-                              : 'border-slate-200 hover:border-[#0E1F3D]/40'
-                          }`}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (peerMissedCall) {
-                                setActiveThreadMissedBanner(peerMissedCall);
-                              }
-                              onClearMissedCallsForPeer?.(other.id);
-                              setActiveChatId(chat.id);
-                            }}
-                            className="flex-1 flex items-center gap-3 text-left min-w-0"
-                          >
-                            <div className="relative shrink-0">
-                              <UserAvatar avatarKey={other.avatarKey} name={other.name} size="md" />
-                              {online && (
-                                <span
-                                  className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-500 border-2 border-white"
-                                  title="Online"
-                                />
-                              )}
-                            </div>
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center justify-between gap-2">
-                                <div className="flex items-center gap-1.5 min-w-0">
-                                  <p className="font-bold text-sm text-[#0E1F3D] truncate">{other.name}</p>
-                                  {online ? (
-                                    <span className="text-[10px] font-bold text-emerald-700 shrink-0">
-                                      · Online
-                                    </span>
-                                  ) : (
-                                    <span className="text-[10px] text-slate-400 truncate hidden sm:inline">
-                                      · {other.lastSeen || 'Last seen recently'}
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="flex items-center gap-1.5 shrink-0">
-                                  <span className="text-[11px] font-mono-tabular text-slate-400">
-                                    {peerMissedCall?.timestamp ||
-                                      lastMsg?.timestamp ||
-                                      chat.lastMessageAt ||
-                                      ''}
-                                  </span>
-                                  {peerMissedCalls.length > 0 && (
-                                    <span
-                                      aria-label={`${peerMissedCalls.length} missed calls`}
-                                      className="min-w-[22px] h-5 px-1.5 rounded-full bg-rose-600 text-white text-[10px] font-mono-tabular font-bold inline-flex items-center justify-center gap-0.5"
-                                    >
-                                      <PhoneMissed className="w-3 h-3" />
-                                      <span>{peerMissedCalls.length}</span>
-                                    </span>
-                                  )}
-                                  {unread > 0 && (
-                                    <span
-                                      aria-label={`${unread} unread messages`}
-                                      className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#D4AF37] text-[#0E1F3D] text-[11px] font-mono-tabular font-bold flex items-center justify-center"
-                                    >
-                                      {unread}
-                                    </span>
-                                  )}
-                                </div>
-                              </div>
-                              {peerActivity === 'typing' ? (
-                                <p className="text-xs font-bold text-emerald-600 mt-0.5 truncate">
-                                  typing...
-                                </p>
-                              ) : peerActivity === 'recording' ? (
-                                <p className="text-xs font-bold text-emerald-600 mt-0.5 flex items-center gap-1 truncate">
-                                  <Mic className="w-3.5 h-3.5 shrink-0" />
-                                  <span>recording audio...</span>
-                                </p>
-                              ) : peerMissedCall ? (
-                                <p className="text-xs font-bold text-rose-700 mt-0.5 flex items-center gap-1.5 truncate">
-                                  <PhoneMissed className="w-3.5 h-3.5 shrink-0" />
-                                  <span>
-                                    {peerMissedCall.callType === 'video'
-                                      ? 'Missed Video Call'
-                                      : 'Missed Voice Call'}{' '}
-                                    · {peerMissedCall.timestamp}
-                                  </span>
-                                </p>
-                              ) : (
-                                <p
-                                  className={`text-xs truncate mt-0.5 flex items-center gap-1 ${
-                                    unread > 0 ? 'font-bold text-[#0E1F3D]' : 'text-slate-600'
-                                  }`}
-                                >
-                                  {lastMsg &&
-                                    !lastMsg.deletedForEveryone &&
-                                    lastMsg.senderId === currentUser.id &&
-                                    renderMessageTicks(lastMsg, other.id, false)}
-                                  <span
-                                    className={`truncate ${
-                                      lastMsg?.deletedForEveryone ? 'italic text-slate-400' : ''
-                                    }`}
-                                  >
-                                    {lastMsg?.deletedForEveryone
-                                      ? 'This message was deleted'
-                                      : lastMsg?.kind === 'location'
-                                      ? `Shared Location: ${lastMsg.location?.placeName}`
-                                      : lastMsg?.kind === 'voice'
-                                      ? `${t.audioMessage} (0:${String(lastMsg.voiceNote?.durationSec || 5).padStart(2, '0')})`
-                                      : lastMsg?.kind === 'audio'
-                                      ? `Music: ${lastMsg.fileName || 'Audio track'}`
-                                      : lastMsg?.kind === 'image'
-                                      ? `Photo${lastMsg.mediaCaption ? `: ${lastMsg.mediaCaption}` : ''}`
-                                      : lastMsg?.kind === 'video'
-                                      ? `Video${lastMsg.mediaCaption ? `: ${lastMsg.mediaCaption}` : ''}`
-                                      : lastMsg?.text ||
-                                        (clearedCutoff > 0
-                                          ? 'Chat cleared — tap to send a message'
-                                          : chat.lastMessageText || 'Tap to open safe chat')}
-                                  </span>
-                                </p>
-                              )}
-                              {!online && (
-                                <p className="text-[10px] text-slate-400 mt-0.5 sm:hidden truncate">
-                                  {other.lastSeen || 'Last seen recently'}
-                                </p>
-                              )}
-                            </div>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onBlockUser(other.id)}
-                            className="min-h-[40px] px-2.5 rounded-xl text-xs font-bold text-rose-700 hover:bg-rose-50 shrink-0"
-                          >
-                            Block
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </section>
                 )}
 
-                {/* Automatic Contacts on SchoolStage Directly on Chats Screen */}
-                {friendsOnSchoolStage.length > 0 && (
-                  <section className="bg-white rounded-2xl border border-emerald-300 p-4 space-y-2.5 shadow-sm">
-                    <div className="flex items-center justify-between gap-2">
-                      <h2 className="font-display text-sm sm:text-base font-bold text-[#0E1F3D] flex items-center gap-1.5">
-                        <Contact className="w-4 h-4 text-emerald-600" />
-                        <span>Contacts on SchoolStage ({friendsOnSchoolStage.length})</span>
-                      </h2>
-                      <button
-                        type="button"
-                        onClick={() => onOpenSection?.('contacts')}
-                        className="text-xs font-bold text-[#0E1F3D] underline"
-                      >
-                        Manage
-                      </button>
-                    </div>
-                    <div className="space-y-2">
-                      {friendsOnSchoolStage.slice(0, 6).map((match) => (
-                        <div
-                          key={match.user.id}
-                          className="p-2.5 rounded-xl bg-[#F8FAFC] border border-slate-200 flex items-center justify-between gap-2"
-                        >
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <UserAvatar
-                              avatarKey={match.user.avatarKey}
-                              name={match.user.name}
-                              size="sm"
-                            />
-                            <div className="min-w-0">
-                              <p className="text-xs sm:text-sm font-bold text-[#0E1F3D] truncate">
-                                {match.user.name}
-                              </p>
-                              <p className="text-[11px] text-slate-600 truncate">
-                                {match.user.schoolName || match.contactName}
-                              </p>
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => onConnectDiscoveryUser(match.user, true)}
-                            className="min-h-[36px] px-3 rounded-xl bg-[#0E1F3D] text-white text-xs font-bold inline-flex items-center gap-1 shrink-0"
-                          >
-                            <MessageCircle className="w-3.5 h-3.5 text-[#D4AF37]" />
-                            <span>Chat</span>
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  </section>
-                )}
-
-                {/* Automatic Registered Members Directory Directly on Chats Screen */}
-                <section className="bg-white rounded-2xl border border-[#D4AF37]/70 p-4 space-y-3 shadow-sm">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <h2 className="font-display text-base sm:text-lg font-bold text-[#0E1F3D]">
-                        Registered Members on SchoolStage ({registeredMembers.length})
-                      </h2>
-                      <p className="text-xs text-slate-600">
-                        Tap any member below to open a 1-on-1 chat immediately.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleShareInviteGroups}
-                      className="min-h-[36px] px-3 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5 shrink-0"
-                    >
-                      <Share2 className="w-3.5 h-3.5" />
-                      <span>Invite</span>
-                    </button>
-                  </div>
-
-                  {registeredMembers.length === 0 ? (
-                    <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-4 text-center space-y-2">
-                      <p className="text-xs text-slate-600">
-                        No other members have registered yet. Share your SchoolStage invite link so friends and classmates appear here automatically.
-                      </p>
-                      <button
-                        type="button"
-                        onClick={handleCopyInviteLink}
-                        className="min-h-[36px] px-3.5 rounded-lg bg-[#0E1F3D] text-white text-xs font-bold inline-flex items-center gap-1.5"
-                      >
-                        <Copy className="w-3.5 h-3.5 text-[#D4AF37]" />
-                        <span>{copiedInviteLink ? 'Invite Link Copied!' : 'Copy Invite Link'}</span>
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="space-y-2">
-                      {registeredMembers.map((member) => {
-                        const restricted = isPopiaBlockedDiscovery(member);
-                        const online = member.isOnline && !currentUser.hideOnlineStatus;
-                        return (
-                          <div
-                            key={member.id}
-                            className="p-3 rounded-xl bg-[#F8FAFC] border border-slate-200 hover:border-[#0E1F3D]/40 transition-colors flex items-center justify-between gap-2.5"
-                          >
-                            <button
-                              type="button"
-                              disabled={restricted}
-                              onClick={() => onConnectDiscoveryUser(member, true)}
-                              className="flex-1 flex items-center gap-2.5 text-left min-w-0 disabled:cursor-default"
-                            >
-                              <div className="relative shrink-0">
-                                <UserAvatar avatarKey={member.avatarKey} name={member.name} size="sm" />
-                                {online && (
-                                  <span
-                                    className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-500 border-2 border-white"
-                                    title="Online"
-                                  />
-                                )}
-                              </div>
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-1.5">
-                                  <p className="text-sm font-bold text-[#0E1F3D] truncate">{member.name}</p>
-                                  <span
-                                    className={`text-[10px] font-semibold shrink-0 ${
-                                      online ? 'text-emerald-700' : 'text-slate-400'
-                                    }`}
-                                  >
-                                    · {online ? 'Online' : member.lastSeen || 'Last seen recently'}
-                                  </span>
-                                </div>
-                                <p className="text-xs text-slate-600 truncate flex items-center gap-1 mt-0.5">
-                                  <GraduationCap className="w-3.5 h-3.5 text-[#D4AF37] shrink-0" />
-                                  <span className="font-semibold text-[#0E1F3D] truncate">
-                                    {member.schoolName || formatRoleLabel(member.role)}
-                                  </span>
-                                </p>
-                              </div>
-                            </button>
-
-                            {restricted ? (
-                              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-800 shrink-0">
-                                <Lock className="w-3 h-3" /> POPIA Protected
-                              </span>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => onConnectDiscoveryUser(member, true)}
-                                className="min-h-[38px] px-3.5 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold shrink-0 flex items-center gap-1.5"
-                              >
-                                <MessageCircle className="w-3.5 h-3.5 text-[#D4AF37]" />
-                                <span>Message</span>
-                              </button>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </section>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-xs font-bold text-slate-600">
-                    Real-Time Community &amp; School Groups ({visibleGroups.length})
+                {searchingChatsBarFriends || loadingDirectUsers ? (
+                  <p className="px-4 py-5 text-xs text-slate-500 text-center">
+                    Searching for &ldquo;{chatListSearch.trim()}&rdquo;…
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => setCreateGroupOpen(true)}
-                    className="min-h-[40px] px-3.5 rounded-xl bg-[#0E1F3D] text-white text-xs font-bold inline-flex items-center gap-1.5"
-                  >
-                    <Users className="w-3.5 h-3.5 text-[#D4AF37]" />
-                    <span>Create Group</span>
-                  </button>
-                </div>
-                {filteredVisibleGroups.length === 0 ? (
-                  <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-3">
-                    <Users className="w-8 h-8 text-[#D4AF37] mx-auto" />
-                    <p className="font-bold text-[#0E1F3D]">
-                      {normalizedChatSearch
-                        ? `No groups matching "${chatListSearch.trim()}"`
-                        : 'No community groups yet'}
-                    </p>
-                    <p className="text-xs text-slate-600 max-w-md mx-auto">
-                      Create a group with connected friends or classmates to chat together in real time.
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => setCreateGroupOpen(true)}
-                      className="min-h-[44px] px-4 rounded-xl bg-[#0E1F3D] text-white text-xs font-bold inline-flex items-center gap-1.5"
-                    >
-                      <Users className="w-4 h-4 text-[#D4AF37]" />
-                      <span>Create First Group</span>
-                    </button>
-                  </div>
-                ) : (
-                  filteredVisibleGroups.map((group) => {
-                    const lastMsg = group.messages[group.messages.length - 1];
-                    return (
-                      <button
-                        key={group.id}
-                        type="button"
-                        onClick={() => setActiveGroupId(group.id)}
-                        className="w-full text-left bg-white rounded-2xl border border-slate-200 p-4 hover:border-[#0E1F3D]/40 transition-colors space-y-2"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div>
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <h3 className="font-bold text-sm text-[#0E1F3D]">{group.name}</h3>
-                              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#D4AF37]/25 text-[#0E1F3D]">
-                                Group Admin: {group.adminName.split(' ').slice(-1)[0]}
-                              </span>
-                            </div>
-                            <p className="text-xs text-slate-600 mt-0.5">{group.description}</p>
-                          </div>
-                          <span className="text-[11px] font-mono-tabular text-slate-500 shrink-0">
-                            {group.memberIds.length} members
-                          </span>
-                        </div>
-                        {lastMsg && (
-                          <p className="text-xs text-slate-500 truncate pt-1 border-t border-slate-100">
-                            <strong>{lastMsg.senderName}:</strong>{' '}
-                            {lastMsg.kind === 'location'
-                              ? `Pinned ${lastMsg.location?.placeName}`
-                              : lastMsg.kind === 'voice'
-                              ? `Sent an ${t.audioMessage.toLowerCase()}`
-                              : lastMsg.kind === 'audio'
-                              ? `Shared music: ${lastMsg.fileName || 'Audio track'}`
-                              : lastMsg.kind === 'image'
-                              ? 'Sent a photo'
-                              : lastMsg.kind === 'video'
-                              ? 'Sent a video'
-                              : lastMsg.text}
-                          </p>
-                        )}
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-            )}
-          </>
-        )}
-
-        {sectionMode !== 'chats' && (
-          <div className="bg-white rounded-2xl border border-slate-200 p-1.5 grid grid-cols-3 gap-1.5 shadow-sm">
-            <button
-              type="button"
-              onClick={() => setPeopleSubTab('search')}
-              className={`min-h-[44px] px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
-                peopleSubTab === 'search'
-                  ? 'bg-[#0E1F3D] text-white'
-                  : 'text-[#0E1F3D] hover:bg-slate-50'
-              }`}
-            >
-              <Search className="w-4 h-4 text-[#D4AF37] shrink-0" />
-              <span className="truncate">Name &amp; +27</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setPeopleSubTab('contacts')}
-              className={`min-h-[44px] px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
-                peopleSubTab === 'contacts'
-                  ? 'bg-[#0E1F3D] text-white'
-                  : 'text-[#0E1F3D] hover:bg-slate-50'
-              }`}
-            >
-              <Contact className="w-4 h-4 text-[#D4AF37] shrink-0" />
-              <span className="truncate">Contacts ({friendsOnSchoolStage.length})</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setPeopleSubTab('same-school')}
-              className={`min-h-[44px] px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
-                peopleSubTab === 'same-school'
-                  ? 'bg-[#0E1F3D] text-white'
-                  : 'text-[#0E1F3D] hover:bg-slate-50'
-              }`}
-            >
-              <Users className="w-4 h-4 text-[#D4AF37] shrink-0" />
-              <span className="truncate">Suggested ({visibleSuggestedFriends.length})</span>
-            </button>
-          </div>
-        )}
-
-        {sectionMode !== 'chats' && peopleSubTab === 'search' && (
-          <div className="space-y-4">
-            {/* Find Friends: 2-Option Search (Name & Surname OR Phone Number) */}
-            <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="font-display text-base sm:text-lg font-bold text-[#0E1F3D]">
-                    Find Friends
-                  </h2>
-                  <p className="text-xs text-slate-600">
-                    Search registered SchoolStage members by Name &amp; Surname or Phone Number.
+                ) : chatsBarFriendMatches.length === 0 ? (
+                  <p className="px-4 py-6 text-xs text-slate-500 text-center">
+                    No SchoolStage members found matching &ldquo;{chatListSearch.trim()}&rdquo;.
                   </p>
-                </div>
-
-                <div className="inline-flex p-0.5 rounded-xl bg-[#F8FAFC] border border-slate-200">
-                  <button
-                    type="button"
-                    onClick={() => setSearchMode('name')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
-                      searchMode === 'name'
-                        ? 'bg-[#0E1F3D] text-[#D4AF37]'
-                        : 'text-slate-600 hover:text-[#0E1F3D]'
-                    }`}
-                  >
-                    1. Name &amp; Surname
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSearchMode('phone')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
-                      searchMode === 'phone'
-                        ? 'bg-[#0E1F3D] text-[#D4AF37]'
-                        : 'text-slate-600 hover:text-[#0E1F3D]'
-                    }`}
-                  >
-                    2. Phone Number
-                  </button>
-                </div>
-              </div>
-
-              <div className="flex flex-col sm:flex-row sm:items-start gap-2">
-                {searchMode === 'phone' ? (
-                  <div className="flex-1 min-w-0">
-                    <StrictPhoneInput
-                      id="find-friends-phone"
-                      countryCode={searchCountryCode}
-                      onCountryCodeChange={setSearchCountryCode}
-                      localDigits={searchPhoneDigits}
-                      onLocalDigitsChange={(digits, liveErr) => {
-                        setSearchPhoneDigits(digits);
-                        setSearchPhoneError(liveErr);
-                      }}
-                      error={searchPhoneError}
-                      allowClear
-                      compact
-                      ariaLabel="Search Friends by Phone Number (9 digits without leading 0)"
-                    />
-                  </div>
                 ) : (
-                  <div className="relative flex-1 min-w-0">
-                    <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="search"
-                      value={userSearchQuery}
-                      onChange={(e) => setUserSearchQuery(e.target.value)}
-                      placeholder="Search by First Name, Surname or School…"
-                      aria-label="Search Friends by Name and Surname"
-                      className="w-full min-h-[46px] pl-10 pr-10 rounded-xl bg-[#F8FAFC] border border-slate-200 focus:border-[#0E1F3D] focus:bg-white focus:outline-none text-sm font-medium text-[#0E1F3D]"
-                    />
-                    {userSearchQuery && (
-                      <button
-                        type="button"
-                        onClick={() => setUserSearchQuery('')}
-                        className="absolute right-2 top-1/2 -translate-y-1/2 min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-slate-400 hover:text-[#0E1F3D]"
-                        aria-label="Clear search"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={4}
-                  value={searchYearFilter}
-                  onChange={(e) =>
-                    setSearchYearFilter(e.target.value.replace(/\D/g, '').slice(0, 4))
-                  }
-                  placeholder="Year (e.g. 2015)"
-                  aria-label="Optional Class or Graduation Year"
-                  className="w-full sm:w-32 min-h-[46px] px-3 rounded-xl bg-[#F8FAFC] border border-slate-200 focus:border-[#0E1F3D] focus:bg-white focus:outline-none text-sm font-mono-tabular font-bold text-[#0E1F3D] shrink-0"
-                />
-
-                <button
-                  type="button"
-                  onClick={handleShareInviteGroups}
-                  className="min-h-[44px] px-4 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-colors shrink-0"
-                  title={INVITE_SHARE_MESSAGE}
-                >
-                  <Share2 className="w-4 h-4" />
-                  <span>Invite Friends</span>
-                </button>
-              </div>
-
-              {searchMode === 'name' && recentSearches.length > 0 && !userSearchQuery.trim() && (
-                <div className="flex items-center gap-2 flex-wrap pt-1">
-                  <span className="text-[11px] font-bold text-slate-500">Recent searches:</span>
-                  {recentSearches.slice(0, 5).map((term) => (
-                    <button
-                      key={term}
-                      type="button"
-                      onClick={() => setUserSearchQuery(term)}
-                      className="min-h-[34px] px-2.5 rounded-lg bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 text-xs font-semibold text-[#0E1F3D] whitespace-nowrap transition-colors"
-                    >
-                      {term}
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      clearRecentFriendSearches(currentUser.id);
-                      setRecentSearches([]);
-                    }}
-                    className="text-[11px] font-bold text-slate-500 hover:text-[#0E1F3D] underline ml-auto"
-                  >
-                    Clear
-                  </button>
-                </div>
-              )}
-            </section>
-
-            {/* Facebook-Style People You May Know (Shown prominently when not actively filtering by search) */}
-            {!effectiveSearchQuery && !cleanYearFilter && visibleSuggestedFriends.length > 0 && (
-              <section className="bg-white rounded-2xl border border-[#D4AF37]/80 p-4 sm:p-5 space-y-3.5 shadow-sm">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h3 className="font-display text-base font-bold text-[#0E1F3D] flex items-center gap-2">
-                      <Users className="w-4 h-4 text-[#D4AF37]" />
-                      <span>People You May Know ({visibleSuggestedFriends.length})</span>
-                    </h3>
-                    <p className="text-xs text-slate-600 mt-0.5">
-                      Same-School &amp; Same-Year classmates first, plus mutual friends, contacts,
-                      recent searches &amp; nearby community.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setPeopleSubTab('same-school')}
-                    className="min-h-[40px] px-3 rounded-xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 text-xs font-bold text-[#0E1F3D] whitespace-nowrap shrink-0"
-                  >
-                    See All ({visibleSuggestedFriends.length})
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                  {visibleSuggestedFriends.slice(0, 6).map((person) => (
-                    <SuggestedFriendCard
-                      key={person.id}
-                      person={person}
-                      hideOnlineStatus={currentUser.hideOnlineStatus}
-                      isPopiaRestricted={isPopiaBlockedDiscovery(person)}
-                      onAddOrMessage={(target) => onConnectDiscoveryUser(target, true)}
-                      onRemove={handleDismissSuggestedPerson}
-                    />
-                  ))}
-                </div>
-              </section>
-            )}
-
-            {/* Search Matches / Registered Members Results */}
-            <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3 shadow-sm">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="font-display text-sm sm:text-base font-bold text-[#0E1F3D]">
-                  {searchingUsers
-                    ? 'Searching registered SchoolStage members…'
-                    : effectiveSearchQuery || cleanYearFilter
-                    ? searchMode === 'phone'
-                      ? `Phone Number Matches (${displayedFindResults.length})`
-                      : `Name & Class Matches (${displayedFindResults.length})`
-                    : `People on SchoolStage (${displayedFindResults.length})`}
-                </h3>
-                <span className="text-[11px] text-slate-500">Name · School · Year</span>
-              </div>
-
-              {displayedFindResults.length === 0 && !searchingUsers ? (
-                <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-5 text-center space-y-2">
-                  <p className="text-xs font-semibold text-slate-600">
-                    {effectiveSearchQuery || cleanYearFilter
-                      ? `No registered member matched “${[effectiveSearchQuery, cleanYearFilter].filter(Boolean).join(' · ')}”.`
-                      : `No other members have registered yet. Share ${INVITE_URL} to invite friends!`}
-                  </p>
-                  <button
-                    type="button"
-                    onClick={handleShareInviteGroups}
-                    className="min-h-[38px] px-3.5 rounded-lg bg-[#D4AF37] text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5"
-                  >
-                    <Share2 className="w-3.5 h-3.5" />
-                    <span>Invite via WhatsApp / Share</span>
-                  </button>
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  {displayedFindResults.map((person) => {
+                  chatsBarFriendMatches.map((person) => {
                     const restricted = isPopiaBlockedDiscovery(person);
+                    const fullName = person.fullName || person.displayName || person.name;
                     return (
                       <div
                         key={person.id}
-                        className="p-3 rounded-2xl bg-[#F8FAFC] border border-slate-200 flex items-center justify-between gap-2.5"
+                        className="px-3.5 py-3 flex items-center justify-between gap-3 hover:bg-slate-50 transition-colors"
                       >
-                        <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="flex items-center gap-3 min-w-0">
                           <div className="relative shrink-0">
-                            <UserAvatar avatarKey={person.avatarKey} name={person.name} size="sm" />
+                            <UserAvatar
+                              avatarKey={person.photoUrl || person.avatarKey}
+                              name={fullName}
+                              size="md"
+                            />
                             {person.isOnline && !currentUser.hideOnlineStatus && (
                               <span
                                 className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-500 border-2 border-white"
@@ -4107,83 +4924,516 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                               />
                             )}
                           </div>
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <p className="text-sm font-bold text-[#0E1F3D] truncate">{person.name}</p>
-                              {person.graduationYear && (
-                                <span className="px-1.5 py-0.5 rounded bg-[#D4AF37]/20 text-[#0E1F3D] text-[10px] font-bold">
-                                  Class of {person.graduationYear}
-                                </span>
-                              )}
-                            </div>
-                            <p className="text-[11px] text-slate-600 truncate">
-                              <span className="font-semibold text-[#0E1F3D]">
-                                {person.schoolName || formatRoleLabel(person.role)}
-                              </span>
-                              {person.educationLevel ? ` · ${person.educationLevel}` : ''}
-                              {person.phone ? ` · ${person.phone}` : ` · @${person.username}`}
-                            </p>
-                            <p
-                              className={`text-[10px] font-semibold ${
-                                person.isOnline && !currentUser.hideOnlineStatus
-                                  ? 'text-emerald-700'
-                                  : 'text-slate-400'
-                              }`}
-                            >
-                              {person.isOnline && !currentUser.hideOnlineStatus
-                                ? 'Online'
-                                : person.lastSeen || 'Last seen recently'}
-                            </p>
-                          </div>
+                          <p className="text-sm font-bold text-[#0E1F3D] truncate">{fullName}</p>
                         </div>
 
                         {restricted ? (
                           <span className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-800 shrink-0">
-                            <Lock className="w-3 h-3" /> POPIA Protected
+                            <Lock className="w-3.5 h-3.5" />
+                            <span>Protected</span>
                           </span>
                         ) : (
                           <button
                             type="button"
-                            onClick={() => onConnectDiscoveryUser(person, true)}
-                            className="min-h-[38px] px-3.5 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold shrink-0 flex items-center gap-1.5"
+                            onClick={() => {
+                              setChatListSearch('');
+                              onConnectDiscoveryUser(person, true);
+                            }}
+                            className="min-h-[38px] px-4 rounded-full bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap"
                           >
-                            <MessageCircle className="w-3.5 h-3.5 text-[#D4AF37]" />
+                            <MessageCircle className="w-3.5 h-3.5 text-[#D4AF37] shrink-0" />
                             <span>Message</span>
                           </button>
                         )}
                       </div>
                     );
+                  })
+                )}
+              </section>
+            ) : (
+              <>
+                {/* Online Friends Strip (Strictly excluding the current user) */}
+                <section aria-label="Online Friends" className="bg-white rounded-2xl border border-slate-200 px-3.5 py-3 shadow-sm">
+                  <div className="flex items-center justify-between mb-2">
+                    <h2 className="text-[11px] font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                      <span>Online Friends ({onlineFriendsList.length})</span>
+                    </h2>
+                  </div>
+
+                  {onlineFriendsList.length === 0 ? (
+                    <p className="text-xs text-slate-400 py-1">No friends online right now.</p>
+                  ) : (
+                    <div className="flex items-start gap-3 overflow-x-auto pb-1">
+                      {onlineFriendsList.map((friend) => {
+                        const displayName = friend.fullName || friend.displayName || friend.name;
+                        const firstName = (friend.firstName || displayName.split(/\s+/)[0] || displayName).trim();
+                        return (
+                          <button
+                            key={friend.id}
+                            type="button"
+                            onClick={() => onConnectDiscoveryUser(friend, true)}
+                            className="flex flex-col items-center gap-1 w-16 shrink-0 group"
+                          >
+                            <div className="relative">
+                              <UserAvatar
+                                avatarKey={friend.photoUrl || friend.avatarKey}
+                                name={displayName}
+                                size="md"
+                              />
+                              <span
+                                className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-500 border-2 border-white"
+                                title="Online"
+                              />
+                            </div>
+                            <span className="text-[11px] font-semibold text-[#0E1F3D] truncate w-full text-center group-hover:underline">
+                              {firstName}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
+
+                {/* Clean Vertical List of Recent Conversations & All Accepted Friends */}
+                {(() => {
+                  const chattedPeerIds = new Set<string>();
+                  visibleChats.forEach((chat) => {
+                    const otherId = chat.participantIds.find((id) => id !== currentUser.id);
+                    if (otherId) chattedPeerIds.add(otherId);
+                  });
+                  const acceptedIdSet = new Set<string>(currentUser.acceptedContactIds || []);
+                  contactRequests.forEach((r) => {
+                    if (r.status !== 'accepted') return;
+                    if (r.fromUserId === currentUser.id && r.toUserId) {
+                      acceptedIdSet.add(r.toUserId);
+                    } else if (r.toUserId === currentUser.id && r.fromUserId) {
+                      acceptedIdSet.add(r.fromUserId);
+                    }
+                  });
+                  const friendsWithoutChat: UserProfile[] = [];
+                  acceptedIdSet.forEach((friendId) => {
+                    if (!friendId || isSelfUser(undefined, friendId)) return;
+                    if (currentUser.blockedUserIds.includes(friendId)) return;
+                    if (chattedPeerIds.has(friendId)) return;
+                    const profile = getUser(friendId);
+                    if (profile) {
+                      friendsWithoutChat.push(profile);
+                    }
+                  });
+                  friendsWithoutChat.sort((a, b) => {
+                    const aOn = isUserVisiblyOnline(a) ? 1 : 0;
+                    const bOn = isUserVisiblyOnline(b) ? 1 : 0;
+                    if (bOn !== aOn) return bOn - aOn;
+                    const aName = (a.fullName || a.name || '').toLowerCase();
+                    const bName = (b.fullName || b.name || '').toLowerCase();
+                    return aName.localeCompare(bName);
+                  });
+
+                  const totalEntries = visibleChats.length + friendsWithoutChat.length;
+                  if (totalEntries === 0) {
+                    return (
+                      <section className="bg-white rounded-2xl border border-slate-200 px-6 py-10 text-center space-y-3 shadow-sm">
+                        <MessageCircle className="w-9 h-9 text-[#D4AF37] mx-auto" />
+                        <p className="text-sm font-bold text-[#0E1F3D]">No chats yet</p>
+                        <p className="text-xs text-slate-500 max-w-xs mx-auto">
+                          Search by Name and Surname above or open Contacts to message a friend.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => onOpenSection?.('contacts')}
+                          className="min-h-[42px] px-5 rounded-full bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold inline-flex items-center gap-1.5"
+                        >
+                          <Contact className="w-4 h-4 text-[#D4AF37]" />
+                          <span>Open Contacts</span>
+                        </button>
+                      </section>
+                    );
+                  }
+
+                  return (
+                    <section
+                      aria-label="Recent conversations and accepted friends"
+                      className="bg-white rounded-2xl border border-slate-200 divide-y divide-slate-100 shadow-sm overflow-hidden"
+                    >
+                      {visibleChats.map((chat) => {
+                        const otherId = chat.participantIds.find((id) => id !== currentUser.id) || '';
+                        if (!otherId || isSelfUser(undefined, otherId)) return null;
+                        const other: UserProfile = getUser(otherId) || {
+                          id: otherId,
+                          name:
+                            chat.messages.find((m) => m.senderId !== currentUser.id)?.senderName ||
+                            'SchoolStage Member',
+                          role: 'Public / Parent / Elder',
+                          phone: '',
+                          avatarKey:
+                            chat.messages.find((m) => m.senderId !== currentUser.id)?.senderAvatarKey ||
+                            'avatar-parent',
+                          isOnline: false,
+                          lastSeen: 'Last seen recently',
+                          hideOnlineStatus: false,
+                          followedSchoolIds: [],
+                          followedPartnerIds: [],
+                          acceptedContactIds: [],
+                          blockedUserIds: [],
+                          inviteCode: '',
+                        };
+                        const clearedCutoff = chat.clearedAtByUserId?.[currentUser.id] ?? 0;
+                        const visibleThreadMessages = chat.messages.filter((m) => {
+                          if (m.deletedForUserIds?.includes(currentUser.id)) return false;
+                          if (
+                            clearedCutoff > 0 &&
+                            typeof m.createdAtMs === 'number' &&
+                            m.createdAtMs <= clearedCutoff
+                          ) {
+                            return false;
+                          }
+                          return true;
+                        });
+                        const lastMsg = visibleThreadMessages[visibleThreadMessages.length - 1];
+                        const online = isUserVisiblyOnline(other);
+                        const unread = chat.unreadCount || 0;
+                        const peerActivity = getPartnerActivityStatus(chat, other.id);
+                        const displayName = other.fullName || other.name;
+                        const timestamp = lastMsg?.timestamp || chat.lastMessageAt || '';
+
+                        return (
+                          <button
+                            key={chat.id}
+                            type="button"
+                            onClick={() => {
+                              onClearMissedCallsForPeer?.(other.id);
+                              setActiveChatId(chat.id);
+                            }}
+                            className="w-full px-3.5 py-3 flex items-center gap-3 text-left hover:bg-slate-50 active:bg-slate-100 transition-colors"
+                          >
+                            <div className="relative shrink-0">
+                              <UserAvatar avatarKey={other.avatarKey} name={displayName} size="md" />
+                              {online && (
+                                <span
+                                  className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-500 border-2 border-white"
+                                  title="Online"
+                                />
+                              )}
+                            </div>
+
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <p className="font-bold text-sm text-[#0E1F3D] truncate">
+                                  {displayName}
+                                </p>
+                                <span className="text-[11px] font-mono-tabular text-slate-400 shrink-0">
+                                  {timestamp}
+                                </span>
+                              </div>
+
+                              <div className="flex items-center justify-between gap-2 mt-0.5">
+                                {peerActivity === 'typing' ? (
+                                  <p className="text-xs font-bold text-emerald-600 truncate">
+                                    typing...
+                                  </p>
+                                ) : peerActivity === 'recording' ? (
+                                  <p className="text-xs font-bold text-emerald-600 flex items-center gap-1 truncate">
+                                    <Mic className="w-3.5 h-3.5 shrink-0" />
+                                    <span>recording audio...</span>
+                                  </p>
+                                ) : (
+                                  <p
+                                    className={`text-xs truncate flex items-center gap-1 min-w-0 ${
+                                      unread > 0 ? 'font-bold text-[#0E1F3D]' : 'text-slate-500'
+                                    }`}
+                                  >
+                                    {lastMsg &&
+                                      !lastMsg.deletedForEveryone &&
+                                      lastMsg.senderId === currentUser.id &&
+                                      renderMessageTicks(lastMsg, other.id, false)}
+                                    <span
+                                      className={`truncate ${
+                                        lastMsg?.deletedForEveryone ? 'italic text-slate-400' : ''
+                                      }`}
+                                    >
+                                      {lastMsg?.deletedForEveryone
+                                        ? 'This message was deleted'
+                                        : lastMsg?.kind === 'location'
+                                        ? `Location: ${lastMsg.location?.placeName}`
+                                        : lastMsg?.kind === 'voice'
+                                        ? '🎤 Voice note'
+                                        : lastMsg?.kind === 'audio'
+                                        ? `Audio: ${lastMsg.fileName || 'Track'}`
+                                        : lastMsg?.kind === 'image'
+                                        ? `Photo${lastMsg.mediaCaption ? `: ${lastMsg.mediaCaption}` : ''}`
+                                        : lastMsg?.kind === 'video'
+                                        ? `Video${lastMsg.mediaCaption ? `: ${lastMsg.mediaCaption}` : ''}`
+                                        : lastMsg?.text ||
+                                          (clearedCutoff > 0
+                                            ? 'Chat cleared'
+                                            : chat.lastMessageText || 'Tap to start chatting')}
+                                    </span>
+                                  </p>
+                                )}
+
+                                {unread > 0 && (
+                                  <span
+                                    aria-label={`${unread} unread messages`}
+                                    className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#D4AF37] text-[#0E1F3D] text-[11px] font-mono-tabular font-bold flex items-center justify-center shrink-0"
+                                  >
+                                    {unread}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+
+                      {friendsWithoutChat.map((friend) => {
+                        const displayName = friend.fullName || friend.name;
+                        const online = isUserVisiblyOnline(friend);
+                        const discoveryPayload: DiscoveryUser = {
+                          id: friend.id,
+                          name: friend.name,
+                          fullName: friend.fullName || friend.name,
+                          displayName: friend.fullName || friend.name,
+                          firstName: friend.firstName,
+                          surname: friend.surname,
+                          username: friend.username || '',
+                          accountKind: 'public',
+                          role: friend.role,
+                          schoolName: friend.schoolName,
+                          educationLevel: friend.educationLevel,
+                          graduationYear: friend.graduationYear,
+                          avatarKey: friend.avatarKey,
+                          isOnline: friend.isOnline,
+                          lastSeen: friend.lastSeen || 'Friend on SchoolStage',
+                          isUnder18: friend.isUnder18,
+                          phone: friend.phone,
+                        };
+                        return (
+                          <button
+                            key={`friend-row-${friend.id}`}
+                            type="button"
+                            onClick={() => {
+                              onClearMissedCallsForPeer?.(friend.id);
+                              onConnectDiscoveryUser(discoveryPayload, true);
+                            }}
+                            className="w-full px-3.5 py-3 flex items-center gap-3 text-left hover:bg-slate-50 active:bg-slate-100 transition-colors"
+                          >
+                            <div className="relative shrink-0">
+                              <UserAvatar
+                                avatarKey={friend.avatarKey}
+                                name={displayName}
+                                size="md"
+                              />
+                              <span
+                                className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-white ${
+                                  online ? 'bg-emerald-500' : 'bg-slate-300'
+                                }`}
+                                title={online ? 'Online' : 'Offline'}
+                              />
+                            </div>
+
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <p className="font-bold text-sm text-[#0E1F3D] truncate">
+                                  {displayName}
+                                </p>
+                                {friend.schoolName && (
+                                  <span className="text-[11px] font-medium text-slate-400 truncate max-w-[40%] shrink-0">
+                                    {friend.schoolName}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-xs text-[#1877F2] font-medium truncate mt-0.5">
+                                Tap to start chatting
+                              </p>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </section>
+                  );
+                })()}
+              </>
+            )}
+          </div>
+        )}
+
+        {sectionMode !== 'chats' && (() => {
+          const isSearchingNow = Boolean(effectiveSearchQuery);
+
+          const renderFriendActionButton = (person: DiscoveryUser, showMessageShortcut = true) => {
+            const restricted = isPopiaBlockedDiscovery(person);
+            if (restricted) {
+              return (
+                <span className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-800 shrink-0">
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>POPIA Protected</span>
+                </span>
+              );
+            }
+            const friend = isExistingFriend(person.id);
+            const sent = hasPendingOutgoingRequest(person.id);
+            const incoming = getIncomingPendingRequest(person.id);
+
+            return (
+              <div className="flex items-center gap-1.5 shrink-0">
+                {friend ? (
+                  <button
+                    type="button"
+                    onClick={() => onConnectDiscoveryUser(person, true)}
+                    className="min-h-[44px] px-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap hover:bg-emerald-100 transition-colors"
+                  >
+                    <UserCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+                    <span>Friends</span>
+                  </button>
+                ) : incoming ? (
+                  <button
+                    type="button"
+                    onClick={() => onRespondContactRequest(incoming.id, 'accepted')}
+                    className="min-h-[44px] px-3.5 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                  >
+                    <UserCheck className="w-4 h-4 shrink-0" />
+                    <span>Accept Friend</span>
+                  </button>
+                ) : sent ? (
+                  <button
+                    type="button"
+                    disabled
+                    className="min-h-[44px] px-3.5 rounded-xl bg-slate-100 border border-slate-200 text-slate-600 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-default"
+                  >
+                    <Clock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                    <span>Request Sent</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => onConnectDiscoveryUser(person, false)}
+                    className="min-h-[44px] px-4 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shadow-sm transition-colors"
+                  >
+                    <UserPlus className="w-4 h-4 shrink-0" />
+                    <span>Add Friend</span>
+                  </button>
+                )}
+
+                {showMessageShortcut && (
+                  <button
+                    type="button"
+                    onClick={() => onConnectDiscoveryUser(person, true)}
+                    className="min-h-[44px] px-3.5 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-200 text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                    aria-label={`Message ${person.name}`}
+                  >
+                    <MessageCircle className="w-4 h-4 text-[#0E1F3D] shrink-0" />
+                    <span>Message</span>
+                  </button>
+                )}
+              </div>
+            );
+          };
+
+          const searchPeopleSection = (
+            <section
+              ref={searchSectionRef}
+              id="friends-search-section"
+              className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3.5 shadow-sm"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-display text-base sm:text-lg font-bold text-[#0E1F3D]">
+                    {searchingUsers || loadingDirectUsers
+                      ? 'Searching SchoolStage Members…'
+                      : isSearchingNow
+                      ? `Global Search Results (${displayedFindResults.length})`
+                      : `${registeredMembers.length} registered members on SchoolStage`}
+                  </h2>
+                  <p className="text-xs text-slate-600">
+                    {isSearchingNow
+                      ? `Showing all registered SchoolStage users matching “${effectiveSearchQuery}” — across all schools, provinces, and countries.`
+                      : 'Browse everyone registered on SchoolStage or search above by Name and Surname.'}
+                  </p>
+                </div>
+              </div>
+
+              {usersPermissionError && (
+                <div
+                  role="alert"
+                  className="rounded-xl bg-red-50 border-2 border-red-400 text-red-800 px-4 py-3 text-xs sm:text-sm font-bold flex items-center gap-2.5 shadow-sm"
+                >
+                  <ShieldAlert className="w-5 h-5 text-red-600 shrink-0" />
+                  <span>{usersPermissionError}</span>
+                </div>
+              )}
+
+              {displayedFindResults.length === 0 && !searchingUsers && !loadingDirectUsers ? (
+                <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-5 text-center space-y-2.5">
+                  <p className="text-xs sm:text-sm font-semibold text-slate-700">
+                    {isSearchingNow
+                      ? `No registered member matched “${effectiveSearchQuery}”.`
+                      : `No other members have registered yet. Share ${INVITE_URL} to invite old friends!`}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleShareInviteGroups}
+                    className="min-h-[44px] px-4 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <Share2 className="w-4 h-4" />
+                    <span>Invite Friend via WhatsApp</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {displayedFindResults.map((person) => {
+                    const displayFullName = person.fullName || person.displayName || person.name;
+                    const subtitleText = getPersonSchoolAndYearLabel(person);
+                    return (
+                      <article
+                        key={person.id}
+                        className="p-3.5 rounded-2xl bg-white border border-slate-200 hover:border-slate-300 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="relative shrink-0">
+                            <UserAvatar
+                              avatarKey={person.photoUrl || person.avatarKey}
+                              name={displayFullName}
+                              size="md"
+                            />
+                            {person.isOnline && !currentUser.hideOnlineStatus && (
+                              <span
+                                className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-500 border-2 border-white"
+                                title="Online"
+                              />
+                            )}
+                          </div>
+                          <div className="min-w-0 space-y-0.5">
+                            <p className="text-sm sm:text-base font-bold text-[#0E1F3D] leading-snug truncate">
+                              {displayFullName}
+                            </p>
+                            <p className="text-xs text-slate-600 flex items-center gap-1 truncate">
+                              <GraduationCap className="w-3.5 h-3.5 text-[#1877F2] shrink-0" />
+                              <span className="truncate font-medium">{subtitleText}</span>
+                            </p>
+                          </div>
+                        </div>
+
+                        {renderFriendActionButton(person, true)}
+                      </article>
+                    );
                   })}
                 </div>
               )}
             </section>
-          </div>
-        )}
+          );
 
-        {sectionMode !== 'chats' && peopleSubTab === 'contacts' && (
-          <div className="space-y-4">
-            {/* Phone Contact Syncing ("Contacts on SchoolStage") */}
-            <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3.5 shadow-sm">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div>
-                  <h2 className="font-display text-base sm:text-lg font-bold text-[#0E1F3D]">
-                    My Contacts · Sync Phonebook
-                  </h2>
-                  <p className="text-xs text-slate-600 mt-0.5">
-                    Allow permission to match saved phone numbers against registered SchoolStage accounts and see your <strong>Contacts on SchoolStage</strong>.
-                  </p>
-                </div>
+          const phoneContactIdsSet = new Set<string>(friendsOnSchoolStage.map((m) => m.user.id));
+          const dedupedSameSchoolSuggestions = sameSchoolSuggestions.filter(
+            (s) => !phoneContactIdsSet.has(s.id)
+          );
+          const totalSuggestionsCount =
+            friendsOnSchoolStage.length + dedupedSameSchoolSuggestions.length;
 
-                <button
-                  type="button"
-                  onClick={handleShareInviteGroups}
-                  className="min-h-[44px] px-4 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold flex items-center justify-center gap-2 shrink-0"
-                >
-                  <Share2 className="w-4 h-4" />
-                  <span>Share Invite Link</span>
-                </button>
-              </div>
-
+          const friendSuggestionsFeedSection = (
+            <div className="space-y-4">
+              {/* Hidden file input for .vcf contacts */}
               <input
                 ref={vcfInputRef}
                 type="file"
@@ -4192,151 +5442,142 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                 className="hidden"
               />
 
-              {supportsContactPicker ? (
-                <div className="space-y-2.5">
-                  <button
-                    type="button"
-                    onClick={handleSyncPickContacts}
-                    disabled={syncingContacts}
-                    className="w-full min-h-[48px] px-4 rounded-2xl bg-[#0E1F3D] hover:bg-[#17305C] disabled:opacity-60 text-white font-bold text-sm flex items-center justify-center gap-2"
-                  >
-                    {syncingContacts ? (
-                      <RefreshCw className="w-4 h-4 text-[#D4AF37] animate-spin" />
-                    ) : (
-                      <Contact className="w-4 h-4 text-[#D4AF37]" />
-                    )}
-                    <span>
-                      {syncingContacts
-                        ? 'Matching Contacts Against SchoolStage…'
-                        : hasSyncedContacts
-                        ? 'Sync More Phone Contacts'
-                        : 'Sync Phone Contacts'}
-                    </span>
-                  </button>
-                </div>
-              ) : (
-                <div className="rounded-2xl bg-[#F8FAFC] border border-[#D4AF37]/60 p-4 space-y-3">
-                  <div className="flex items-start gap-2.5">
-                    <Smartphone className="w-5 h-5 text-[#0E1F3D] shrink-0 mt-0.5" />
-                    <div className="space-y-1">
-                      <p className="text-xs sm:text-sm font-bold text-[#0E1F3D]">
-                        Sync Phonebook (.vcf) or Share Invite Link
-                      </p>
-                      <p className="text-xs text-slate-600 leading-relaxed">
-                        On Android or Chrome Mobile, tap Sync Phone Contacts to grant contact access. In this desktop browser, you can import a phone contacts export (.vcf) or check any phone number below.
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => vcfInputRef.current?.click()}
-                      disabled={syncingContacts}
-                      className="min-h-[44px] px-3.5 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold flex items-center justify-center gap-1.5"
-                    >
-                      <Contact className="w-4 h-4 text-[#D4AF37]" />
-                      <span>Import Contacts (.vcf)</span>
-                    </button>
-                    <a
-                      href={buildWhatsAppInviteHref()}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="min-h-[44px] px-3.5 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold flex items-center justify-center gap-1.5"
-                    >
-                      <MessageCircle className="w-4 h-4 text-[#D4AF37]" />
-                      <span>Invite on WhatsApp</span>
-                    </a>
-                    <button
-                      type="button"
-                      onClick={handleCopyInviteLink}
-                      className="min-h-[44px] px-3.5 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold flex items-center justify-center gap-1.5"
-                    >
-                      <Copy className="w-4 h-4" />
-                      <span>{copiedInviteLink ? 'Copied!' : 'Copy Invite Link'}</span>
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* Check / Add Friend Number Form */}
-              <form
-                onSubmit={handleCheckManualContact}
-                className="pt-3 border-t border-slate-200 space-y-2.5"
+              {/* Unified Friend Suggestions Feed: Phone Contacts + Same School (Any Year) */}
+              <section
+                ref={contactsSectionRef}
+                id="friends-suggestions-section"
+                className="bg-white rounded-2xl border border-[#D4AF37] p-4 sm:p-5 space-y-4 shadow-sm"
               >
-                <p className="text-xs font-bold text-[#0E1F3D]">
-                  Check a Contact Number Against SchoolStage
-                </p>
-                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-start">
-                  <input
-                    type="text"
-                    value={manualContactName}
-                    onChange={(e) => setManualContactName(e.target.value)}
-                    placeholder="Friend Name (optional)"
-                    className="sm:col-span-4 min-h-[42px] px-3 rounded-2xl bg-[#F8FAFC] border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-xs font-medium text-[#0E1F3D]"
-                  />
-                  <div className="sm:col-span-5">
-                    <StrictPhoneInput
-                      id="manual-contact-phone"
-                      countryCode={manualCountryCode}
-                      onCountryCodeChange={setManualCountryCode}
-                      localDigits={manualContactDigits}
-                      onLocalDigitsChange={(digits, liveErr) => {
-                        setManualContactDigits(digits);
-                        setManualContactPhoneError(liveErr);
-                      }}
-                      error={manualContactPhoneError}
-                      required
-                      compact
-                      ariaLabel="Contact Phone Number (9 digits without leading 0)"
-                    />
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div>
+                    <h2 className="font-display text-base sm:text-lg font-bold text-[#0E1F3D] flex items-center gap-2">
+                      <Users className="w-5 h-5 text-[#D4AF37] shrink-0" />
+                      <span>Friend Suggestions ({totalSuggestionsCount})</span>
+                    </h2>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      People from your phone contacts and anyone from your school (any year).
+                    </p>
                   </div>
-                  <button
-                    type="submit"
-                    disabled={syncingContacts}
-                    className="sm:col-span-3 min-h-[42px] px-3 rounded-2xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold"
-                  >
-                    Check Number
-                  </button>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleSyncPickContacts(true)}
+                      disabled={syncingContacts}
+                      className="min-h-[44px] px-3.5 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 text-[#D4AF37] ${syncingContacts ? 'animate-spin' : ''}`}
+                      />
+                      <span>{hasSyncedContacts ? 'Re-sync Contacts' : 'Sync Phone Contacts'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowManualContactFallback((v) => !v)}
+                      className="min-h-[44px] px-3 rounded-xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 text-xs font-bold text-[#0E1F3D] whitespace-nowrap"
+                    >
+                      {showManualContactFallback ? 'Hide Options' : 'More Options'}
+                    </button>
+                  </div>
                 </div>
-              </form>
 
-              {contactSyncError && (
-                <p className="text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-3">
-                  {contactSyncError}
-                </p>
-              )}
-            </section>
-
-            {/* Matched Synced Contacts Results */}
-            {hasSyncedContacts && (
-              <div className="space-y-4">
-                <section className="bg-white rounded-2xl border border-emerald-200 p-4 space-y-3 shadow-sm">
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="font-display text-sm sm:text-base font-bold text-[#0E1F3D]">
-                      Contacts on SchoolStage ({friendsOnSchoolStage.length})
-                    </h3>
-                    <span className="text-[11px] font-bold text-emerald-700">
-                      Tap Message to Chat
-                    </span>
+                {contactSyncError && (
+                  <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-xs font-medium text-amber-900 flex items-start gap-2">
+                    <Smartphone className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                    <span>{contactSyncError}</span>
                   </div>
+                )}
+
+                {(showManualContactFallback || !supportsContactPicker) && (
+                  <div className="rounded-2xl bg-[#F8FAFC] border border-slate-200 p-3.5 sm:p-4 space-y-3">
+                    {!supportsContactPicker && (
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-2.5 border-b border-slate-200">
+                        <p className="text-xs text-slate-600 leading-relaxed">
+                          Android Chrome supports direct phonebook sync. On this browser, you can also import a <strong className="text-[#0E1F3D]">.vcf</strong> contacts file or check a friend’s <strong className="text-[#0E1F3D]">+27</strong> number.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => vcfInputRef.current?.click()}
+                          disabled={syncingContacts}
+                          className="min-h-[44px] px-3.5 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 shrink-0 whitespace-nowrap"
+                        >
+                          <Contact className="w-4 h-4 text-[#D4AF37]" />
+                          <span>Import Contacts (.vcf)</span>
+                        </button>
+                      </div>
+                    )}
+
+                    <form onSubmit={handleCheckManualContact} className="space-y-2">
+                      <p className="text-xs font-bold text-[#0E1F3D]">
+                        Check a Friend’s Phone Number Against SchoolStage
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-start">
+                        <input
+                          type="text"
+                          value={manualContactName}
+                          onChange={(e) => setManualContactName(e.target.value)}
+                          placeholder="Friend Name (optional)"
+                          className="sm:col-span-4 min-h-[44px] px-3 rounded-xl bg-white border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-xs font-medium text-[#0E1F3D]"
+                        />
+                        <div className="sm:col-span-5">
+                          <StrictPhoneInput
+                            id="manual-contact-phone"
+                            countryCode={manualCountryCode}
+                            onCountryCodeChange={setManualCountryCode}
+                            localDigits={manualContactDigits}
+                            onLocalDigitsChange={(digits, liveErr) => {
+                              setManualContactDigits(digits);
+                              setManualContactPhoneError(liveErr);
+                            }}
+                            error={manualContactPhoneError}
+                            required
+                            compact
+                            ariaLabel="Contact Phone Number (9 digits without leading 0)"
+                          />
+                        </div>
+                        <button
+                          type="submit"
+                          disabled={syncingContacts}
+                          className="sm:col-span-3 min-h-[44px] px-3 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold"
+                        >
+                          Check Number
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                )}
+
+                {/* Suggested Friends (On SchoolStage) */}
+                <div className="space-y-2.5">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-700 flex items-center gap-1.5">
+                    <Contact className="w-4 h-4 shrink-0" />
+                    <span>Suggested Friends (On SchoolStage) ({friendsOnSchoolStage.length})</span>
+                  </h3>
 
                   {friendsOnSchoolStage.length === 0 ? (
-                    <p className="text-xs text-slate-600">
-                      None of the checked contacts are registered yet. Invite them below!
-                    </p>
+                    <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-4 text-center">
+                      <p className="text-xs font-semibold text-slate-700">
+                        {hasSyncedContacts
+                          ? 'None of your synced phone contacts are on SchoolStage yet.'
+                          : 'Tap "Sync Phone Contacts" above to find friends from your phone already on SchoolStage.'}
+                      </p>
+                    </div>
                   ) : (
-                    <div className="space-y-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                       {friendsOnSchoolStage.map((item) => {
                         const restricted = isPopiaBlockedDiscovery(item.user);
+                        const friend = isExistingFriend(item.user.id);
+                        const sent = hasPendingOutgoingRequest(item.user.id);
+                        const incoming = getIncomingPendingRequest(item.user.id);
+                        const primarySchool = getPersonSchoolsSummary(item.user)[0];
                         return (
-                          <div
+                          <article
                             key={item.user.id}
-                            className="p-3 rounded-xl bg-[#F8FAFC] border border-slate-200 flex items-center justify-between gap-2.5"
+                            className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-emerald-200 flex flex-col justify-between gap-3"
                           >
-                            <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="flex items-start gap-3 min-w-0">
                               <div className="relative shrink-0">
-                                <UserAvatar avatarKey={item.user.avatarKey} name={item.user.name} size="sm" />
+                                <UserAvatar avatarKey={item.user.photoUrl || item.user.avatarKey} name={item.user.fullName || item.user.name} size="md" />
                                 {item.user.isOnline && !currentUser.hideOnlineStatus && (
                                   <span
                                     className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-500 border-2 border-white"
@@ -4344,335 +5585,672 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                                   />
                                 )}
                               </div>
-                              <div className="min-w-0">
+                              <div className="min-w-0 space-y-0.5">
+                                <p className="text-xs font-bold text-emerald-700 inline-flex items-center gap-1">
+                                  <Contact className="w-3.5 h-3.5 shrink-0" />
+                                  <span>On SchoolStage</span>
+                                </p>
                                 <p className="text-sm font-bold text-[#0E1F3D] truncate">
-                                  {item.user.name}
+                                  {item.user.fullName || item.user.name}
                                 </p>
-                                <p className="text-[11px] text-slate-600 truncate">
-                                  <span className="font-semibold text-[#0E1F3D]">
-                                    {item.user.schoolName || 'Member'}
-                                  </span>
-                                  {item.user.phone ? ` · ${item.user.phone}` : ''}
-                                </p>
+                                {(primarySchool || item.user.schoolName) && (
+                                  <p className="text-xs font-medium text-slate-600 truncate">
+                                    {primarySchool || item.user.schoolName}
+                                  </p>
+                                )}
                               </div>
                             </div>
 
                             {restricted ? (
-                              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-800 shrink-0">
-                                <Lock className="w-3 h-3" /> POPIA Protected
+                              <span className="inline-flex items-center gap-1 text-xs font-bold text-amber-800">
+                                <Lock className="w-3.5 h-3.5" /> POPIA Protected
                               </span>
                             ) : (
-                              <button
-                                type="button"
-                                onClick={() => onConnectDiscoveryUser(item.user, true)}
-                                className="min-h-[38px] px-3.5 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold shrink-0 flex items-center gap-1.5"
-                              >
-                                <MessageCircle className="w-3.5 h-3.5 text-[#D4AF37]" />
-                                <span>Message</span>
-                              </button>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => onConnectDiscoveryUser(item.user, true)}
+                                  className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+                                >
+                                  <MessageCircle className="w-4 h-4 text-[#D4AF37] shrink-0" />
+                                  <span>Message</span>
+                                </button>
+                                {!friend && (
+                                  incoming ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => onRespondContactRequest(incoming.id, 'accepted')}
+                                      className="min-h-[44px] px-3 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold inline-flex items-center justify-center gap-1 whitespace-nowrap"
+                                    >
+                                      <UserCheck className="w-4 h-4 shrink-0" />
+                                      <span>Accept</span>
+                                    </button>
+                                  ) : sent ? (
+                                    <span className="min-h-[44px] px-3 rounded-xl bg-slate-100 border border-slate-200 text-slate-600 text-xs font-bold inline-flex items-center justify-center gap-1 whitespace-nowrap">
+                                      <Clock className="w-3.5 h-3.5 shrink-0" />
+                                      <span>Sent</span>
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => onConnectDiscoveryUser(item.user, false)}
+                                      className="min-h-[44px] px-3 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-[#0E1F3D] text-xs font-bold inline-flex items-center justify-center gap-1 whitespace-nowrap"
+                                    >
+                                      <UserPlus className="w-4 h-4 text-[#0E1F3D] shrink-0" />
+                                      <span>Add Friend</span>
+                                    </button>
+                                  )
+                                )}
+                              </div>
                             )}
-                          </div>
+                          </article>
                         );
                       })}
                     </div>
                   )}
-                </section>
-
-                <section className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3 shadow-sm">
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="font-display text-sm sm:text-base font-bold text-[#0E1F3D]">
-                      Invite to SchoolStage ({inviteToSchoolStage.length})
-                    </h3>
-                    <span className="text-[11px] font-mono-tabular text-slate-500">
-                      {INVITE_URL}
-                    </span>
-                  </div>
-
-                  {inviteToSchoolStage.length === 0 ? (
-                    <p className="text-xs text-slate-600">
-                      All synced contacts are already on SchoolStage!
-                    </p>
-                  ) : (
-                    <div className="space-y-2">
-                      {inviteToSchoolStage.map((candidate) => (
-                        <div
-                          key={candidate.id}
-                          className="p-3 rounded-xl bg-[#F8FAFC] border border-slate-200 flex flex-wrap items-center justify-between gap-2.5"
-                        >
-                          <div className="min-w-0">
-                            <p className="text-sm font-bold text-[#0E1F3D] truncate">
-                              {candidate.name}
-                            </p>
-                            <p className="text-[11px] font-mono-tabular text-slate-500 truncate">
-                              {candidate.phone || candidate.email || 'Phone contact'}
-                            </p>
-                          </div>
-
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => handleInviteContactCandidate(candidate)}
-                              className="min-h-[38px] px-3.5 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold flex items-center gap-1.5"
-                            >
-                              <Share2 className="w-3.5 h-3.5" />
-                              <span>Invite</span>
-                            </button>
-                            <a
-                              href={buildWhatsAppInviteHref(candidate.phone, candidate.name)}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="min-h-[38px] px-2.5 rounded-xl bg-[#0E1F3D] text-white text-xs font-bold flex items-center gap-1"
-                              title="Invite via WhatsApp"
-                            >
-                              <MessageCircle className="w-3.5 h-3.5 text-[#D4AF37]" />
-                              <span>WhatsApp</span>
-                            </a>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </section>
-              </div>
-            )}
-          </div>
-        )}
-
-        {sectionMode !== 'chats' && peopleSubTab === 'same-school' && (
-          <div className="space-y-4">
-            {/* People You May Know (Same-School & Same-Year Top Priority + Facebook-Style Discovery Signals) */}
-            <section className="bg-white rounded-2xl border border-[#D4AF37] p-4 sm:p-5 space-y-4 shadow-sm">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="font-display text-base sm:text-lg font-bold text-[#0E1F3D] flex items-center gap-2">
-                    <GraduationCap className="w-5 h-5 text-[#D4AF37]" />
-                    <span>People You May Know ({visibleSuggestedFriends.length})</span>
-                  </h2>
-                  <p className="text-xs text-slate-600 mt-0.5">
-                    Top priority for <strong>Same School &amp; Same Year</strong> classmates,
-                    automatically combined with mutual friends, phonebook contacts, recent searches,
-                    and your local community.
-                  </p>
                 </div>
-                {currentUser.schoolName && (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-bold text-[#0E1F3D]">
-                      {currentUser.schoolName}
-                      {currentUser.graduationYear ? ` · ${currentUser.graduationYear}` : ''}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const yr = currentUser.graduationYear || 'old';
-                        const msg = `Hey! Join me on SchoolStage to reconnect with our ${yr} classmates from ${currentUser.schoolName}! https://schoolstages.org`;
-                        if (supportsNativeShare) {
-                          try {
-                            await navigator.share({
-                              title: `Invite Ex-Classmates · ${currentUser.schoolName}`,
-                              text: msg,
-                              url: 'https://schoolstages.org',
-                            });
-                            return;
-                          } catch {
-                            // fall through
-                          }
-                        }
-                        try {
-                          await navigator.clipboard?.writeText(msg);
-                          onToast('Classmate invite copied! Opening WhatsApp…');
-                        } catch {
-                          // ignore
-                        }
-                        const anchor = document.createElement('a');
-                        anchor.href = buildWhatsAppInviteHref(undefined, undefined, msg);
-                        anchor.target = '_blank';
-                        anchor.rel = 'noopener noreferrer';
-                        anchor.click();
-                      }}
-                      className="min-h-[40px] px-3.5 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
-                    >
-                      <Share2 className="w-3.5 h-3.5" />
-                      <span>Invite Ex-Classmates</span>
-                    </button>
-                  </div>
-                )}
-              </div>
 
-              {(onUpdateEducation || onUpdateSchoolName) && (
-                <form
-                  onSubmit={async (e) => {
-                    e.preventDefault();
-                    const trimmedSchool = schoolDraft.trim();
-                    const cleanYr = yearDraft.replace(/\D/g, '').slice(0, 4);
-                    setSavingSchoolDraft(true);
-                    try {
-                      if (onUpdateEducation) {
-                        const existingHistory = Array.isArray(currentUser.educationHistory)
-                          ? [...currentUser.educationHistory]
-                          : [];
-                        const nextHistory = trimmedSchool
-                          ? [
+                {/* People From Your School (Any Year) */}
+                <div ref={sameSchoolSectionRef} className="pt-3 border-t border-slate-100 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-[#0E1F3D] flex items-center gap-1.5">
+                      <GraduationCap className="w-4 h-4 text-[#D4AF37] shrink-0" />
+                      <span>People From Your School ({dedupedSameSchoolSuggestions.length})</span>
+                    </h3>
+                    {currentUser.schoolName && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const msg = `Hey! Join me on SchoolStage to reconnect with friends from ${currentUser.schoolName}! ${INVITE_URL}`;
+                          if (supportsNativeShare) {
+                            try {
+                              await navigator.share({
+                                title: `Invite Friends · ${currentUser.schoolName}`,
+                                text: msg,
+                                url: INVITE_URL,
+                              });
+                              return;
+                            } catch {
+                              // fall through
+                            }
+                          }
+                          try {
+                            await navigator.clipboard?.writeText(msg);
+                            onToast('School invite copied! Opening WhatsApp…');
+                          } catch {
+                            // ignore
+                          }
+                          const anchor = document.createElement('a');
+                          anchor.href = buildWhatsAppInviteHref(undefined, undefined, msg);
+                          anchor.target = '_blank';
+                          anchor.rel = 'noopener noreferrer';
+                          anchor.click();
+                        }}
+                        className="min-h-[36px] px-3 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                      >
+                        <Share2 className="w-3.5 h-3.5" />
+                        <span>Invite Schoolmates</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {currentUserSchoolEntries.length === 0 && (onUpdateEducation || onUpdateSchoolName) && (
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        const trimmedSchool = schoolDraft.trim();
+                        if (!trimmedSchool) return;
+                        setSavingSchoolDraft(true);
+                        try {
+                          if (onUpdateEducation) {
+                            const existingHistory = Array.isArray(currentUser.educationHistory)
+                              ? [...currentUser.educationHistory]
+                              : [];
+                            const lowerSchool = trimmedSchool.toLowerCase();
+                            const nextHistory = [
                               {
                                 level: currentUser.educationLevel || 'High School',
                                 schoolName: trimmedSchool,
-                                year: cleanYr,
+                                institutionName: trimmedSchool,
+                                institutionLower: lowerSchool,
+                                year: currentUser.graduationYear || '',
                               },
                               ...existingHistory.filter(
                                 (item) =>
-                                  item.schoolName.trim().toLowerCase() !==
-                                    trimmedSchool.toLowerCase() || item.year !== cleanYr
+                                  (item.institutionName || item.schoolName || '')
+                                    .trim()
+                                    .toLowerCase() !== lowerSchool
                               ),
-                            ].slice(0, 10)
-                          : existingHistory;
-                        await onUpdateEducation({
-                          schoolName: trimmedSchool,
-                          educationLevel: currentUser.educationLevel || 'High School',
-                          graduationYear: cleanYr,
-                          educationHistory: nextHistory,
-                        });
-                      } else if (onUpdateSchoolName) {
-                        await onUpdateSchoolName(trimmedSchool);
-                      }
-                    } finally {
-                      setSavingSchoolDraft(false);
-                    }
-                  }}
-                  className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-slate-100"
+                            ].slice(0, 10);
+                            await onUpdateEducation({
+                              schoolName: trimmedSchool,
+                              educationLevel: currentUser.educationLevel || 'High School',
+                              graduationYear: currentUser.graduationYear || '',
+                              educationHistory: nextHistory,
+                            });
+                          } else if (onUpdateSchoolName) {
+                            await onUpdateSchoolName(trimmedSchool);
+                          }
+                        } finally {
+                          setSavingSchoolDraft(false);
+                        }
+                      }}
+                      className="flex flex-col sm:flex-row gap-2"
+                    >
+                      <input
+                        type="text"
+                        value={schoolDraft}
+                        onChange={(e) => setSchoolDraft(e.target.value)}
+                        placeholder="Add your School, College, or University to see schoolmates..."
+                        aria-label="Your School Name"
+                        className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#F8FAFC] border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-xs sm:text-sm font-medium text-[#0E1F3D]"
+                      />
+                      <button
+                        type="submit"
+                        disabled={savingSchoolDraft || !schoolDraft.trim()}
+                        className="min-h-[44px] px-4 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] disabled:opacity-60 text-white text-xs font-bold shrink-0 whitespace-nowrap"
+                      >
+                        {savingSchoolDraft ? 'Saving…' : 'Save School'}
+                      </button>
+                    </form>
+                  )}
+
+                  {dedupedSameSchoolSuggestions.length === 0 ? (
+                    <div className="bg-[#F8FAFC] border border-slate-200 rounded-xl p-4 text-center space-y-1.5">
+                      <p className="text-xs sm:text-sm font-bold text-[#0E1F3D]">
+                        {currentUserSchoolEntries.length > 0
+                          ? `No new schoolmate suggestions yet for ${currentUserSchoolEntries[0].name}`
+                          : 'Add your school above or in your Profile to see people from your school'}
+                      </p>
+                      <p className="text-xs text-slate-600 max-w-md mx-auto">
+                        Anyone who attended the same school from any year will appear here automatically.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                      {dedupedSameSchoolSuggestions.map((person) => {
+                        const restricted = isPopiaBlockedDiscovery(person);
+                        const sent = hasPendingOutgoingRequest(person.id);
+                        const incoming = getIncomingPendingRequest(person.id);
+                        const friend = isExistingFriend(person.id);
+
+                        return (
+                          <article
+                            key={person.id}
+                            className="rounded-2xl border border-slate-200 bg-[#F8FAFC] p-4 flex flex-col justify-between gap-3"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="flex items-start gap-3 min-w-0">
+                                <div className="relative shrink-0">
+                                  <UserAvatar avatarKey={person.avatarKey} name={person.name} size="md" />
+                                  {person.isOnline && !currentUser.hideOnlineStatus && (
+                                    <span
+                                      className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-500 border-2 border-white"
+                                      title="Online"
+                                    />
+                                  )}
+                                </div>
+                                <div className="min-w-0 space-y-1">
+                                  <h4 className="font-display text-sm sm:text-base font-bold text-[#0E1F3D] leading-snug truncate">
+                                    {person.fullName || person.name}
+                                  </h4>
+                                  <p className="text-xs font-bold leading-snug flex items-start gap-1 text-[#0E1F3D]">
+                                    <GraduationCap className="w-3.5 h-3.5 text-[#D4AF37] shrink-0 mt-0.5" />
+                                    <span className="break-words">{person.attendedBadge}</span>
+                                  </p>
+                                </div>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() => handleDismissSuggestedPerson(person)}
+                                aria-label={`Remove ${person.name} from Friend Suggestions`}
+                                className="min-w-[36px] min-h-[36px] -mr-1.5 -mt-1.5 rounded-lg flex items-center justify-center text-slate-400 hover:text-[#0E1F3D] hover:bg-slate-200/60 shrink-0"
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            </div>
+
+                            {restricted ? (
+                              <span className="inline-flex items-center gap-1 text-xs font-bold text-amber-800 pt-1">
+                                <Lock className="w-3.5 h-3.5" /> POPIA Protected
+                              </span>
+                            ) : (
+                              <div className="flex items-center gap-1.5">
+                                {friend ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => onConnectDiscoveryUser(person, true)}
+                                    className="flex-1 min-h-[44px] px-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap"
+                                  >
+                                    <UserCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+                                    <span>Message</span>
+                                  </button>
+                                ) : incoming ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => onRespondContactRequest(incoming.id, 'accepted')}
+                                    className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap"
+                                  >
+                                    <UserCheck className="w-4 h-4 shrink-0" />
+                                    <span>Accept Friend</span>
+                                  </button>
+                                ) : sent ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled
+                                      className="flex-1 min-h-[44px] px-3 rounded-xl bg-slate-100 border border-slate-200 text-slate-600 text-xs font-bold flex items-center justify-center gap-1.5 cursor-default whitespace-nowrap"
+                                    >
+                                      <Clock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                                      <span>Request Sent</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => onConnectDiscoveryUser(person, true)}
+                                      className="min-h-[44px] px-3 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold inline-flex items-center gap-1 whitespace-nowrap"
+                                    >
+                                      <MessageCircle className="w-3.5 h-3.5 text-[#D4AF37] shrink-0" />
+                                      <span>Message</span>
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => onConnectDiscoveryUser(person, false)}
+                                      className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                                    >
+                                      <UserPlus className="w-4 h-4 text-[#D4AF37] shrink-0" />
+                                      <span>Add Friend</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => onConnectDiscoveryUser(person, true)}
+                                      className="min-h-[44px] px-3 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap"
+                                    >
+                                      <MessageCircle className="w-3.5 h-3.5 text-[#0E1F3D] shrink-0" />
+                                      <span>Message</span>
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            )}
+                          </article>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {dismissedSuggestionIds.length > 0 && (
+                    <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2 text-xs text-slate-500">
+                      <span>
+                        {dismissedSuggestionIds.length} removed suggestion
+                        {dismissedSuggestionIds.length === 1 ? '' : 's'} hidden
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleRestoreDismissedSuggestions}
+                        className="min-h-[36px] px-2.5 rounded-lg font-bold text-[#0E1F3D] hover:bg-slate-100 underline"
+                      >
+                        Restore hidden suggestions
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </section>
+            </div>
+          );
+
+          const inviteUnregisteredSection = (
+            <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3.5 shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-display text-base sm:text-lg font-bold text-[#0E1F3D] flex items-center gap-2">
+                    <Share2 className="w-5 h-5 text-[#D4AF37] shrink-0" />
+                    <span>Invite to SchoolStage ({inviteToSchoolStage.length})</span>
+                  </h2>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Contacts from your phonebook who have not registered on SchoolStage yet.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleSyncPickContacts(true)}
+                  disabled={syncingContacts}
+                  className="min-h-[44px] px-3.5 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
                 >
-                  <input
-                    type="text"
-                    value={schoolDraft}
-                    onChange={(e) => setSchoolDraft(e.target.value)}
-                    placeholder="School, TVET College, or University (e.g. Luhlaza High School)"
-                    aria-label="Your School Name"
-                    className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#F8FAFC] border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-xs sm:text-sm font-medium text-[#0E1F3D]"
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 text-[#D4AF37] ${syncingContacts ? 'animate-spin' : ''}`}
                   />
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    maxLength={4}
-                    value={yearDraft}
-                    onChange={(e) => setYearDraft(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                    placeholder="Year (e.g. 2015)"
-                    aria-label="Class or Graduation Year"
-                    className="w-full sm:w-32 min-h-[44px] px-3 rounded-xl bg-[#F8FAFC] border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-xs sm:text-sm font-mono-tabular font-bold text-[#0E1F3D] shrink-0"
-                  />
-                  <button
-                    type="submit"
-                    disabled={savingSchoolDraft}
-                    className="min-h-[44px] px-4 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold shrink-0 whitespace-nowrap"
-                  >
-                    {savingSchoolDraft ? 'Matching…' : 'Save & Match'}
-                  </button>
-                </form>
-              )}
+                  <span>{hasSyncedContacts ? 'Re-sync Contacts' : 'Sync Phone Contacts'}</span>
+                </button>
+              </div>
 
-              {/* Interactive Signal Filter Bar */}
-              {visibleSuggestedFriends.length > 0 && (
-                <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-                  {(
-                    [
-                      { id: 'all', label: `All (${suggestionCounts.all})` },
-                      { id: 'classmate', label: `Classmates (${suggestionCounts.classmate})` },
-                      { id: 'mutual', label: `Mutual (${suggestionCounts.mutual})` },
-                      { id: 'contact', label: `Contacts (${suggestionCounts.contact})` },
-                      { id: 'recent-search', label: `Searches (${suggestionCounts['recent-search']})` },
-                      { id: 'nearby', label: `School & Area (${suggestionCounts.nearby})` },
-                    ] as const
-                  ).map((tab) => (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setSuggestionFilter(tab.id)}
-                      className={`min-h-[38px] px-3 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 transition-colors ${
-                        suggestionFilter === tab.id
-                          ? 'bg-[#0E1F3D] text-[#D4AF37]'
-                          : 'bg-[#F8FAFC] border border-slate-200 text-slate-700 hover:bg-slate-100'
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {visibleSuggestedFriends.length === 0 ? (
-                <div className="bg-[#F8FAFC] border border-slate-200 rounded-xl p-5 text-center space-y-3">
-                  <p className="text-sm font-bold text-[#0E1F3D]">
-                    {currentUser.schoolName
-                      ? 'No new suggested friends available right now'
-                      : 'Add your School & Year above to unlock Same-School Classmates'}
-                  </p>
-                  <p className="text-xs text-slate-600 max-w-md mx-auto">
-                    Sync your phone contacts, search friends by Name &amp; Surname, or invite your
-                    former classmates from {currentUser.schoolName || 'your school'} to grow your
-                    People You May Know list.
-                  </p>
-                  <div className="flex flex-wrap items-center justify-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setPeopleSubTab('contacts')}
-                      className="min-h-[44px] px-4 rounded-xl bg-[#0E1F3D] text-white text-xs font-bold inline-flex items-center gap-1.5"
-                    >
-                      <Contact className="w-4 h-4 text-[#D4AF37]" />
-                      <span>Sync Phone Contacts</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleShareInviteGroups}
-                      className="min-h-[44px] px-4 rounded-xl bg-[#D4AF37] text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5"
-                    >
-                      <Share2 className="w-4 h-4" />
-                      <span>Invite Ex-Classmates</span>
-                    </button>
-                  </div>
-                </div>
-              ) : filteredSuggestedFriends.length === 0 ? (
-                <div className="bg-[#F8FAFC] border border-slate-200 rounded-xl p-4 text-center space-y-2">
-                  <p className="text-xs text-slate-600">
-                    No suggestions in this filter yet.
+              {inviteToSchoolStage.length === 0 ? (
+                <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-5 text-center space-y-2.5">
+                  <p className="text-xs sm:text-sm font-semibold text-slate-700">
+                    {hasSyncedContacts
+                      ? 'All your synced phone contacts are already on SchoolStage!'
+                      : 'Tap "Sync Phone Contacts" to find contacts you can invite to SchoolStage.'}
                   </p>
                   <button
                     type="button"
-                    onClick={() => setSuggestionFilter('all')}
-                    className="min-h-[40px] px-3.5 rounded-xl bg-[#0E1F3D] text-white text-xs font-bold"
+                    onClick={handleShareInviteGroups}
+                    className="min-h-[44px] px-4 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
                   >
-                    Show All Suggestions ({visibleSuggestedFriends.length})
+                    <Share2 className="w-4 h-4" />
+                    <span>Share Invite Link</span>
                   </button>
                 </div>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                  {filteredSuggestedFriends.map((person) => (
-                    <SuggestedFriendCard
-                      key={person.id}
-                      person={person}
-                      hideOnlineStatus={currentUser.hideOnlineStatus}
-                      isPopiaRestricted={isPopiaBlockedDiscovery(person)}
-                      onAddOrMessage={(target) => onConnectDiscoveryUser(target, true)}
-                      onRemove={handleDismissSuggestedPerson}
-                    />
+                <div className="space-y-2">
+                  {inviteToSchoolStage.map((candidate) => (
+                    <div
+                      key={candidate.id}
+                      className="p-3 rounded-xl bg-[#F8FAFC] border border-slate-200 flex flex-wrap items-center justify-between gap-2.5"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold text-[#0E1F3D] truncate">
+                          {candidate.name}
+                        </p>
+                        <p className="text-[11px] font-mono-tabular text-slate-500 truncate">
+                          {candidate.phone || candidate.email || 'Phone contact'}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const inviteText = candidate.name
+                              ? `Hi ${candidate.name}, ${INVITE_SHARE_MESSAGE}`
+                              : INVITE_SHARE_MESSAGE;
+                            if (supportsNativeShare) {
+                              try {
+                                await navigator.share({
+                                  title: 'Join SchoolStage',
+                                  text: inviteText,
+                                  url: INVITE_URL,
+                                });
+                                return;
+                              } catch {
+                                // User cancelled or share failed — fall through to WhatsApp
+                              }
+                            }
+                            const anchor = document.createElement('a');
+                            anchor.href = buildWhatsAppInviteHref(candidate.phone, candidate.name);
+                            anchor.target = '_blank';
+                            anchor.rel = 'noopener noreferrer';
+                            anchor.click();
+                          }}
+                          className="min-h-[44px] px-3.5 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          <Share2 className="w-4 h-4 text-[#D4AF37] shrink-0" />
+                          <span>Invite</span>
+                        </button>
+                        <a
+                          href={buildSmsInviteHref(candidate.phone, candidate.name)}
+                          className="min-h-[44px] px-3 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1 whitespace-nowrap"
+                          title="Invite via SMS"
+                        >
+                          <MessageCircle className="w-3.5 h-3.5 shrink-0" />
+                          <span>SMS</span>
+                        </a>
+                      </div>
+                    </div>
                   ))}
                 </div>
               )}
-
-              {dismissedSuggestionIds.length > 0 && (
-                <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2 text-xs text-slate-500">
-                  <span>
-                    {dismissedSuggestionIds.length} removed suggestion
-                    {dismissedSuggestionIds.length === 1 ? '' : 's'} hidden
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleRestoreDismissedSuggestions}
-                    className="min-h-[36px] px-2.5 rounded-lg font-bold text-[#0E1F3D] hover:bg-slate-100 underline"
-                  >
-                    Restore hidden suggestions
-                  </button>
-                </div>
-              )}
             </section>
-          </div>
-        )}
+          );
+
+          const incomingFriendRequestsSection =
+            pendingIncomingRequests.length > 0 ? (
+              <section
+                id="incoming-friend-requests-section"
+                className="bg-white rounded-2xl border-2 border-[#D4AF37]/60 p-4 sm:p-5 shadow-sm space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="w-8 h-8 rounded-xl bg-[#0E1F3D] text-[#D4AF37] flex items-center justify-center shrink-0">
+                      <UserPlus className="w-4 h-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <h2 className="font-display text-base font-bold text-[#0E1F3D] truncate">
+                        Incoming Friend Requests ({pendingIncomingRequests.length})
+                      </h2>
+                      <p className="text-[11px] text-slate-600">
+                        Accept or decline requests from SchoolStage members.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+                <div className="divide-y divide-slate-100">
+                  {pendingIncomingRequests.map((req) => {
+                    const sender = registeredMembers.find((u) => u.id === req.fromUserId);
+                    const senderDisplayName =
+                      req.senderName || sender?.name || 'SchoolStage Member';
+                    const senderDisplaySchool = req.senderSchool || sender?.schoolName || '';
+                    return (
+                      <div
+                        key={req.id}
+                        className="py-3 first:pt-1 last:pb-0 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <UserAvatar
+                            avatarKey={sender?.photoUrl || sender?.avatarKey || 'gold'}
+                            name={senderDisplayName}
+                            size="sm"
+                          />
+                          <div className="min-w-0">
+                            <p className="text-sm font-bold text-[#0E1F3D] truncate">
+                              {senderDisplayName}
+                            </p>
+                            <p className="text-xs text-slate-600 truncate">
+                              {senderDisplaySchool || 'SchoolStage Member'}
+                              {req.createdAt ? ` · ${req.createdAt}` : ''}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => onRespondContactRequest(req.id, 'accepted')}
+                            className="min-h-[44px] px-4 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-[#D4AF37] text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                          >
+                            <UserCheck className="w-4 h-4 shrink-0" />
+                            <span>Accept</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onRespondContactRequest(req.id, 'declined')}
+                            className="min-h-[44px] px-4 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                          >
+                            <X className="w-4 h-4 shrink-0" />
+                            <span>Decline</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            ) : null;
+
+          return (
+            <div className="space-y-4">
+              {incomingFriendRequestsSection}
+
+              {/* Clean Friends Search Bar (Name & Surname Only) */}
+              <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-3.5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h1 className="font-display text-lg sm:text-xl font-bold text-[#0E1F3D]">
+                      Friends
+                    </h1>
+                    <p className="text-xs text-slate-600">
+                      Search registered members by Name and Surname or connect from Friend Suggestions.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {onOpenQr && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onOpenQr('share')}
+                          className="min-h-[44px] px-3.5 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap"
+                        >
+                          <QrCode className="w-4 h-4 shrink-0" />
+                          <span>Share App QR</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onOpenQr('scan')}
+                          className="min-h-[44px] px-3.5 rounded-xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap"
+                        >
+                          <ScanLine className="w-4 h-4 text-[#0E1F3D] shrink-0" />
+                          <span>Scan QR</span>
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleSyncPickContacts(true)}
+                      disabled={syncingContacts}
+                      className="min-h-[44px] px-4 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] disabled:opacity-60 text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 shrink-0 shadow-sm transition-colors whitespace-nowrap"
+                    >
+                      {syncingContacts ? (
+                        <RefreshCw className="w-4 h-4 text-[#D4AF37] animate-spin shrink-0" />
+                      ) : (
+                        <Contact className="w-4 h-4 text-[#D4AF37] shrink-0" />
+                      )}
+                      <span>
+                        {syncingContacts ? 'Syncing Contacts…' : 'Sync Phone Contacts'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Global All-Users Search Bar */}
+                <div className="relative">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="search"
+                    value={userSearchQuery}
+                    onChange={(e) => setUserSearchQuery(e.target.value)}
+                    placeholder="Search by Name and Surname..."
+                    aria-label="Search by Name and Surname"
+                    className="w-full min-h-[48px] pl-11 pr-11 rounded-full bg-[#F0F2F5] border border-slate-200 focus:border-[#1877F2] focus:bg-white focus:outline-none text-sm font-medium text-[#0E1F3D] shadow-inner"
+                  />
+                  {userSearchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setUserSearchQuery('')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 min-w-[36px] min-h-[36px] flex items-center justify-center rounded-full text-slate-400 hover:text-[#0E1F3D]"
+                      aria-label="Clear search"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+
+                {usersPermissionError && (
+                  <div
+                    role="alert"
+                    className="rounded-xl bg-red-50 border-2 border-red-400 text-red-800 px-4 py-3 text-xs sm:text-sm font-bold flex items-center gap-2.5 shadow-sm"
+                  >
+                    <ShieldAlert className="w-5 h-5 text-red-600 shrink-0" />
+                    <span>{usersPermissionError}</span>
+                  </div>
+                )}
+
+                {!userSearchQuery.trim() && (
+                  <div className="flex items-center justify-between gap-2 text-xs font-bold text-[#1877F2] bg-blue-50/70 border border-blue-200 rounded-xl px-3.5 py-2">
+                    <span>
+                      {loadingDirectUsers
+                        ? 'Loading registered members on SchoolStage…'
+                        : `${registeredMembers.length} registered members on SchoolStage`}
+                    </span>
+                    <span className="text-[11px] font-semibold text-slate-600">
+                      Live Firestore Directory
+                    </span>
+                  </div>
+                )}
+
+                {/* Recent Searches */}
+                {recentSearches.length > 0 && !userSearchQuery.trim() && (
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-[11px] font-bold text-slate-500">Recent searches:</span>
+                    {recentSearches.slice(0, 5).map((term) => (
+                      <button
+                        key={term}
+                        type="button"
+                        onClick={() => setUserSearchQuery(term)}
+                        className="min-h-[34px] px-2.5 rounded-lg bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 text-xs font-semibold text-[#0E1F3D] whitespace-nowrap transition-colors"
+                      >
+                        {term}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearRecentFriendSearches(currentUser.id);
+                        setRecentSearches([]);
+                      }}
+                      className="text-[11px] font-bold text-slate-500 hover:text-[#0E1F3D] underline ml-auto"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                )}
+
+                {/* Secondary Tab Switch: Only visible when search bar is empty */}
+                {!isSearchingNow && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-1 rounded-xl bg-[#F8FAFC] border border-slate-200">
+                    <button
+                      type="button"
+                      onClick={() => setFriendsFeedTab('suggestions')}
+                      className={`min-h-[44px] px-3 rounded-lg text-xs font-bold transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                        friendsFeedTab === 'suggestions'
+                          ? 'bg-[#0E1F3D] text-[#D4AF37]'
+                          : 'text-[#0E1F3D] hover:bg-white'
+                      }`}
+                    >
+                      <Users className="w-4 h-4 shrink-0" />
+                      <span>Friend Suggestions ({totalSuggestionsCount})</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFriendsFeedTab('invite')}
+                      className={`min-h-[44px] px-3 rounded-lg text-xs font-bold transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                        friendsFeedTab === 'invite'
+                          ? 'bg-[#0E1F3D] text-[#D4AF37]'
+                          : 'text-[#0E1F3D] hover:bg-white'
+                      }`}
+                    >
+                      <Share2 className="w-4 h-4 shrink-0" />
+                      <span>Invite to SchoolStage ({inviteToSchoolStage.length})</span>
+                    </button>
+                  </div>
+                )}
+              </section>
+
+              {isSearchingNow ? (
+                searchPeopleSection
+              ) : friendsFeedTab === 'invite' ? (
+                inviteUnregisteredSection
+              ) : (
+                <>
+                  {friendSuggestionsFeedSection}
+                  {inviteUnregisteredSection}
+                  {searchPeopleSection}
+                </>
+              )}
+            </div>
+          );
+        })()}
       </div>
 
       {/* Create Group Modal */}
@@ -4680,7 +6258,10 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
         <div className="fixed inset-0 z-50 bg-[#0E1F3D]/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
           <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl">
             <div className="bg-[#0E1F3D] text-white px-5 py-4 flex items-center justify-between">
-              <h3 className="font-display font-bold text-lg">Create Community Group</h3>
+              <div>
+                <h3 className="font-display font-bold text-lg">Create Group Chat</h3>
+                <p className="text-[11px] text-[#D4AF37]">You will be the sole Group Admin</p>
+              </div>
               <button
                 type="button"
                 onClick={() => setCreateGroupOpen(false)}
@@ -4692,15 +6273,94 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                if (!newGroupName.trim()) return;
-                await onCreateGroup(newGroupName.trim(), newGroupDesc.trim(), selectedGroupMemberIds);
+                if (!newGroupName.trim() || uploadingGroupPhoto) return;
+                await onCreateGroup(
+                  newGroupName.trim(),
+                  newGroupDesc.trim(),
+                  selectedGroupMemberIds,
+                  newGroupPhotoUrl || undefined
+                );
                 setNewGroupName('');
                 setNewGroupDesc('');
+                setNewGroupPhotoUrl('');
                 setSelectedGroupMemberIds([]);
                 setCreateGroupOpen(false);
+                setSubTab('groups');
               }}
               className="p-5 space-y-4 max-h-[75vh] overflow-y-auto"
             >
+              {/* Group Photo Uploader */}
+              <div className="flex items-center gap-3 p-3 rounded-2xl bg-[#F8FAFC] border border-slate-200">
+                <input
+                  ref={groupPhotoInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (!file) return;
+                    if (file.size > 8 * 1024 * 1024) {
+                      onToast('Group photo must be under 8 MB.');
+                      return;
+                    }
+                    setUploadingGroupPhoto(true);
+                    try {
+                      const uploaded = await uploadMediaToCloud(
+                        file,
+                        file.type || 'image/jpeg',
+                        file.name || 'group-photo.jpg'
+                      );
+                      setNewGroupPhotoUrl(uploaded);
+                    } catch (err) {
+                      onToast(
+                        err instanceof Error ? err.message : 'Could not upload group photo.'
+                      );
+                    } finally {
+                      setUploadingGroupPhoto(false);
+                    }
+                  }}
+                />
+                {newGroupPhotoUrl ? (
+                  <img
+                    src={newGroupPhotoUrl}
+                    alt="Group preview"
+                    referrerPolicy="no-referrer"
+                    className="w-14 h-14 rounded-full object-cover border-2 border-[#D4AF37] shrink-0"
+                  />
+                ) : (
+                  <div className="w-14 h-14 rounded-full bg-[#0E1F3D] text-[#D4AF37] flex items-center justify-center shrink-0">
+                    <Camera className="w-6 h-6" />
+                  </div>
+                )}
+                <div className="flex-1 min-w-0 space-y-1">
+                  <p className="text-xs font-bold text-[#0E1F3D]">Group Photo</p>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      disabled={uploadingGroupPhoto}
+                      onClick={() => groupPhotoInputRef.current?.click()}
+                      className="min-h-[36px] px-3 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-xs font-bold text-[#0E1F3D]"
+                    >
+                      {uploadingGroupPhoto
+                        ? 'Uploading…'
+                        : newGroupPhotoUrl
+                        ? 'Change Photo'
+                        : 'Upload Group Photo'}
+                    </button>
+                    {newGroupPhotoUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setNewGroupPhotoUrl('')}
+                        className="text-xs font-bold text-rose-700 hover:underline"
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
               <div>
                 <label className="block text-xs font-bold text-[#0E1F3D] mb-1">Group Name</label>
                 <input
@@ -4708,7 +6368,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                   required
                   value={newGroupName}
                   onChange={(e) => setNewGroupName(e.target.value)}
-                  placeholder="Enter group name"
+                  placeholder="Enter group name (e.g. Class of 2016 Reunion)"
                   className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm"
                 />
               </div>
@@ -4725,47 +6385,48 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                 />
               </div>
               <div className="space-y-2">
-                <p className="text-xs font-bold text-[#0E1F3D]">Add Registered Members</p>
-                {directoryUsers.filter(
-                  (u) => u.id !== currentUser.id && !currentUser.blockedUserIds.includes(u.id)
-                ).length === 0 ? (
+                <p className="text-xs font-bold text-[#0E1F3D]">Select Initial Members</p>
+                {registeredMembers.length === 0 ? (
                   <p className="text-xs text-slate-500">
-                    No other registered members found yet. You can create the group now and invite friends later.
+                    No other registered members found yet. You can create the group now and add members later as Group Admin.
                   </p>
                 ) : (
                   <div className="space-y-1.5 max-h-40 overflow-y-auto">
-                    {directoryUsers
-                      .filter(
-                        (u) => u.id !== currentUser.id && !currentUser.blockedUserIds.includes(u.id)
-                      )
-                      .map((u) => {
-                        const checked = selectedGroupMemberIds.includes(u.id);
-                        return (
-                          <label
-                            key={u.id}
-                            className="flex items-center justify-between gap-2 p-2.5 rounded-xl border border-slate-200 cursor-pointer"
-                          >
+                    {registeredMembers.map((u) => {
+                      const checked = selectedGroupMemberIds.includes(u.id);
+                      return (
+                        <label
+                          key={u.id}
+                          className="flex items-center justify-between gap-2 p-2.5 rounded-xl border border-slate-200 cursor-pointer"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <UserAvatar avatarKey={u.avatarKey} name={u.name} size="xs" />
                             <span className="text-xs font-bold text-[#0E1F3D] truncate">{u.name}</span>
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() =>
-                                setSelectedGroupMemberIds((prev) =>
-                                  checked ? prev.filter((id) => id !== u.id) : [...prev, u.id]
-                                )
-                              }
-                            />
-                          </label>
-                        );
-                      })}
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setSelectedGroupMemberIds((prev) =>
+                                checked ? prev.filter((id) => id !== u.id) : [...prev, u.id]
+                              )
+                            }
+                          />
+                        </label>
+                      );
+                    })}
                   </div>
                 )}
               </div>
+              <p className="text-[11px] text-slate-600 bg-[#F8FAFC] border border-slate-200 rounded-xl px-3 py-2">
+                Only you (the group creator) are the <strong>Admin</strong> and can add or remove members.
+              </p>
               <button
                 type="submit"
-                className="w-full min-h-[46px] rounded-xl bg-[#0E1F3D] text-white text-sm font-bold"
+                disabled={uploadingGroupPhoto}
+                className="w-full min-h-[46px] rounded-xl bg-[#0E1F3D] text-white text-sm font-bold disabled:opacity-50"
               >
-                Create Group
+                {uploadingGroupPhoto ? 'Uploading Group Photo…' : 'Create Group'}
               </button>
             </form>
           </div>
@@ -4805,7 +6466,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
               <div className="min-w-0">
                 <h3 className="font-display font-bold text-lg truncate">New Chat / Add Friend</h3>
                 <p className="text-[11px] text-[#D4AF37] font-semibold truncate">
-                  Phone Contacts, Classmates, or Search by Name / +27 Number
+                  Search by Name and Surname, or sync Phone Contacts
                 </p>
               </div>
               <button
@@ -4864,77 +6525,32 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
             <div className="p-4 space-y-4 overflow-y-auto flex-1">
               {newChatModalTab === 'search' && (
                 <div className="space-y-3.5">
-                  {/* Search Mode Toggle: Name & Surname vs Strict +27 Phone */}
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-bold text-[#0E1F3D]">Search Registered Members</span>
-                    <div className="inline-flex p-0.5 rounded-xl bg-[#F8FAFC] border border-slate-200 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSearchMode('name');
-                          setSearchPhoneError(null);
-                        }}
-                        className={`min-h-[36px] px-3 rounded-lg text-xs font-bold whitespace-nowrap transition-colors ${
-                          searchMode === 'name'
-                            ? 'bg-[#0E1F3D] text-[#D4AF37]'
-                            : 'text-slate-600'
-                        }`}
-                      >
-                        Name &amp; Surname
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setSearchMode('phone')}
-                        className={`min-h-[36px] px-3 rounded-lg text-xs font-bold whitespace-nowrap transition-colors ${
-                          searchMode === 'phone'
-                            ? 'bg-[#0E1F3D] text-[#D4AF37]'
-                            : 'text-slate-600'
-                        }`}
-                      >
-                        +27 Phone
-                      </button>
-                    </div>
                   </div>
 
-                  {searchMode === 'name' ? (
-                    <div className="relative">
-                      <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        type="text"
-                        value={userSearchQuery}
-                        onChange={(e) => setUserSearchQuery(e.target.value)}
-                        placeholder="Type Name & Surname (e.g. Sipho Ndlovu)..."
-                        autoFocus
-                        className="w-full min-h-[44px] pl-10 pr-10 rounded-xl border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-sm"
-                      />
-                      {userSearchQuery && (
-                        <button
-                          type="button"
-                          onClick={() => setUserSearchQuery('')}
-                          aria-label="Clear search query"
-                          className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
-                      )}
-                    </div>
-                  ) : (
-                    <StrictPhoneInput
-                      id="new-chat-phone-search"
-                      label="Search by Phone Number (+27 + 9 digits, no leading 0)"
-                      countryCode={searchCountryCode}
-                      localDigits={searchPhoneDigits}
-                      onCountryCodeChange={setSearchCountryCode}
-                      onLocalDigitsChange={(digits, liveErr) => {
-                        setSearchPhoneDigits(digits);
-                        setSearchPhoneError(liveErr);
-                      }}
-                      error={searchPhoneError}
-                      allowClear
-                      compact
-                      ariaLabel="Search Friends by Phone Number (9 digits without leading 0)"
+                  <div className="relative">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={userSearchQuery}
+                      onChange={(e) => setUserSearchQuery(e.target.value)}
+                      placeholder="Search anyone by Name and Surname..."
+                      aria-label="Search anyone by Name and Surname"
+                      autoFocus
+                      className="w-full min-h-[46px] pl-11 pr-10 rounded-full border border-slate-300 bg-[#F0F2F5] focus:bg-white focus:border-[#1877F2] focus:outline-none text-sm"
                     />
-                  )}
+                    {userSearchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setUserSearchQuery('')}
+                        aria-label="Clear search query"
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
 
                   {/* Quick-tap Synced Contacts & Suggested Classmates when query is empty */}
                   {!effectiveSearchQuery && friendsOnSchoolStage.length > 0 && (
@@ -5010,13 +6626,22 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
 
                   {/* Search Results or Registered Members */}
                   <div className="space-y-2">
+                    {usersPermissionError && (
+                      <div
+                        role="alert"
+                        className="rounded-xl bg-red-50 border-2 border-red-400 text-red-800 px-3 py-2.5 text-xs font-bold flex items-center gap-2"
+                      >
+                        <ShieldAlert className="w-4 h-4 text-red-600 shrink-0" />
+                        <span>{usersPermissionError}</span>
+                      </div>
+                    )}
                     <div className="flex items-center justify-between">
                       <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
                         {effectiveSearchQuery
-                          ? `Search Results (${displayedFindResults.length})`
-                          : `Registered Members (${registeredMembers.length})`}
+                          ? `Global Search Results (${displayedFindResults.length})`
+                          : `${registeredMembers.length} registered members on SchoolStage`}
                       </p>
-                      {searchingUsers && (
+                      {(searchingUsers || loadingDirectUsers) && (
                         <span className="text-[11px] font-semibold text-slate-500">Searching…</span>
                       )}
                     </div>
@@ -5029,7 +6654,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                             : 'No other registered members found yet.'}
                         </p>
                         <p className="text-[11px] text-slate-600">
-                          Try another spelling, enter their exact +27 + 9-digit number, or invite them to join SchoolStage.
+                          Try another spelling, or invite them to join SchoolStage.
                         </p>
                         <button
                           type="button"
@@ -5044,19 +6669,24 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                       <div className="space-y-1.5">
                         {displayedFindResults.slice(0, 20).map((member) => {
                           const restricted = isPopiaBlockedDiscovery(member);
+                          const displayFullName = member.fullName || member.displayName || member.name;
+                          const schoolSubtitle = getPersonSchoolAndYearLabel(member);
+                          const sent = hasPendingOutgoingRequest(member.id);
+                          const friend = isExistingFriend(member.id);
                           return (
                             <div
                               key={member.id}
-                              className="min-h-[56px] p-2.5 rounded-xl bg-[#F8FAFC] border border-slate-200 flex items-center justify-between gap-2.5"
+                              className="min-h-[56px] p-2.5 rounded-xl bg-white border border-slate-200 flex items-center justify-between gap-2.5"
                             >
                               <div className="flex items-center gap-2.5 min-w-0">
-                                <UserAvatar avatarKey={member.avatarKey} name={member.name} size="sm" />
+                                <UserAvatar
+                                  avatarKey={member.photoUrl || member.avatarKey}
+                                  name={displayFullName}
+                                  size="sm"
+                                />
                                 <div className="min-w-0">
-                                  <p className="text-sm font-bold text-[#0E1F3D] truncate">{member.name}</p>
-                                  <p className="text-xs text-slate-600 truncate">
-                                    {member.schoolName || formatRoleLabel(member.role)}
-                                    {member.graduationYear ? ` · ${member.graduationYear}` : ''}
-                                  </p>
+                                  <p className="text-sm font-bold text-[#0E1F3D] truncate">{displayFullName}</p>
+                                  <p className="text-xs text-slate-600 truncate">{schoolSubtitle}</p>
                                 </div>
                               </div>
                               {restricted ? (
@@ -5064,14 +6694,35 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                                   <Lock className="w-3 h-3" /> POPIA
                                 </span>
                               ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => handleStartNewChatWithUser(member)}
-                                  className="min-h-[40px] px-3.5 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0"
-                                >
-                                  <MessageCircle className="w-3.5 h-3.5 text-[#D4AF37]" />
-                                  <span>Chat</span>
-                                </button>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  {friend ? (
+                                    <span className="min-h-[38px] px-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-bold inline-flex items-center gap-1">
+                                      <UserCheck className="w-3.5 h-3.5 text-emerald-700" />
+                                      <span>Friends</span>
+                                    </span>
+                                  ) : sent ? (
+                                    <span className="min-h-[38px] px-2.5 rounded-xl bg-slate-100 text-slate-600 text-xs font-bold inline-flex items-center">
+                                      Request Sent
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => onConnectDiscoveryUser(member, false)}
+                                      className="min-h-[38px] px-2.5 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] text-white text-xs font-bold inline-flex items-center gap-1"
+                                    >
+                                      <UserPlus className="w-3.5 h-3.5" />
+                                      <span>Add Friend</span>
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleStartNewChatWithUser(member)}
+                                    className="min-h-[38px] px-3 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-200 text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1"
+                                  >
+                                    <MessageCircle className="w-3.5 h-3.5" />
+                                    <span>Message</span>
+                                  </button>
+                                </div>
                               )}
                             </div>
                           );

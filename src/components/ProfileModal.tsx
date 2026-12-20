@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   Ban,
   BellRing,
-  Building2,
   Camera,
   CheckCircle2,
   Cloud,
@@ -13,6 +12,7 @@ import {
   Fingerprint,
   Globe,
   GraduationCap,
+  Info,
   KeyRound,
   LogOut,
   Music,
@@ -31,6 +31,7 @@ import {
 import { UiStrings } from '../i18n/translations';
 import { getLanguageByCode } from '../i18n/worldLanguages';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { InstallGuideModal } from './InstallGuideModal';
 import {
   dispatchSchoolStageNotification,
   getNotificationPermissionStatus,
@@ -51,16 +52,18 @@ import {
   validateStrictPhoneParts,
 } from '../utils/phone';
 import {
-  BuiltInMessageToneId,
-  BuiltInRingtoneId,
   clearCustomAudioTone,
+  MESSAGE_TONE_OPTIONS,
   playMessageAlert,
   readSoundPrefs,
+  RINGTONE_OPTIONS,
   saveCustomAudioTone,
   saveSoundPrefs,
   SoundNotificationPrefs,
   startIncomingCallRingtone,
   stopIncomingCallRingtone,
+  stopMessageAlertPreview,
+  unlockAlertsAudioSession,
   unlockNotificationAudio,
 } from '../utils/soundAndVibration';
 import {
@@ -75,10 +78,11 @@ import { UserAvatar } from './MediaArtwork';
 import { StrictPhoneInput } from './StrictPhoneInput';
 
 const EDUCATION_LEVELS: EducationLevel[] = [
-  'Primary School',
+  'Primary',
   'High School',
-  'College',
-  'University / Graduates',
+  'Special Needs',
+  'TVET',
+  'University',
 ];
 
 interface ProfileModalProps {
@@ -105,6 +109,10 @@ interface ProfileModalProps {
   t: UiStrings;
   onOpenLanguagePicker: () => void;
   onUpdateAvatar: (newAvatarKey: string) => void;
+  onUpdateProfileName?: (payload: {
+    firstName: string;
+    surname: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
   onUpdateSchoolName: (schoolName: string) => Promise<void> | void;
   onUpdateEducation?: (education: {
     schoolName: string;
@@ -128,6 +136,7 @@ interface ProfileModalProps {
   onOpenQr: () => void;
   onOpenSchool: (schoolId: string) => void;
   onOpenModeration: () => void;
+  onOpenAboutSchoolStage?: () => void;
   onSignOut: () => void;
   onToast: (msg: string) => void;
 }
@@ -155,6 +164,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   t,
   onOpenLanguagePicker,
   onUpdateAvatar,
+  onUpdateProfileName,
   onUpdateSchoolName,
   onUpdateEducation,
   onUpdatePhoneNumber,
@@ -169,6 +179,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   onOpenQr,
   onOpenSchool,
   onOpenModeration,
+  onOpenAboutSchoolStage,
   onSignOut,
   onToast,
 }) => {
@@ -179,6 +190,17 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   const [phoneSaveError, setPhoneSaveError] = useState<string | null>(null);
   const [phoneSaveSuccess, setPhoneSaveSuccess] = useState<string | null>(null);
   const [savingPhone, setSavingPhone] = useState(false);
+
+  const initialNameParts = (currentUser.fullName || currentUser.name || '').trim().split(/\s+/).filter(Boolean);
+  const [firstNameDraft, setFirstNameDraft] = useState(
+    currentUser.firstName || initialNameParts[0] || ''
+  );
+  const [surnameDraft, setSurnameDraft] = useState(
+    currentUser.surname ?? initialNameParts.slice(1).join(' ')
+  );
+  const [savingProfileName, setSavingProfileName] = useState(false);
+  const [profileNameError, setProfileNameError] = useState<string | null>(null);
+  const [profileNameSuccess, setProfileNameSuccess] = useState<string | null>(null);
 
   const [lockSetupOpen, setLockSetupOpen] = useState(false);
   const [lockPasswordDraft, setLockPasswordDraft] = useState('');
@@ -201,6 +223,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     currentUser.educationLevel || 'High School'
   );
   const [schoolInput, setSchoolInput] = useState(currentUser.schoolName || '');
+  const [eduStartYearDraft, setEduStartYearDraft] = useState('');
   const [eduYearDraft, setEduYearDraft] = useState(currentUser.graduationYear || '');
   const [educationList, setEducationList] = useState<EducationEntry[]>(() => {
     if (Array.isArray(currentUser.educationHistory) && currentUser.educationHistory.length > 0) {
@@ -219,10 +242,14 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   const [savingSchool, setSavingSchool] = useState(false);
   const [soundPrefs, setSoundPrefs] = useState<SoundNotificationPrefs>(() => readSoundPrefs());
   const [previewingRingtone, setPreviewingRingtone] = useState(false);
+  const [previewingRingtoneId, setPreviewingRingtoneId] = useState<string | null>(null);
+  const [previewingMessageCustom, setPreviewingMessageCustom] = useState(false);
+  const [testingNotifications, setTestingNotifications] = useState(false);
   const [pushStatus, setPushStatus] = useState<NotificationPermission | 'unsupported'>(() =>
     getNotificationPermissionStatus()
   );
   const pwaInstall = usePWAInstall();
+  const [installGuideOpen, setInstallGuideOpen] = useState(false);
 
   const visible = inline || isOpen;
 
@@ -249,7 +276,16 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     setPhoneInputError(null);
     setPhoneSaveError(null);
     setPhoneSaveSuccess(null);
+    const nameParts = (currentUser.fullName || currentUser.name || '').trim().split(/\s+/).filter(Boolean);
+    setFirstNameDraft(currentUser.firstName || nameParts[0] || '');
+    setSurnameDraft(currentUser.surname ?? nameParts.slice(1).join(' '));
+    setProfileNameError(null);
+    setProfileNameSuccess(null);
   }, [
+    currentUser.name,
+    currentUser.fullName,
+    currentUser.firstName,
+    currentUser.surname,
     currentUser.phone,
     currentUser.schoolName,
     currentUser.educationLevel,
@@ -263,7 +299,10 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       setFingerprintError(null);
       setFingerprintSuccess(null);
       stopIncomingCallRingtone();
+      stopMessageAlertPreview();
       setPreviewingRingtone(false);
+      setPreviewingRingtoneId(null);
+      setPreviewingMessageCustom(false);
       return;
     }
     setPushStatus(getNotificationPermissionStatus());
@@ -435,19 +474,25 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   const buildMergedEducation = (): EducationEntry[] => {
     const cleaned = [...educationList];
     const draftName = schoolInput.trim();
+    const draftStart = eduStartYearDraft.replace(/\D/g, '').slice(0, 4);
     const draftYear = eduYearDraft.replace(/\D/g, '').slice(0, 4);
     if (draftName) {
+      const normalizedLower = draftName.toLowerCase().replace(/['’.,]/g, '').replace(/\s+/g, ' ');
       const exists = cleaned.some(
         (item) =>
           item.level === eduLevelDraft &&
           item.schoolName.trim().toLowerCase() === draftName.toLowerCase() &&
-          item.year === draftYear
+          (item.endYear || item.year) === draftYear
       );
       if (!exists) {
         cleaned.unshift({
           level: eduLevelDraft,
           schoolName: draftName,
-          year: draftYear,
+          institutionName: draftName,
+          institutionLower: normalizedLower,
+          year: draftYear || draftStart,
+          ...(draftStart ? { startYear: draftStart } : {}),
+          ...(draftYear ? { endYear: draftYear } : {}),
         });
       }
     }
@@ -509,6 +554,30 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     }
   };
 
+  const handleSaveProfileName = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onUpdateProfileName) return;
+    setProfileNameError(null);
+    setProfileNameSuccess(null);
+    const firstName = firstNameDraft.trim();
+    const surname = surnameDraft.trim();
+    if (!firstName || !surname) {
+      setProfileNameError('Please enter both your First Name and Surname.');
+      return;
+    }
+    setSavingProfileName(true);
+    try {
+      const res = await onUpdateProfileName({ firstName, surname });
+      if (!res.ok) {
+        setProfileNameError(res.error || 'Could not save your name.');
+        return;
+      }
+      setProfileNameSuccess(`Saved "${firstName} ${surname}" for People Search!`);
+    } finally {
+      setSavingProfileName(false);
+    }
+  };
+
   const handleCustomAudioUpload = async (
     slot: 'message' | 'ringtone',
     e: React.ChangeEvent<HTMLInputElement>
@@ -525,7 +594,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       setSoundPrefs(updated);
       onToast(
         slot === 'message'
-          ? `Message tone set to "${file.name}"`
+          ? `Message & school alert sound set to "${file.name}"`
           : `Call ringtone set to "${file.name}"`
       );
     } catch {
@@ -618,13 +687,9 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
               </div>
               {currentUser.accountKind === 'org' && currentUser.organizationName ? (
                 <div className="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0E1F3D] text-white text-[11px] font-bold max-w-full">
-                  {currentUser.organizationType === 'Company' ? (
-                    <Building2 className="w-3.5 h-3.5 text-[#D4AF37] shrink-0" />
-                  ) : (
-                    <GraduationCap className="w-3.5 h-3.5 text-[#D4AF37] shrink-0" />
-                  )}
+                  <GraduationCap className="w-3.5 h-3.5 text-[#D4AF37] shrink-0" />
                   <span className="truncate">
-                    Verified {currentUser.organizationType || 'Organization'} · {currentUser.organizationName}
+                    Verified School · {currentUser.organizationName}
                   </span>
                 </div>
               ) : (
@@ -1041,6 +1106,78 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
             </p>
           </div>
 
+          {/* First Name & Surname Editor (Live People Search & Classmates) */}
+          {onUpdateProfileName && (
+            <form
+              onSubmit={handleSaveProfileName}
+              className="p-4 rounded-2xl bg-[#F8FAFC] border border-slate-200 space-y-3"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-[#0E1F3D]">
+                  Name &amp; Surname
+                </h4>
+                <span className="text-[11px] font-semibold text-slate-500">
+                  Used for live People Search
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <input
+                  type="text"
+                  value={firstNameDraft}
+                  onChange={(e) => {
+                    setFirstNameDraft(e.target.value);
+                    setProfileNameError(null);
+                    setProfileNameSuccess(null);
+                  }}
+                  placeholder="First Name"
+                  aria-label="First Name"
+                  required
+                  className="min-h-[44px] px-3 rounded-xl bg-white border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-xs sm:text-sm font-medium text-[#0E1F3D]"
+                />
+                <input
+                  type="text"
+                  value={surnameDraft}
+                  onChange={(e) => {
+                    setSurnameDraft(e.target.value);
+                    setProfileNameError(null);
+                    setProfileNameSuccess(null);
+                  }}
+                  placeholder="Surname"
+                  aria-label="Surname"
+                  required
+                  className="min-h-[44px] px-3 rounded-xl bg-white border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-xs sm:text-sm font-medium text-[#0E1F3D]"
+                />
+              </div>
+              {profileNameError && (
+                <div
+                  role="alert"
+                  className="rounded-xl bg-rose-50 border border-rose-200 p-2.5 flex items-start gap-2 text-xs text-rose-950"
+                >
+                  <AlertTriangle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
+                  <span className="font-semibold">{profileNameError}</span>
+                </div>
+              )}
+              {profileNameSuccess && (
+                <div
+                  role="status"
+                  className="rounded-xl bg-emerald-50 border border-emerald-200 p-2.5 flex items-center gap-2 text-xs text-emerald-950 font-bold"
+                >
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>{profileNameSuccess}</span>
+                </div>
+              )}
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={savingProfileName}
+                  className="min-h-[40px] px-4 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] disabled:opacity-60 text-white text-xs font-bold whitespace-nowrap"
+                >
+                  {savingProfileName ? 'Saving…' : 'Save Name & Surname'}
+                </button>
+              </div>
+            </form>
+          )}
+
           {/* Protected Phone Number Editor (One Account Per Phone Number) */}
           {onUpdatePhoneNumber && (
             <form
@@ -1133,7 +1270,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 aria-label="Education Level"
                 value={eduLevelDraft}
                 onChange={(e) => setEduLevelDraft(e.target.value as EducationLevel)}
-                className="sm:col-span-4 min-h-[42px] px-2.5 rounded-xl bg-white border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-xs font-bold text-[#0E1F3D]"
+                className="sm:col-span-3 min-h-[42px] px-2.5 rounded-xl bg-white border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-xs font-bold text-[#0E1F3D]"
               >
                 {EDUCATION_LEVELS.map((lvl) => (
                   <option key={lvl} value={lvl}>
@@ -1146,8 +1283,18 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 type="text"
                 value={schoolInput}
                 onChange={(e) => setSchoolInput(e.target.value)}
-                placeholder="School / College / University"
+                placeholder="School / TVET / University"
                 className="sm:col-span-5 min-h-[42px] px-3 rounded-xl bg-white border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-xs font-medium text-[#0E1F3D]"
+              />
+              <input
+                type="text"
+                inputMode="numeric"
+                maxLength={4}
+                value={eduStartYearDraft}
+                onChange={(e) => setEduStartYearDraft(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                placeholder="Start (2011)"
+                aria-label="Start Year"
+                className="sm:col-span-2 min-h-[42px] px-2.5 rounded-xl bg-white border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-xs font-mono-tabular font-bold text-[#0E1F3D]"
               />
               <input
                 type="text"
@@ -1155,9 +1302,9 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 maxLength={4}
                 value={eduYearDraft}
                 onChange={(e) => setEduYearDraft(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                placeholder="Year (2015)"
-                aria-label="Graduation Year"
-                className="sm:col-span-3 min-h-[42px] px-3 rounded-xl bg-white border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-xs font-mono-tabular font-bold text-[#0E1F3D]"
+                placeholder="End (2015)"
+                aria-label="End or Graduation Year"
+                className="sm:col-span-2 min-h-[42px] px-2.5 rounded-xl bg-white border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-xs font-mono-tabular font-bold text-[#0E1F3D]"
               />
             </div>
 
@@ -1167,21 +1314,32 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 onClick={() => {
                   const name = schoolInput.trim();
                   if (!name) {
-                    onToast('Enter a school or college name first.');
+                    onToast('Enter a school or institution name first.');
                     return;
                   }
+                  const startYr = eduStartYearDraft.replace(/\D/g, '').slice(0, 4);
                   const yr = eduYearDraft.replace(/\D/g, '').slice(0, 4);
+                  const normLower = name.toLowerCase().replace(/['’.,]/g, '').replace(/\s+/g, ' ');
                   setEducationList((prev) => [
                     ...prev,
-                    { level: eduLevelDraft, schoolName: name, year: yr },
+                    {
+                      level: eduLevelDraft,
+                      schoolName: name,
+                      institutionName: name,
+                      institutionLower: normLower,
+                      year: yr || startYr,
+                      ...(startYr ? { startYear: startYr } : {}),
+                      ...(yr ? { endYear: yr } : {}),
+                    },
                   ]);
                   setSchoolInput('');
+                  setEduStartYearDraft('');
                   setEduYearDraft('');
                 }}
                 className="min-h-[36px] px-3 rounded-xl bg-white border border-slate-300 hover:border-[#0E1F3D] text-xs font-bold text-[#0E1F3D] inline-flex items-center gap-1"
               >
                 <Plus className="w-3.5 h-3.5 text-[#D4AF37]" />
-                <span>Add School / College</span>
+                <span>Add School / Institution</span>
               </button>
 
               <button
@@ -1201,10 +1359,14 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                     className="p-2.5 rounded-xl bg-white border border-slate-200 flex items-center justify-between gap-2 text-xs"
                   >
                     <div className="min-w-0">
-                      <p className="font-bold text-[#0E1F3D] truncate">{entry.schoolName}</p>
+                      <p className="font-bold text-[#0E1F3D] truncate">{entry.institutionName || entry.schoolName}</p>
                       <p className="text-[11px] text-slate-500">
                         {entry.level}
-                        {entry.year ? ` · Class of ${entry.year}` : ''}
+                        {entry.startYear && (entry.endYear || entry.year)
+                          ? ` · ${entry.startYear}–${entry.endYear || entry.year}`
+                          : (entry.endYear || entry.year)
+                          ? ` · Class of ${entry.endYear || entry.year}`
+                          : ''}
                         {idx === 0 ? ' · Primary' : ''}
                       </p>
                     </div>
@@ -1224,16 +1386,88 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
             )}
           </form>
 
-          {/* Notifications, Sounds & Custom Ringtones */}
-          <div className="p-4 rounded-2xl bg-[#F8FAFC] border border-slate-200 space-y-3">
+          {/* Notifications & Ringtones */}
+          <div className="p-4 rounded-2xl bg-[#F8FAFC] border border-slate-200 space-y-3.5">
             <div className="flex items-center justify-between gap-2">
               <h4 className="text-xs font-bold uppercase tracking-wider text-[#0E1F3D] flex items-center gap-1.5">
                 <Volume2 className="w-4 h-4 text-[#D4AF37]" />
-                <span>Notification &amp; Call Sounds</span>
+                <span>Notifications &amp; Ringtones</span>
               </h4>
               <span className="text-[11px] font-bold text-slate-600">
-                {soundPrefs.soundEnabled ? 'Loud Speaker Ready' : 'Muted'}
+                {pushStatus === 'granted' && soundPrefs.soundEnabled
+                  ? 'Top-Bar Alerts & Sound Active'
+                  : soundPrefs.soundEnabled
+                  ? 'In-App Sound Ready'
+                  : 'Muted'}
               </span>
+            </div>
+
+            {/* Top Prominent Button: Test Notification & Unlock Audio */}
+            <div className="bg-[#0E1F3D] text-white rounded-2xl p-3.5 space-y-2.5">
+              <div className="min-w-0">
+                <p className="text-xs sm:text-sm font-bold text-white flex items-center gap-1.5">
+                  <BellRing className="w-4 h-4 text-[#D4AF37] shrink-0" />
+                  <span>Phone Alerts, Vibration &amp; Audio Playback</span>
+                </p>
+                <p className="text-[11px] text-slate-300 mt-0.5 leading-snug">
+                  {pushStatus === 'granted'
+                    ? 'Top-bar notifications are allowed. Tap below anytime to unlock mobile audio playback and send a test alert.'
+                    : pushStatus === 'denied'
+                    ? 'Browser notifications are blocked in site settings — tap below to unlock audio playback and check notification settings.'
+                    : 'Allow phone status-bar notifications and unlock mobile audio playback for incoming calls, messages, and followed schools.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={testingNotifications}
+                onClick={async () => {
+                  setTestingNotifications(true);
+                  try {
+                    await unlockAlertsAudioSession();
+                    const next = saveSoundPrefs({
+                      ...soundPrefs,
+                      soundEnabled: true,
+                      vibrationEnabled: true,
+                    });
+                    setSoundPrefs(next);
+                    const res = await requestPushNotificationPermission();
+                    setPushStatus(res.permission);
+                    void playMessageAlert({ kind: 'message' });
+                    if (res.granted) {
+                      const sent = await dispatchSchoolStageNotification({
+                        title: 'SchoolStage Alerts Active',
+                        body: 'Incoming messages, friend requests, calls, and followed school updates will appear here.',
+                        kind: 'message',
+                        url: '/chats',
+                        tag: `test-${Date.now()}`,
+                      });
+                      onToast(
+                        sent
+                          ? 'Test phone notification sent with sound & vibration!'
+                          : 'Notifications allowed — tap again if your device hid the preview.'
+                      );
+                    } else if (res.permission === 'denied') {
+                      onToast(
+                        'Notifications are blocked in your phone/browser settings. Enable them for SchoolStage to receive top-bar alerts.'
+                      );
+                    } else if (res.permission === 'unsupported') {
+                      onToast(
+                        'Top-bar notifications are not supported in this browser view. Open SchoolStage installed on your phone.'
+                      );
+                    } else {
+                      onToast('Tap Allow when prompted to turn on top-bar phone notifications.');
+                    }
+                  } finally {
+                    setTestingNotifications(false);
+                  }
+                }}
+                className="w-full min-h-[44px] px-4 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] disabled:opacity-60 text-[#0E1F3D] text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+              >
+                <BellRing className="w-4 h-4 shrink-0" />
+                <span>
+                  {testingNotifications ? 'Sending Test Alert…' : 'Test Phone Notification'}
+                </span>
+              </button>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -1248,7 +1482,10 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                   setSoundPrefs(next);
                   if (!next.soundEnabled) {
                     stopIncomingCallRingtone();
+                    stopMessageAlertPreview();
                     setPreviewingRingtone(false);
+                    setPreviewingRingtoneId(null);
+                    setPreviewingMessageCustom(false);
                   } else {
                     void playMessageAlert({ kind: 'message' });
                   }
@@ -1256,13 +1493,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 className="min-h-[46px] px-3 py-2 rounded-xl bg-white border border-slate-200 flex items-center justify-between text-xs font-bold text-[#0E1F3D]"
               >
                 <span>Notification Sound</span>
-                <span
-                  className={`px-2.5 py-0.5 rounded-md ${
-                    soundPrefs.soundEnabled
-                      ? 'bg-emerald-50 text-emerald-700'
-                      : 'bg-slate-100 text-slate-500'
-                  }`}
-                >
+                <span className={soundPrefs.soundEnabled ? 'text-emerald-700' : 'text-slate-500'}>
                   {soundPrefs.soundEnabled ? 'ON' : 'OFF'}
                 </span>
               </button>
@@ -1279,264 +1510,374 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 className="min-h-[46px] px-3 py-2 rounded-xl bg-white border border-slate-200 flex items-center justify-between text-xs font-bold text-[#0E1F3D]"
               >
                 <span>Vibration</span>
-                <span
-                  className={`px-2.5 py-0.5 rounded-md ${
-                    soundPrefs.vibrationEnabled
-                      ? 'bg-emerald-50 text-emerald-700'
-                      : 'bg-slate-100 text-slate-500'
-                  }`}
-                >
+                <span className={soundPrefs.vibrationEnabled ? 'text-emerald-700' : 'text-slate-500'}>
                   {soundPrefs.vibrationEnabled ? 'ON' : 'OFF'}
                 </span>
               </button>
-            </div>
 
-            {/* Incoming Message Sound */}
-            <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-bold text-[#0E1F3D] flex items-center gap-1.5">
-                  <BellRing className="w-3.5 h-3.5 text-[#D4AF37]" />
-                  <span>Incoming Message Sound</span>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = saveSoundPrefs({
+                    ...soundPrefs,
+                    popUpBannersEnabled: !soundPrefs.popUpBannersEnabled,
+                  });
+                  setSoundPrefs(next);
+                }}
+                className="min-h-[46px] px-3 py-2 rounded-xl bg-white border border-slate-200 flex items-center justify-between text-xs font-bold text-[#0E1F3D]"
+              >
+                <span>Top Pop-Up Banners</span>
+                <span className={soundPrefs.popUpBannersEnabled ? 'text-emerald-700' : 'text-slate-500'}>
+                  {soundPrefs.popUpBannersEnabled ? 'ON' : 'OFF'}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    unlockNotificationAudio();
-                    void playMessageAlert({ kind: 'message' });
-                  }}
-                  className="min-h-[36px] px-3 rounded-lg bg-[#0E1F3D] text-[#D4AF37] text-[11px] font-bold shrink-0"
-                >
-                  Test Tone
-                </button>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {(['chime', 'bell', 'spark'] as BuiltInMessageToneId[]).map((toneId) => (
-                  <button
-                    key={toneId}
-                    type="button"
-                    onClick={() => {
-                      unlockNotificationAudio();
-                      const next = saveSoundPrefs({
-                        ...soundPrefs,
-                        soundEnabled: true,
-                        messageToneId: toneId,
-                      });
-                      setSoundPrefs(next);
-                      void playMessageAlert({ kind: 'message', forceToneId: toneId });
-                    }}
-                    className={`min-h-[38px] px-3 rounded-lg text-[11px] font-bold capitalize border ${
-                      soundPrefs.messageToneId === toneId
-                        ? 'bg-[#0E1F3D] text-[#D4AF37] border-[#0E1F3D]'
-                        : 'bg-[#F8FAFC] text-[#0E1F3D] border-slate-200'
-                    }`}
-                  >
-                    {toneId}
-                  </button>
-                ))}
-                <label
-                  className={`min-h-[38px] px-3 rounded-lg text-[11px] font-bold border cursor-pointer inline-flex items-center gap-1.5 ${
-                    soundPrefs.messageToneId === 'custom'
-                      ? 'bg-[#0E1F3D] text-[#D4AF37] border-[#0E1F3D]'
-                      : 'border-[#D4AF37] bg-[#D4AF37]/15 text-[#0E1F3D]'
-                  }`}
-                >
-                  <Upload className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate max-w-[200px]">
-                    {soundPrefs.messageToneId === 'custom' && soundPrefs.customMessageToneName
-                      ? soundPrefs.customMessageToneName
-                      : 'Choose Song from Phone Music Library'}
-                  </span>
-                  <input
-                    type="file"
-                    accept="audio/*"
-                    onChange={(e) => void handleCustomAudioUpload('message', e)}
-                    className="hidden"
-                  />
-                </label>
-                {soundPrefs.customMessageToneName && (
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const next = await clearCustomAudioTone('message');
-                      setSoundPrefs(next);
-                      onToast('Custom message song cleared — restored built-in chime.');
-                    }}
-                    className="min-h-[38px] px-2.5 rounded-lg bg-slate-100 hover:bg-rose-50 text-slate-600 hover:text-rose-700 text-[11px] font-bold inline-flex items-center gap-1"
-                    aria-label="Remove custom message song"
-                    title="Remove custom message song"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                    <span>Reset</span>
-                  </button>
-                )}
-              </div>
-            </div>
+              </button>
 
-            {/* Incoming Call Ringtone */}
-            <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = saveSoundPrefs({
+                    ...soundPrefs,
+                    showMessagePreview: !soundPrefs.showMessagePreview,
+                  });
+                  setSoundPrefs(next);
+                }}
+                className="min-h-[46px] px-3 py-2 rounded-xl bg-white border border-slate-200 flex items-center justify-between text-xs font-bold text-[#0E1F3D]"
+              >
+                <span>Show Message Preview</span>
+                <span className={soundPrefs.showMessagePreview ? 'text-emerald-700' : 'text-slate-500'}>
+                  {soundPrefs.showMessagePreview ? 'ON' : 'OFF'}
+                </span>
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-500 leading-snug -mt-1">
+              Pop-ups, sound, vibration, and previews are ON automatically until you switch them off. Turn off Show Message Preview to hide message text behind pop-ups.
+            </p>
+
+            {/* 1. Incoming Call Ringtone Picker (4 Built-In Tones + Phone Music Library) */}
+            <div className="p-3.5 rounded-xl bg-white border border-slate-200 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-bold text-[#0E1F3D] flex items-center gap-1.5">
                   <Music className="w-3.5 h-3.5 text-[#D4AF37]" />
                   <span>Incoming Call Ringtone</span>
                 </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    unlockNotificationAudio();
-                    if (previewingRingtone) {
-                      stopIncomingCallRingtone();
-                      setPreviewingRingtone(false);
-                    } else {
-                      setPreviewingRingtone(true);
-                      void startIncomingCallRingtone();
-                    }
-                  }}
-                  className={`min-h-[36px] px-3 rounded-lg text-[11px] font-bold shrink-0 ${
-                    previewingRingtone
-                      ? 'bg-rose-600 text-white'
-                      : 'bg-[#0E1F3D] text-[#D4AF37]'
-                  }`}
-                >
-                  {previewingRingtone ? 'Stop Ring' : 'Preview Ring'}
-                </button>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {(['classic', 'marimba', 'pulse'] as BuiltInRingtoneId[]).map((ringId) => (
+                {previewingRingtone && (
                   <button
-                    key={ringId}
                     type="button"
                     onClick={() => {
-                      unlockNotificationAudio();
-                      const next = saveSoundPrefs({
-                        ...soundPrefs,
-                        soundEnabled: true,
-                        ringtoneId: ringId,
-                      });
-                      setSoundPrefs(next);
-                      setPreviewingRingtone(true);
-                      void startIncomingCallRingtone(ringId);
-                    }}
-                    className={`min-h-[38px] px-3 rounded-lg text-[11px] font-bold capitalize border ${
-                      soundPrefs.ringtoneId === ringId
-                        ? 'bg-[#0E1F3D] text-[#D4AF37] border-[#0E1F3D]'
-                        : 'bg-[#F8FAFC] text-[#0E1F3D] border-slate-200'
-                    }`}
-                  >
-                    {ringId}
-                  </button>
-                ))}
-                <label
-                  className={`min-h-[38px] px-3 rounded-lg text-[11px] font-bold border cursor-pointer inline-flex items-center gap-1.5 ${
-                    soundPrefs.ringtoneId === 'custom'
-                      ? 'bg-[#0E1F3D] text-[#D4AF37] border-[#0E1F3D]'
-                      : 'border-[#D4AF37] bg-[#D4AF37]/15 text-[#0E1F3D]'
-                  }`}
-                >
-                  <Upload className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate max-w-[200px]">
-                    {soundPrefs.ringtoneId === 'custom' && soundPrefs.customRingtoneName
-                      ? soundPrefs.customRingtoneName
-                      : 'Choose Song from Phone Music Library'}
-                  </span>
-                  <input
-                    type="file"
-                    accept="audio/*"
-                    onChange={(e) => void handleCustomAudioUpload('ringtone', e)}
-                    className="hidden"
-                  />
-                </label>
-                {soundPrefs.customRingtoneName && (
-                  <button
-                    type="button"
-                    onClick={async () => {
                       stopIncomingCallRingtone();
                       setPreviewingRingtone(false);
-                      const next = await clearCustomAudioTone('ringtone');
-                      setSoundPrefs(next);
-                      onToast('Custom ringtone cleared — restored built-in classic ring.');
+                      setPreviewingRingtoneId(null);
                     }}
-                    className="min-h-[38px] px-2.5 rounded-lg bg-slate-100 hover:bg-rose-50 text-slate-600 hover:text-rose-700 text-[11px] font-bold inline-flex items-center gap-1"
-                    aria-label="Remove custom ringtone"
-                    title="Remove custom ringtone"
+                    className="min-h-[36px] px-3 rounded-lg bg-rose-600 text-white text-[11px] font-bold shrink-0"
                   >
-                    <X className="w-3.5 h-3.5" />
-                    <span>Reset</span>
+                    Stop Ringtone
                   </button>
                 )}
               </div>
+
+              <div className="space-y-1.5">
+                {RINGTONE_OPTIONS.map((opt) => {
+                  const isSelected = soundPrefs.ringtoneId === opt.id;
+                  const isPreviewingThis = previewingRingtone && previewingRingtoneId === opt.id;
+                  return (
+                    <div
+                      key={opt.id}
+                      className={`min-h-[44px] px-3 py-1.5 rounded-xl border flex items-center justify-between gap-2 ${
+                        isSelected
+                          ? 'bg-[#0E1F3D] text-white border-[#0E1F3D]'
+                          : 'bg-[#F8FAFC] text-[#0E1F3D] border-slate-200'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          unlockNotificationAudio();
+                          const next = saveSoundPrefs({
+                            ...soundPrefs,
+                            soundEnabled: true,
+                            ringtoneId: opt.id,
+                          });
+                          setSoundPrefs(next);
+                          stopIncomingCallRingtone();
+                          setPreviewingRingtone(true);
+                          setPreviewingRingtoneId(opt.id);
+                          void startIncomingCallRingtone(opt.id);
+                        }}
+                        className="flex-1 min-h-[36px] text-left text-xs font-bold flex items-center gap-2 min-w-0"
+                      >
+                        <CheckCircle2
+                          className={`w-4 h-4 shrink-0 ${
+                            isSelected ? 'text-[#D4AF37]' : 'text-slate-300'
+                          }`}
+                        />
+                        <span className="truncate">{opt.label}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          unlockNotificationAudio();
+                          if (isPreviewingThis) {
+                            stopIncomingCallRingtone();
+                            setPreviewingRingtone(false);
+                            setPreviewingRingtoneId(null);
+                          } else {
+                            setPreviewingRingtone(true);
+                            setPreviewingRingtoneId(opt.id);
+                            void startIncomingCallRingtone(opt.id);
+                          }
+                        }}
+                        className={`min-h-[36px] px-3 rounded-lg text-[11px] font-bold shrink-0 ${
+                          isPreviewingThis
+                            ? 'bg-rose-600 text-white'
+                            : isSelected
+                            ? 'bg-[#D4AF37] text-[#0E1F3D]'
+                            : 'bg-white border border-slate-200 text-[#0E1F3D]'
+                        }`}
+                      >
+                        {isPreviewingThis ? 'Stop' : 'Preview'}
+                      </button>
+                    </div>
+                  );
+                })}
+
+                <div
+                  className={`min-h-[44px] px-3 py-1.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${
+                    soundPrefs.ringtoneId === 'custom'
+                      ? 'bg-[#0E1F3D] text-white border-[#0E1F3D]'
+                      : 'bg-[#FFFDF7] text-[#0E1F3D] border-[#D4AF37]'
+                  }`}
+                >
+                  <label className="flex-1 min-h-[36px] cursor-pointer flex items-center gap-2 text-xs font-bold min-w-0">
+                    <Upload
+                      className={`w-4 h-4 shrink-0 ${
+                        soundPrefs.ringtoneId === 'custom' ? 'text-[#D4AF37]' : 'text-[#9A7814]'
+                      }`}
+                    />
+                    <span className="truncate">
+                      {soundPrefs.ringtoneId === 'custom' && soundPrefs.customRingtoneName
+                        ? `Song: ${soundPrefs.customRingtoneName}`
+                        : soundPrefs.customRingtoneName
+                        ? `Use Song: ${soundPrefs.customRingtoneName}`
+                        : 'Choose Song From Phone Music Library'}
+                    </span>
+                    <input
+                      type="file"
+                      accept="audio/*,.mp3,.m4a,.wav,.aac,.ogg,.flac"
+                      onChange={(e) => void handleCustomAudioUpload('ringtone', e)}
+                      className="hidden"
+                    />
+                  </label>
+                  {soundPrefs.customRingtoneName && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          unlockNotificationAudio();
+                          const isPreviewingCustom =
+                            previewingRingtone && previewingRingtoneId === 'custom';
+                          if (isPreviewingCustom) {
+                            stopIncomingCallRingtone();
+                            setPreviewingRingtone(false);
+                            setPreviewingRingtoneId(null);
+                          } else {
+                            const next = saveSoundPrefs({
+                              ...soundPrefs,
+                              soundEnabled: true,
+                              ringtoneId: 'custom',
+                            });
+                            setSoundPrefs(next);
+                            setPreviewingRingtone(true);
+                            setPreviewingRingtoneId('custom');
+                            void startIncomingCallRingtone('custom');
+                          }
+                        }}
+                        className={`min-h-[36px] px-3 rounded-lg text-[11px] font-bold ${
+                          previewingRingtone && previewingRingtoneId === 'custom'
+                            ? 'bg-rose-600 text-white'
+                            : 'bg-[#D4AF37] text-[#0E1F3D]'
+                        }`}
+                      >
+                        {previewingRingtone && previewingRingtoneId === 'custom' ? 'Stop' : 'Preview'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          stopIncomingCallRingtone();
+                          setPreviewingRingtone(false);
+                          setPreviewingRingtoneId(null);
+                          const next = await clearCustomAudioTone('ringtone');
+                          setSoundPrefs(next);
+                          onToast('Custom ringtone cleared — restored SchoolStage Classic.');
+                        }}
+                        className="min-h-[36px] px-2.5 rounded-lg bg-slate-100 hover:bg-rose-50 text-slate-700 hover:text-rose-700 text-[11px] font-bold inline-flex items-center gap-1"
+                        aria-label="Remove custom ringtone"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        <span>Reset</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
             </div>
 
-            {/* Browser / Device Background Push Notification Permission */}
-            <div className="bg-white rounded-xl border border-slate-200 p-3 space-y-2.5">
-              <div className="flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <p className="text-xs font-bold text-[#0E1F3D]">
-                    Background Push &amp; Screen Pop-Up Alerts
-                  </p>
-                  <p className="text-[11px] text-slate-600">
-                    {pushStatus === 'granted'
-                      ? 'Active on Wi-Fi & mobile data for incoming messages, calls & followed page updates even when SchoolStage is minimized.'
-                      : pushStatus === 'denied'
-                      ? 'Blocked in browser settings — allow notifications in site settings to receive background alerts.'
-                      : 'Receive pop-up alerts for messages, voice/video calls & school posts even when SchoolStage is closed.'}
-                  </p>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {pushStatus === 'granted' && (
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        unlockNotificationAudio();
-                        void playMessageAlert({ kind: 'message' });
-                        const sent = await dispatchSchoolStageNotification({
-                          title: 'SchoolStage Alerts Active',
-                          body: 'You will receive messages, calls & followed page updates right on your phone.',
-                          kind: 'message',
-                          url: '/chats',
-                          tag: `test-${Date.now()}`,
-                        });
-                        onToast(
-                          sent
-                            ? 'Test pop-up notification sent!'
-                            : 'Allow notifications in device settings to preview pop-ups.'
-                        );
-                      }}
-                      className="min-h-[40px] px-3 rounded-xl border border-slate-200 hover:border-[#0E1F3D] text-[#0E1F3D] text-xs font-bold whitespace-nowrap"
-                    >
-                      Test Pop-Up
-                    </button>
-                  )}
+            {/* 2. Message & Followed School Alert Sound Picker (4 Built-In Tones + Phone Music Library) */}
+            <div className="p-3.5 rounded-xl bg-white border border-slate-200 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-[#0E1F3D] flex items-center gap-1.5">
+                  <BellRing className="w-3.5 h-3.5 text-[#D4AF37]" />
+                  <span>Message &amp; Followed School Alert Sound</span>
+                </span>
+                {previewingMessageCustom && (
                   <button
                     type="button"
-                    disabled={pushStatus === 'unsupported'}
-                    onClick={async () => {
-                      const res = await requestPushNotificationPermission();
-                      setPushStatus(res.permission);
-                      onToast(
-                        res.granted
-                          ? 'Background push & screen pop-up notifications enabled!'
-                          : 'Notification permission not granted.'
-                      );
+                    onClick={() => {
+                      stopMessageAlertPreview();
+                      setPreviewingMessageCustom(false);
                     }}
-                    className={`min-h-[40px] px-3.5 rounded-xl text-xs font-bold shrink-0 whitespace-nowrap ${
-                      pushStatus === 'granted'
-                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                        : 'bg-[#0E1F3D] text-[#D4AF37]'
-                    }`}
+                    className="min-h-[36px] px-3 rounded-lg bg-rose-600 text-white text-[11px] font-bold shrink-0"
                   >
-                    {pushStatus === 'granted'
-                      ? 'Allowed'
-                      : pushStatus === 'unsupported'
-                      ? 'Unavailable'
-                      : 'Enable'}
+                    Stop Sound
                   </button>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                {MESSAGE_TONE_OPTIONS.map((opt) => {
+                  const isSelected =
+                    soundPrefs.messageToneId === opt.id ||
+                    (soundPrefs.messageToneId === 'bell' && opt.id === 'chime');
+                  return (
+                    <div
+                      key={opt.id}
+                      className={`min-h-[44px] px-3 py-1.5 rounded-xl border flex items-center justify-between gap-2 ${
+                        isSelected
+                          ? 'bg-[#0E1F3D] text-white border-[#0E1F3D]'
+                          : 'bg-[#F8FAFC] text-[#0E1F3D] border-slate-200'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          unlockNotificationAudio();
+                          stopMessageAlertPreview();
+                          setPreviewingMessageCustom(false);
+                          const next = saveSoundPrefs({
+                            ...soundPrefs,
+                            soundEnabled: true,
+                            messageToneId: opt.id,
+                          });
+                          setSoundPrefs(next);
+                          void playMessageAlert({ kind: 'message', forceToneId: opt.id });
+                        }}
+                        className="flex-1 min-h-[36px] text-left text-xs font-bold flex items-center gap-2 min-w-0"
+                      >
+                        <CheckCircle2
+                          className={`w-4 h-4 shrink-0 ${
+                            isSelected ? 'text-[#D4AF37]' : 'text-slate-300'
+                          }`}
+                        />
+                        <span className="truncate">{opt.label}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          unlockNotificationAudio();
+                          stopMessageAlertPreview();
+                          setPreviewingMessageCustom(false);
+                          void playMessageAlert({ kind: 'message', forceToneId: opt.id });
+                        }}
+                        className={`min-h-[36px] px-3 rounded-lg text-[11px] font-bold shrink-0 ${
+                          isSelected
+                            ? 'bg-[#D4AF37] text-[#0E1F3D]'
+                            : 'bg-white border border-slate-200 text-[#0E1F3D]'
+                        }`}
+                      >
+                        Preview
+                      </button>
+                    </div>
+                  );
+                })}
+
+                <div
+                  className={`min-h-[44px] px-3 py-1.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${
+                    soundPrefs.messageToneId === 'custom'
+                      ? 'bg-[#0E1F3D] text-white border-[#0E1F3D]'
+                      : 'bg-[#FFFDF7] text-[#0E1F3D] border-[#D4AF37]'
+                  }`}
+                >
+                  <label className="flex-1 min-h-[36px] cursor-pointer flex items-center gap-2 text-xs font-bold min-w-0">
+                    <Upload
+                      className={`w-4 h-4 shrink-0 ${
+                        soundPrefs.messageToneId === 'custom' ? 'text-[#D4AF37]' : 'text-[#9A7814]'
+                      }`}
+                    />
+                    <span className="truncate">
+                      {soundPrefs.messageToneId === 'custom' && soundPrefs.customMessageToneName
+                        ? `Song: ${soundPrefs.customMessageToneName}`
+                        : soundPrefs.customMessageToneName
+                        ? `Use Song: ${soundPrefs.customMessageToneName}`
+                        : 'Choose Song From Phone Music Library'}
+                    </span>
+                    <input
+                      type="file"
+                      accept="audio/*,.mp3,.m4a,.wav,.aac,.ogg,.flac"
+                      onChange={(e) => void handleCustomAudioUpload('message', e)}
+                      className="hidden"
+                    />
+                  </label>
+                  {soundPrefs.customMessageToneName && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          unlockNotificationAudio();
+                          if (previewingMessageCustom) {
+                            stopMessageAlertPreview();
+                            setPreviewingMessageCustom(false);
+                          } else {
+                            const next = saveSoundPrefs({
+                              ...soundPrefs,
+                              soundEnabled: true,
+                              messageToneId: 'custom',
+                            });
+                            setSoundPrefs(next);
+                            setPreviewingMessageCustom(true);
+                            void playMessageAlert({ kind: 'message', forceToneId: 'custom' });
+                          }
+                        }}
+                        className={`min-h-[36px] px-3 rounded-lg text-[11px] font-bold ${
+                          previewingMessageCustom
+                            ? 'bg-rose-600 text-white'
+                            : 'bg-[#D4AF37] text-[#0E1F3D]'
+                        }`}
+                      >
+                        {previewingMessageCustom ? 'Stop' : 'Preview'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          stopMessageAlertPreview();
+                          setPreviewingMessageCustom(false);
+                          const next = await clearCustomAudioTone('message');
+                          setSoundPrefs(next);
+                          onToast('Custom message song cleared — restored SchoolStage Classic.');
+                        }}
+                        className="min-h-[36px] px-2.5 rounded-lg bg-slate-100 hover:bg-rose-50 text-slate-700 hover:text-rose-700 text-[11px] font-bold inline-flex items-center gap-1"
+                        aria-label="Remove custom message song"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        <span>Reset</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
 
             {/* Install SchoolStage App (PWA Home Screen Install for Background Delivery) */}
-            {!pwaInstall.isInstalled && (pwaInstall.canInstall || pwaInstall.isIOS) && (
-              <div className="bg-white rounded-xl border border-[#D4AF37]/50 p-3 flex items-center justify-between gap-3">
+            {!pwaInstall.isInstalled && (
+              <div className="bg-white rounded-xl border border-[#D4AF37]/50 p-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3">
                 <div className="min-w-0 flex items-start gap-2.5">
                   <Smartphone className="w-4 h-4 text-[#D4AF37] shrink-0 mt-0.5" />
                   <div className="min-w-0">
@@ -1544,27 +1885,35 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                       Install SchoolStage on Your Phone
                     </p>
                     <p className="text-[11px] text-slate-600">
-                      {pwaInstall.isIOS
-                        ? 'Tap Safari Share then "Add to Home Screen" for instant launch and reliable notifications.'
-                        : 'Install SchoolStage to your home screen for one-tap chat launch and background push alerts.'}
+                      {pwaInstall.canInstall
+                        ? 'Install SchoolStage to your home screen for one-tap chat launch and top-bar notifications.'
+                        : pwaInstall.isIOS
+                        ? 'Tap Install SchoolStage App to view quick Safari "Add to Home Screen" steps.'
+                        : 'Install SchoolStage to your home screen for full-screen launch and offline access.'}
                     </p>
                   </div>
                 </div>
-                {pwaInstall.canInstall && (
-                  <button
-                    type="button"
-                    onClick={async () => {
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (pwaInstall.canInstall) {
                       const outcome = await pwaInstall.install();
                       if (outcome === 'accepted') {
                         onToast('SchoolStage installed on your home screen!');
+                        return;
                       }
-                    }}
-                    className="min-h-[40px] px-3.5 rounded-xl bg-[#0E1F3D] text-[#D4AF37] text-xs font-bold inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Install App</span>
-                  </button>
-                )}
+                      if (outcome === 'dismissed') {
+                        onToast('You can install SchoolStage anytime from Settings.');
+                        return;
+                      }
+                    }
+                    setInstallGuideOpen(true);
+                  }}
+                  className="min-h-[44px] px-3.5 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-[#D4AF37] text-xs font-bold inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Install SchoolStage App</span>
+                </button>
               </div>
             )}
           </div>
@@ -1774,6 +2123,36 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
             )}
           </div>
 
+          {/* Extras Section */}
+          {onOpenAboutSchoolStage && (
+            <div className="p-4 rounded-2xl bg-[#F8FAFC] border border-slate-200 space-y-2.5">
+              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                Extras
+              </h4>
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenAboutSchoolStage();
+                }}
+                className="w-full min-h-[48px] px-4 rounded-xl bg-white border border-slate-200 hover:border-[#0E1F3D] flex items-center justify-between gap-3 text-left transition-colors"
+              >
+                <span className="flex items-center gap-2.5 min-w-0">
+                  <Info className="w-4 h-4 text-[#D4AF37] shrink-0" />
+                  <span className="min-w-0">
+                    <span className="block text-sm font-bold text-[#0E1F3D]">
+                      About SchoolStage
+                    </span>
+                    <span className="block text-[11px] text-slate-500 truncate">
+                      The Flag of the Student · Global network &amp; partner overview
+                    </span>
+                  </span>
+                </span>
+                <span className="text-xs font-bold text-[#9A7814] shrink-0">View</span>
+              </button>
+            </div>
+          )}
+
           {/* Log Out / Switch Account */}
           <div className="pt-2 border-t border-slate-200">
             <button
@@ -1794,20 +2173,34 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
 
   if (inline) {
     return (
-      <div className="max-w-3xl mx-auto px-3 sm:px-4 pt-4 pb-8" aria-label="Member Profile & Settings">
-        {cardContent}
-      </div>
+      <>
+        <div className="max-w-3xl mx-auto px-3 sm:px-4 pt-4 pb-8" aria-label="Member Profile & Settings">
+          {cardContent}
+        </div>
+        <InstallGuideModal
+          isOpen={installGuideOpen}
+          onClose={() => setInstallGuideOpen(false)}
+          isIOS={pwaInstall.isIOS}
+        />
+      </>
     );
   }
 
   return (
-    <div
-      className="fixed inset-0 z-50 bg-[#0E1F3D]/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-label="User profile card"
-    >
-      {cardContent}
-    </div>
+    <>
+      <div
+        className="fixed inset-0 z-50 bg-[#0E1F3D]/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-label="User profile card"
+      >
+        {cardContent}
+      </div>
+      <InstallGuideModal
+        isOpen={installGuideOpen}
+        onClose={() => setInstallGuideOpen(false)}
+        isIOS={pwaInstall.isIOS}
+      />
+    </>
   );
 };

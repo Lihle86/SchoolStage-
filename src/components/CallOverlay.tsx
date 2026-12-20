@@ -56,13 +56,15 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
-  const [expandedIncoming, setExpandedIncoming] = useState(false);
+  const [expandedIncoming, setExpandedIncoming] = useState(true);
 
   useEffect(() => {
-    if (!session || session.status !== 'ringing') {
+    if (session?.direction === 'incoming' && session?.status === 'ringing') {
+      setExpandedIncoming(true);
+    } else {
       setExpandedIncoming(false);
     }
-  }, [session?.callId, session?.status]);
+  }, [session?.callId, session?.direction, session?.status]);
 
   useEffect(() => {
     if (localVideoRef.current) {
@@ -190,43 +192,51 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
     return (
       <div
-        className="fixed inset-0 z-[60] bg-[#0E1F3D]/92 backdrop-blur-md flex items-center justify-center p-4"
+        className="fixed inset-0 z-[70] bg-gradient-to-b from-[#0E1F3D] via-[#0B1933] to-[#081326] text-white flex flex-col items-center justify-between p-5 sm:p-8"
         role="dialog"
         aria-modal="true"
         aria-label={t.incomingCall}
       >
-        <div className="w-full max-w-sm bg-[#0E1F3D] border-2 border-[#D4AF37] rounded-3xl p-6 text-white text-center shadow-2xl space-y-6">
-          <div className="flex items-center justify-between">
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-[#D4AF37]">
-              <ShieldCheck className="w-3.5 h-3.5" />
-              <span>{t.incomingCall}</span>
+        <div className="w-full max-w-md flex items-center justify-between pt-2">
+          <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#D4AF37]">
+            <ShieldCheck className="w-4 h-4 shrink-0" />
+            <span>
+              Incoming {session.callType === 'video' ? 'Video' : 'Voice'} Call · SchoolStage
             </span>
-            <button
-              type="button"
-              onClick={() => setExpandedIncoming(false)}
-              className="min-h-[36px] px-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-[11px] font-bold text-slate-200 whitespace-nowrap"
-            >
-              Minimize Banner
-            </button>
-          </div>
+          </span>
+          <button
+            type="button"
+            onClick={() => setExpandedIncoming(false)}
+            className="min-h-[44px] px-3 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold text-slate-200 whitespace-nowrap"
+          >
+            Minimize
+          </button>
+        </div>
 
-          <div className="flex flex-col items-center gap-3">
-            <div className="p-1.5 rounded-full border-2 border-[#D4AF37]">
+        <div className="flex flex-col items-center text-center gap-5 my-auto max-w-sm">
+          <div className="relative">
+            <div className="absolute -inset-4 rounded-full border-2 border-[#D4AF37]/35 animate-ping" />
+            <div className="relative p-1.5 rounded-full border-2 border-[#D4AF37] bg-[#0E1F3D] shadow-[0_0_40px_rgba(212,175,55,0.3)]">
               <UserAvatar avatarKey={session.peerAvatarKey} name={session.peerName} size="xl" />
             </div>
-            <div>
-              <h3 className="font-display font-bold text-2xl">{session.peerName}</h3>
-              <p className="text-sm text-[#D4AF37] font-semibold mt-0.5">
-                {session.callType === 'video' ? t.videoCall : t.voiceCall}
-              </p>
-            </div>
           </div>
+          <div className="space-y-1.5">
+            <h2 className="font-display font-bold text-3xl text-white">{session.peerName}</h2>
+            <p className="text-sm text-[#D4AF37] font-bold">
+              {session.callType === 'video' ? t.videoCall : t.voiceCall}
+            </p>
+            <p className="text-xs text-slate-300">
+              Ringing on SchoolStage · Encrypted WebRTC Call
+            </p>
+          </div>
+        </div>
 
-          <div className="grid grid-cols-3 gap-3 pt-2">
+        <div className="w-full max-w-md pb-4 space-y-2.5">
+          <div className="grid grid-cols-2 gap-3.5">
             <button
               type="button"
               onClick={onDeclineCall}
-              className="flex flex-col items-center gap-1.5 min-h-[64px] rounded-2xl bg-rose-600 hover:bg-rose-700 text-white justify-center p-2 font-bold text-xs"
+              className="flex flex-col items-center gap-1.5 min-h-[76px] rounded-2xl bg-rose-600 hover:bg-rose-700 active:scale-[0.98] text-white justify-center p-3 font-bold text-sm shadow-lg transition-all"
             >
               <PhoneOff className="w-6 h-6" />
               <span>Decline</span>
@@ -234,22 +244,28 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
             <button
               type="button"
-              onClick={() => onAcceptCall('audio')}
-              className="flex flex-col items-center gap-1.5 min-h-[64px] rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white justify-center p-2 font-bold text-xs"
+              onClick={() => onAcceptCall(session.callType)}
+              className="flex flex-col items-center gap-1.5 min-h-[76px] rounded-2xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.98] text-white justify-center p-3 font-bold text-sm border-2 border-[#D4AF37] shadow-lg transition-all"
             >
-              <Phone className="w-6 h-6" />
-              <span>Voice</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onAcceptCall('video')}
-              className="flex flex-col items-center gap-1.5 min-h-[64px] rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white justify-center p-2 font-bold text-xs border border-[#D4AF37]"
-            >
-              <Video className="w-6 h-6" />
-              <span>Video</span>
+              {session.callType === 'video' ? (
+                <Video className="w-6 h-6" />
+              ) : (
+                <Phone className="w-6 h-6" />
+              )}
+              <span>Answer</span>
             </button>
           </div>
+
+          {session.callType === 'video' && (
+            <button
+              type="button"
+              onClick={() => onAcceptCall('audio')}
+              className="w-full min-h-[44px] rounded-xl bg-white/10 hover:bg-white/20 text-slate-100 text-xs font-bold flex items-center justify-center gap-2 transition-colors"
+            >
+              <Phone className="w-4 h-4 text-emerald-400" />
+              <span>Answer with Voice Only</span>
+            </button>
+          )}
         </div>
       </div>
     );

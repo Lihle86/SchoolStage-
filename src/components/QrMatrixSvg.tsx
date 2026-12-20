@@ -1,49 +1,77 @@
-import React from 'react';
-import { QrCode } from 'lucide-react';
+import React, { useMemo } from 'react';
+import QRCode from 'qrcode';
 
-// Deterministic 21x21 QR-like SVG matrix based on a seed string
-export function buildQrMatrix(seedStr: string): boolean[][] {
-  const size = 21;
-  const grid: boolean[][] = Array.from({ length: size }, () => Array(size).fill(false));
-
-  const placeFinder = (r0: number, c0: number) => {
-    for (let r = 0; r < 7; r++) {
-      for (let c = 0; c < 7; c++) {
-        const isBorder = r === 0 || r === 6 || c === 0 || c === 6;
-        const isCenter = r >= 2 && r <= 4 && c >= 2 && c <= 4;
-        grid[r0 + r][c0 + c] = isBorder || isCenter;
-      }
-    }
-  };
-
-  placeFinder(0, 0);
-  placeFinder(0, size - 7);
-  placeFinder(size - 7, 0);
-
-  let hash = 2166136261;
-  for (let i = 0; i < seedStr.length; i++) {
-    hash ^= seedStr.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-
+export function buildQrMatrix(value: string): boolean[][] {
+  const cleanValue = (value || 'https://schoolstages.org').trim() || 'https://schoolstages.org';
+  const qr = QRCode.create(cleanValue, { errorCorrectionLevel: 'M' });
+  const size = qr.modules.size;
+  const grid: boolean[][] = [];
   for (let r = 0; r < size; r++) {
+    const row: boolean[] = [];
     for (let c = 0; c < size; c++) {
-      const inTopLeft = r < 8 && c < 8;
-      const inTopRight = r < 8 && c >= size - 8;
-      const inBottomLeft = r >= size - 8 && c < 8;
-      if (inTopLeft || inTopRight || inBottomLeft) continue;
-
-      if (r === 6 || c === 6) {
-        grid[r][c] = (r + c) % 2 === 0;
-        continue;
-      }
-
-      hash ^= (r * 31 + c * 17) & 0xff;
-      hash = Math.imul(hash, 16777619);
-      grid[r][c] = ((hash >>> 3) & 1) === 1;
+      row.push(Boolean(qr.modules.get(r, c)));
     }
+    grid.push(row);
   }
   return grid;
+}
+
+export async function exportQrCardPngDataUrl(
+  url: string,
+  heading = 'SchoolStage',
+  subheading = 'Scan with your phone camera'
+): Promise<string> {
+  const qrCanvas = document.createElement('canvas');
+  await QRCode.toCanvas(qrCanvas, url, {
+    width: 420,
+    margin: 2,
+    errorCorrectionLevel: 'M',
+    color: {
+      dark: '#0E1F3D',
+      light: '#FFFFFF',
+    },
+  });
+
+  const width = 520;
+  const height = 620;
+  const card = document.createElement('canvas');
+  card.width = width;
+  card.height = height;
+  const ctx = card.getContext('2d');
+  if (!ctx) return qrCanvas.toDataURL('image/png');
+
+  ctx.fillStyle = '#0E1F3D';
+  ctx.fillRect(0, 0, width, height);
+
+  ctx.strokeStyle = '#D4AF37';
+  ctx.lineWidth = 6;
+  ctx.strokeRect(14, 14, width - 28, height - 28);
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = 'bold 30px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(heading, width / 2, 66);
+
+  ctx.fillStyle = '#D4AF37';
+  ctx.font = 'bold 14px sans-serif';
+  ctx.fillText('THE FLAG OF THE STUDENT', width / 2, 92);
+
+  const qrBoxSize = 420;
+  const qrX = (width - qrBoxSize) / 2;
+  const qrY = 114;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(qrX, qrY, qrBoxSize, qrBoxSize);
+  ctx.drawImage(qrCanvas, qrX, qrY, qrBoxSize, qrBoxSize);
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = 'bold 17px sans-serif';
+  ctx.fillText(subheading, width / 2, 566);
+
+  ctx.fillStyle = '#D4AF37';
+  ctx.font = '15px monospace';
+  ctx.fillText(url.length > 42 ? `${url.slice(0, 39)}...` : url, width / 2, 592);
+
+  return card.toDataURL('image/png');
 }
 
 interface QrMatrixSvgProps {
@@ -54,32 +82,39 @@ interface QrMatrixSvgProps {
 
 export const QrMatrixSvg: React.FC<QrMatrixSvgProps> = ({
   seed,
-  sizeClass = 'w-44 h-44',
+  sizeClass = 'w-48 h-48',
   ariaLabel,
 }) => {
-  const matrix = buildQrMatrix(seed);
+  const matrix = useMemo(() => buildQrMatrix(seed), [seed]);
+  const size = matrix.length;
+  const quiet = 2;
+  const viewSize = size + quiet * 2;
 
   return (
-    <div className="relative bg-white p-3 rounded-xl border border-slate-200 inline-block">
+    <div className="relative bg-white p-3 rounded-2xl border border-slate-200 inline-block shadow-sm">
       <svg
-        viewBox="0 0 21 21"
+        viewBox={`0 0 ${viewSize} ${viewSize}`}
         className={sizeClass}
         shapeRendering="crispEdges"
         role="img"
-        aria-label={ariaLabel || `QR Code for ${seed}`}
+        aria-label={ariaLabel || `Scannable QR Code for ${seed}`}
       >
-        <rect width="21" height="21" fill="#FFFFFF" />
+        <rect width={viewSize} height={viewSize} fill="#FFFFFF" />
         {matrix.map((row, r) =>
           row.map((on, c) =>
-            on ? <rect key={`${r}-${c}`} x={c} y={r} width="1" height="1" fill="#0E1F3D" /> : null
+            on ? (
+              <rect
+                key={`${r}-${c}`}
+                x={c + quiet}
+                y={r + quiet}
+                width="1"
+                height="1"
+                fill="#0E1F3D"
+              />
+            ) : null
           )
         )}
       </svg>
-      <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-        <div className="w-8 h-8 rounded-lg bg-[#0E1F3D] border-2 border-[#D4AF37] flex items-center justify-center shadow">
-          <QrCode className="w-4 h-4 text-[#D4AF37]" />
-        </div>
-      </div>
     </div>
   );
 };

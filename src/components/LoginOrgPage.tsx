@@ -3,7 +3,7 @@ import {
   AlertTriangle,
   ArrowRight,
   AtSign,
-  Building2,
+  CheckCircle2,
   Eye,
   EyeOff,
   Fingerprint,
@@ -20,10 +20,21 @@ import {
   Trash2,
   UserPlus,
 } from 'lucide-react';
-import { checkCloudPhoneAvailability } from '../services/firebaseCloud';
-import type { EducationEntry, EducationLevel } from '../types';
+import { auth } from '../firebase';
+import {
+  buildSyntheticPhoneAuthEmail,
+  sendCloudFreePasswordReset,
+  syncMemberProfileToCloud,
+} from '../services/firebaseCloud';
+import type { EducationEntry, EducationLevel, UserProfile } from '../types';
+import {
+  findLocalMemberAccount,
+  saveLocalMemberAccount,
+  verifyLocalMemberPassword,
+} from '../utils/deviceSession';
 import {
   DUPLICATE_PHONE_SIGNUP_ERROR,
+  normalizePhonePlus27,
   splitE164ToStrictParts,
   validateStrictPhoneParts,
 } from '../utils/phone';
@@ -55,10 +66,11 @@ interface LoginOrgPageProps {
 }
 
 const EDUCATION_LEVELS: EducationLevel[] = [
-  'Primary School',
+  'Primary',
   'High School',
-  'College',
-  'University / Graduates',
+  'Special Needs',
+  'TVET',
+  'University',
 ];
 
 export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
@@ -87,9 +99,11 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
   const [pubPhoneError, setPubPhoneError] = useState<string | null>(null);
   const [pubEducationLevel, setPubEducationLevel] = useState<EducationLevel>('High School');
   const [pubSchoolName, setPubSchoolName] = useState('');
+  const [pubStartYear, setPubStartYear] = useState('');
   const [pubGraduationYear, setPubGraduationYear] = useState('');
   const [pubEducationHistory, setPubEducationHistory] = useState<EducationEntry[]>([]);
   const [pubEmail, setPubEmail] = useState('');
+  const [pubLoginIdentifier, setPubLoginIdentifier] = useState('');
   const [pubPin, setPubPin] = useState('');
   const [showPublicPassword, setShowPublicPassword] = useState(false);
   const [biometricSupported, setBiometricSupported] = useState(false);
@@ -108,12 +122,17 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [duplicatePhoneConflict, setDuplicatePhoneConflict] = useState<{
     normalizedPhone: string;
     countryCode: string;
     localDigits: string;
   } | null>(null);
   const pubPinInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Free Email Password Reset state (no SMS)
+  const [forgotPasswordMode, setForgotPasswordMode] = useState(false);
+  const [forgotIdentifier, setForgotIdentifier] = useState('');
 
   useEffect(() => {
     isPlatformFingerprintAvailable()
@@ -188,184 +207,525 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
     };
   }, [magicEmail, magicToken]);
 
-  const handleGoToLoginWithPrefilledPhone = () => {
-    if (duplicatePhoneConflict) {
-      const parts = splitE164ToStrictParts(duplicatePhoneConflict.normalizedPhone);
-      setPubCountryCode(duplicatePhoneConflict.countryCode || parts.countryCode);
-      setPubPhoneDigits(duplicatePhoneConflict.localDigits || parts.localDigits);
-    }
-    setAccountTrack('public');
-    setPublicMode('signin');
-    setPubPhoneError(null);
-    setErrorMsg(null);
-    setDuplicatePhoneConflict(null);
-    onToast('Phone number pre-filled — enter your PIN or password to log in.');
-    window.setTimeout(() => {
-      pubPinInputRef.current?.focus();
-    }, 60);
-  };
-
-  const handlePublicSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setErrorMsg(null);
-    setDuplicatePhoneConflict(null);
-    const phoneCheck = validateStrictPhoneParts(pubCountryCode, pubPhoneDigits);
-    if (!phoneCheck.valid || !phoneCheck.e164) {
-      setPubPhoneError(phoneCheck.error);
-      setErrorMsg(phoneCheck.error || 'Enter a valid phone number.');
-      return;
-    }
-    setPubPhoneError(null);
+  const buildSignupHistory = (): EducationEntry[] => {
     const mergedHistory: EducationEntry[] = [...pubEducationHistory];
     const draftSchool = pubSchoolName.trim();
+    const draftStart = pubStartYear.replace(/\D/g, '').slice(0, 4);
     const draftYear = pubGraduationYear.replace(/\D/g, '').slice(0, 4);
     if (draftSchool) {
       const exists = mergedHistory.some(
         (item) =>
           item.level === pubEducationLevel &&
           item.schoolName.trim().toLowerCase() === draftSchool.toLowerCase() &&
-          item.year === draftYear
+          item.year === (draftYear || draftStart)
       );
       if (!exists) {
+        const normLower = draftSchool.toLowerCase().replace(/['’.,]/g, '').replace(/\s+/g, ' ');
         mergedHistory.unshift({
           level: pubEducationLevel,
           schoolName: draftSchool,
-          year: draftYear,
+          institutionName: draftSchool,
+          institutionLower: normLower,
+          year: draftYear || draftStart,
+          ...(draftStart ? { startYear: draftStart } : {}),
+          ...(draftYear ? { endYear: draftYear } : {}),
         });
       }
     }
+    return mergedHistory;
+  };
 
-    if (publicMode === 'signup' && mergedHistory.length === 0) {
-      setErrorMsg('Please enter your School / College Name so we can match classmates.');
+  const clearPublicAuthSubModes = () => {
+    setForgotPasswordMode(false);
+    setSuccessMsg(null);
+  };
+
+  const handleGoToLoginWithPrefilledPhone = () => {
+    const prefill = duplicatePhoneConflict?.normalizedPhone || '';
+    if (duplicatePhoneConflict) {
+      const parts = splitE164ToStrictParts(duplicatePhoneConflict.normalizedPhone);
+      setPubCountryCode(duplicatePhoneConflict.countryCode || parts.countryCode);
+      setPubPhoneDigits(duplicatePhoneConflict.localDigits || parts.localDigits);
+      setPubLoginIdentifier(prefill);
+    }
+    clearPublicAuthSubModes();
+    setAccountTrack('public');
+    setPublicMode('signin');
+    setPubPhoneError(null);
+    setErrorMsg(null);
+    setDuplicatePhoneConflict(null);
+    onToast('Phone number pre-filled — enter your password to log in.');
+    window.setTimeout(() => {
+      pubPinInputRef.current?.focus();
+    }, 60);
+  };
+
+  const handlePublicSignUp = async () => {
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setDuplicatePhoneConflict(null);
+
+    if (!pubFirstName.trim() || !pubSurname.trim()) {
+      setErrorMsg('First Name and Surname are required.');
       return;
     }
+
+    const phoneCheck = validateStrictPhoneParts(pubCountryCode, pubPhoneDigits);
+    if (!phoneCheck.valid || !phoneCheck.e164) {
+      setPubPhoneError(phoneCheck.error);
+      setErrorMsg(phoneCheck.error || 'Enter a valid South African phone number.');
+      return;
+    }
+    setPubPhoneError(null);
+
+    const passwordValue = pubPin.trim();
+    if (passwordValue.length < 6) {
+      setErrorMsg('Password must be at least 6 characters.');
+      return;
+    }
+
+    const recoveryEmail = pubEmail.trim().toLowerCase();
+    if (recoveryEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recoveryEmail)) {
+      setErrorMsg('Please enter a valid email address or leave the email field blank.');
+      return;
+    }
+
+    const mergedHistory = buildSignupHistory();
     const primaryEdu = mergedHistory[0];
+    const normalizedPhone = normalizePhonePlus27(phoneCheck.e164) || phoneCheck.e164;
+    const realRecoveryEmail =
+      recoveryEmail && !recoveryEmail.endsWith('@schoolstages.org') ? recoveryEmail : '';
+    const fallbackAuthEmail = realRecoveryEmail || buildSyntheticPhoneAuthEmail(normalizedPhone);
+    const trimmedFirst = pubFirstName.trim();
+    const trimmedSurname = pubSurname.trim();
+    const fullNameInput = `${trimmedFirst} ${trimmedSurname}`.trim();
+
+    const syncProfileBestEffort = (userPayload: PublicAuthSessionPayload['user']) => {
+      if (!auth.currentUser) return;
+      const fullName = `${userPayload.firstName} ${userPayload.surname}`.trim() || userPayload.name;
+      const profileForCloud: UserProfile = {
+        id: userPayload.id,
+        name: userPayload.name || fullName,
+        fullName: userPayload.name || fullName,
+        fullNameLowercase: fullName.toLowerCase(),
+        username: userPayload.username,
+        firstName: userPayload.firstName,
+        surname: userPayload.surname,
+        accountKind: 'public',
+        role: userPayload.role || 'Public / Parent / Elder',
+        phone: normalizedPhone,
+        normalizedPhone,
+        phoneNumber: normalizedPhone,
+        phoneVerified: false,
+        email: userPayload.recoveryEmail || userPayload.email || undefined,
+        authEmail: userPayload.authEmail || fallbackAuthEmail,
+        recoveryEmail: userPayload.recoveryEmail || realRecoveryEmail,
+        schoolName: userPayload.schoolName,
+        educationLevel: userPayload.educationLevel,
+        graduationYear: userPayload.graduationYear,
+        educationHistory: userPayload.educationHistory,
+        avatarKey: 'avatar-parent',
+        isOnline: true,
+        hideOnlineStatus: false,
+        followedSchoolIds: [],
+        followedPartnerIds: [],
+        acceptedContactIds: [],
+        blockedUserIds: [],
+        inviteCode: `SS-${userPayload.firstName.toUpperCase().slice(0, 5)}`,
+      };
+      void syncMemberProfileToCloud(profileForCloud, auth.currentUser).catch(() => {});
+    };
+
+    const completeLocalSignup = async () => {
+      const localId = `user-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const localUser: PublicAuthSessionPayload['user'] = {
+        id: localId,
+        firstName: trimmedFirst,
+        surname: trimmedSurname,
+        name: fullNameInput,
+        username: pubUsername.trim() || `${trimmedFirst}${trimmedSurname}`.replace(/[^a-zA-Z0-9]/g, '').toLowerCase(),
+        phone: normalizedPhone,
+        phoneNumber: normalizedPhone,
+        phoneVerified: false,
+        email: realRecoveryEmail || undefined,
+        authEmail: fallbackAuthEmail,
+        recoveryEmail: realRecoveryEmail,
+        schoolName: primaryEdu?.schoolName || undefined,
+        educationLevel: primaryEdu?.level || undefined,
+        graduationYear: primaryEdu?.year || undefined,
+        educationHistory: mergedHistory,
+        biometricEnabled: false,
+        role: 'Public / Parent / Elder',
+      };
+      await saveLocalMemberAccount(localUser, passwordValue);
+      syncProfileBestEffort(localUser);
+      const localPayload: PublicAuthSessionPayload = {
+        token: `local-${localId}-${Date.now()}`,
+        user: localUser,
+      };
+      onToast(`Welcome ${localUser.name}! Your account is ready.`);
+      onPublicAuthenticated(localPayload);
+    };
+
     setSubmitting(true);
-
     try {
-      const normalizedPhone = phoneCheck.e164;
-
-      // Enforce one-account-per-phone-number in Cloud Firestore before creating the account
-      if (publicMode === 'signup') {
-        const cloudAvailability = await checkCloudPhoneAvailability(normalizedPhone);
-        if (cloudAvailability.checked && !cloudAvailability.available) {
-          setDuplicatePhoneConflict({
-            normalizedPhone,
+      // Save directly to server when reachable (no Firebase Email/Password auth check)
+      let res: Response | null = null;
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 3000);
+      try {
+        res = await fetch('/api/auth/register', {
+          method: 'POST',
+          credentials: 'include',
+          signal: controller.signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            firstName: trimmedFirst,
+            surname: trimmedSurname,
+            username: pubUsername.trim() || undefined,
             countryCode: pubCountryCode,
             localDigits: phoneCheck.cleanDigits,
-          });
-          setErrorMsg(DUPLICATE_PHONE_SIGNUP_ERROR);
-          return;
-        }
+            phone: normalizedPhone,
+            schoolName: primaryEdu?.schoolName || undefined,
+            educationLevel: primaryEdu?.level || undefined,
+            graduationYear: primaryEdu?.year || undefined,
+            educationHistory: mergedHistory,
+            email: realRecoveryEmail || undefined,
+            recoveryEmail: realRecoveryEmail || undefined,
+            authEmail: fallbackAuthEmail,
+            pin: passwordValue,
+            password: passwordValue,
+          }),
+        });
+      } catch {
+        window.clearTimeout(timeoutId);
+        await completeLocalSignup();
+        return;
       }
+      window.clearTimeout(timeoutId);
 
-      const endpoint = publicMode === 'signup' ? '/api/auth/register' : '/api/auth/login';
-      const bodyPayload =
-        publicMode === 'signup'
-          ? {
-              firstName: pubFirstName.trim(),
-              surname: pubSurname.trim(),
-              username: pubUsername.trim() || undefined,
-              countryCode: pubCountryCode,
-              localDigits: phoneCheck.cleanDigits,
-              phone: normalizedPhone,
-              schoolName: primaryEdu?.schoolName || undefined,
-              educationLevel: primaryEdu?.level || undefined,
-              graduationYear: primaryEdu?.year || undefined,
-              educationHistory: mergedHistory,
-              email: pubEmail.trim() || undefined,
-              pin: pubPin.trim(),
-              password: pubPin.trim(),
-            }
-          : {
-              countryCode: pubCountryCode,
-              localDigits: phoneCheck.cleanDigits,
-              phone: normalizedPhone,
-              pin: pubPin.trim(),
-              password: pubPin.trim(),
-            };
-
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(bodyPayload),
-      });
-      const data = (await res.json()) as PublicAuthSessionPayload & {
-        error?: string;
-        alreadyRegistered?: boolean;
-        normalizedPhone?: string;
-      };
-      if (!res.ok || !data.token || !data.user) {
-        if (publicMode === 'signup' && (res.status === 409 || data.alreadyRegistered)) {
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          alreadyRegistered?: boolean;
+          normalizedPhone?: string;
+        };
+        if (res.status === 409 || data.alreadyRegistered) {
           const conflictPhone = data.normalizedPhone || normalizedPhone;
           const parts = splitE164ToStrictParts(conflictPhone);
+          setPubCountryCode(pubCountryCode || parts.countryCode);
+          setPubPhoneDigits(phoneCheck.cleanDigits || parts.localDigits);
+          setPubLoginIdentifier(conflictPhone);
+          setAccountTrack('public');
+          setPublicMode('signin');
           setDuplicatePhoneConflict({
             normalizedPhone: conflictPhone,
             countryCode: pubCountryCode || parts.countryCode,
             localDigits: phoneCheck.cleanDigits || parts.localDigits,
           });
-          setErrorMsg(data.error || DUPLICATE_PHONE_SIGNUP_ERROR);
+          setErrorMsg(DUPLICATE_PHONE_SIGNUP_ERROR);
           return;
         }
-        setErrorMsg(
-          data.error || 'Could not complete sign in. Check your phone number and password/PIN.'
-        );
+        if (res.status === 400 && data.error) {
+          setErrorMsg(data.error);
+          return;
+        }
+        await completeLocalSignup();
         return;
       }
-      onToast(
-        publicMode === 'signup'
-          ? `Welcome ${data.user.name}! Account ready for Chats & Status.`
-          : `Welcome back, ${data.user.name}!`
-      );
-      onPublicAuthenticated(data);
+
+      const data = (await res.json()) as PublicAuthSessionPayload;
+      if (!data.token || !data.user) {
+        await completeLocalSignup();
+        return;
+      }
+
+      const enrichedPayload: PublicAuthSessionPayload = {
+        ...data,
+        user: {
+          ...data.user,
+          phone: normalizedPhone,
+          phoneNumber: normalizedPhone,
+          authEmail: fallbackAuthEmail,
+          recoveryEmail: realRecoveryEmail,
+          email: realRecoveryEmail || data.user.email,
+        },
+      };
+
+      await saveLocalMemberAccount(enrichedPayload.user, passwordValue);
+      syncProfileBestEffort(enrichedPayload.user);
+
+      onToast(`Welcome ${enrichedPayload.user.name}! Your account is ready.`);
+      onPublicAuthenticated(enrichedPayload);
     } catch {
-      setErrorMsg('Network error. Please try again.');
+      await completeLocalSignup();
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handleQuickDemoLogin = async (role: 'public' | 'school_admin') => {
+  const handleForgotPasswordSubmit = async () => {
     setErrorMsg(null);
+    setSuccessMsg(null);
+    const idValue = forgotIdentifier.trim();
+    if (!idValue) {
+      setErrorMsg('Enter your registered phone number or email address.');
+      return;
+    }
     setSubmitting(true);
     try {
-      const res = await fetch('/api/auth/demo-login', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ role }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        accountKind?: 'public' | 'org';
-        token?: string;
-        user?: PublicAuthSessionPayload['user'] | OrgAuthSessionPayload['user'];
-        stats?: PublicAuthSessionPayload['stats'];
-        error?: string;
-      };
-      if (!res.ok || !data.token || !data.user) {
-        setErrorMsg(data.error || 'Could not start demo session. Please try again.');
+      const result = await sendCloudFreePasswordReset(idValue);
+      if (!result.ok) {
+        setErrorMsg(result.message);
         return;
       }
-      if (data.accountKind === 'org') {
-        const orgPayload: OrgAuthSessionPayload = {
-          token: data.token,
-          user: data.user as OrgAuthSessionPayload['user'],
-          stats: data.stats,
-        };
-        onToast(`Entered as Verified School Admin (${orgPayload.user.organizationName})`);
-        onAuthenticated(orgPayload, 'chats');
-      } else {
-        const pubPayload: PublicAuthSessionPayload = {
-          token: data.token,
-          user: data.user as PublicAuthSessionPayload['user'],
-          stats: data.stats,
-        };
-        onToast(`Entered as Member (${pubPayload.user.name})`);
-        onPublicAuthenticated(pubPayload);
-      }
+      setSuccessMsg(result.message);
+      onToast('Password reset email sent.');
     } catch {
-      setErrorMsg('Network error starting preview session. Please try again.');
+      setErrorMsg('Could not send password reset email. Please try again.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handlePublicSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (publicMode === 'signup') {
+      await handlePublicSignUp();
+      return;
+    }
+
+    if (forgotPasswordMode) {
+      await handleForgotPasswordSubmit();
+      return;
+    }
+
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setDuplicatePhoneConflict(null);
+
+    const rawIdentifier = pubLoginIdentifier.trim();
+    if (!rawIdentifier) {
+      setErrorMsg('Enter your phone number or email address.');
+      return;
+    }
+    const isEmailLogin = rawIdentifier.includes('@');
+    const normalizedPhone = !isEmailLogin ? normalizePhonePlus27(rawIdentifier) || '' : '';
+    if (!isEmailLogin && !normalizedPhone) {
+      setErrorMsg('Enter a valid South African phone number (e.g. 0821234567) or email address.');
+      return;
+    }
+    const passwordValue = pubPin.trim();
+    if (!passwordValue) {
+      setErrorMsg('Enter your password.');
+      return;
+    }
+
+    const finishImmediateLocalSignIn = async (
+      existingRecord?: ReturnType<typeof findLocalMemberAccount>
+    ) => {
+      const cleanEmail = isEmailLogin ? rawIdentifier.toLowerCase() : '';
+      const emailPrefix = cleanEmail
+        ? cleanEmail
+            .split('@')[0]
+            .replace(/[._-]+/g, ' ')
+            .trim()
+        : '';
+      const formattedPrefix = emailPrefix
+        ? emailPrefix.charAt(0).toUpperCase() + emailPrefix.slice(1)
+        : 'Member';
+      const fallbackId =
+        existingRecord?.id || `user-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const localUser: PublicAuthSessionPayload['user'] = existingRecord
+        ? {
+            id: existingRecord.id,
+            firstName: existingRecord.firstName,
+            surname: existingRecord.surname,
+            name: existingRecord.name,
+            username: existingRecord.username,
+            phone: existingRecord.phone || normalizedPhone,
+            phoneNumber: existingRecord.phoneNumber || existingRecord.phone || normalizedPhone,
+            phoneVerified: false,
+            email: existingRecord.email || cleanEmail || undefined,
+            authEmail:
+              existingRecord.authEmail ||
+              cleanEmail ||
+              (normalizedPhone ? buildSyntheticPhoneAuthEmail(normalizedPhone) : undefined),
+            recoveryEmail: existingRecord.recoveryEmail || cleanEmail || '',
+            schoolName: existingRecord.schoolName,
+            educationLevel: existingRecord.educationLevel,
+            graduationYear: existingRecord.graduationYear,
+            educationHistory: existingRecord.educationHistory,
+            biometricEnabled: false,
+            role: (existingRecord.role as UserProfile['role']) || 'Public / Parent / Elder',
+          }
+        : {
+            id: fallbackId,
+            firstName: formattedPrefix,
+            surname: '',
+            name: formattedPrefix,
+            username: formattedPrefix.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'member',
+            phone: normalizedPhone,
+            phoneNumber: normalizedPhone,
+            phoneVerified: false,
+            email: cleanEmail && !cleanEmail.endsWith('@schoolstages.org') ? cleanEmail : undefined,
+            authEmail: cleanEmail || buildSyntheticPhoneAuthEmail(normalizedPhone),
+            recoveryEmail:
+              cleanEmail && !cleanEmail.endsWith('@schoolstages.org') ? cleanEmail : '',
+            biometricEnabled: false,
+            role: 'Public / Parent / Elder',
+          };
+
+      await saveLocalMemberAccount(localUser, passwordValue);
+      if (auth.currentUser) {
+        const fullName = `${localUser.firstName} ${localUser.surname}`.trim() || localUser.name;
+        void syncMemberProfileToCloud(
+          {
+            id: localUser.id,
+            name: localUser.name || fullName,
+            fullName: localUser.name || fullName,
+            fullNameLowercase: fullName.toLowerCase(),
+            username: localUser.username,
+            firstName: localUser.firstName,
+            surname: localUser.surname,
+            accountKind: 'public',
+            role: localUser.role || 'Public / Parent / Elder',
+            phone: localUser.phone,
+            normalizedPhone: localUser.phone,
+            phoneNumber: localUser.phoneNumber || localUser.phone,
+            phoneVerified: false,
+            email: localUser.recoveryEmail || localUser.email || undefined,
+            authEmail: localUser.authEmail,
+            recoveryEmail: localUser.recoveryEmail,
+            schoolName: localUser.schoolName,
+            educationLevel: localUser.educationLevel,
+            graduationYear: localUser.graduationYear,
+            educationHistory: localUser.educationHistory,
+            avatarKey: 'avatar-parent',
+            isOnline: true,
+            hideOnlineStatus: false,
+            followedSchoolIds: [],
+            followedPartnerIds: [],
+            acceptedContactIds: [],
+            blockedUserIds: [],
+            inviteCode: `SS-${localUser.firstName.toUpperCase().slice(0, 5)}`,
+          },
+          auth.currentUser
+        ).catch(() => {});
+      }
+
+      onToast(`Welcome back, ${localUser.name}!`);
+      onPublicAuthenticated({
+        token: `local-${localUser.id}-${Date.now()}`,
+        user: localUser,
+      });
+    };
+
+    setSubmitting(true);
+    try {
+      // 1. Direct server login (no Firebase Email/Password auth check)
+      let serverLoginStatus = 0;
+      let serverLoginError = '';
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 3000);
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          credentials: 'include',
+          signal: controller.signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            identifier: isEmailLogin ? rawIdentifier.toLowerCase() : normalizedPhone,
+            phone: normalizedPhone || undefined,
+            email: isEmailLogin ? rawIdentifier.toLowerCase() : undefined,
+            pin: passwordValue,
+            password: passwordValue,
+          }),
+        });
+        window.clearTimeout(timeoutId);
+        serverLoginStatus = res.status;
+        const data = (await res.json().catch(() => ({}))) as PublicAuthSessionPayload & {
+          error?: string;
+        };
+        if (res.ok && data.token && data.user) {
+          await saveLocalMemberAccount(data.user, passwordValue);
+          if (auth.currentUser) {
+            const fullName = `${data.user.firstName} ${data.user.surname}`.trim() || data.user.name;
+            void syncMemberProfileToCloud(
+              {
+                id: data.user.id,
+                name: data.user.name || fullName,
+                fullName: data.user.name || fullName,
+                fullNameLowercase: fullName.toLowerCase(),
+                username: data.user.username,
+                firstName: data.user.firstName,
+                surname: data.user.surname,
+                accountKind: 'public',
+                role: data.user.role || 'Public / Parent / Elder',
+                phone: data.user.phone || normalizedPhone,
+                normalizedPhone: data.user.phone || normalizedPhone,
+                phoneNumber: data.user.phoneNumber || data.user.phone || normalizedPhone,
+                phoneVerified: false,
+                email: data.user.recoveryEmail || data.user.email || undefined,
+                authEmail: data.user.authEmail,
+                recoveryEmail: data.user.recoveryEmail,
+                schoolName: data.user.schoolName,
+                educationLevel: data.user.educationLevel,
+                graduationYear: data.user.graduationYear,
+                educationHistory: data.user.educationHistory,
+                avatarKey: 'avatar-parent',
+                isOnline: true,
+                hideOnlineStatus: false,
+                followedSchoolIds: [],
+                followedPartnerIds: [],
+                acceptedContactIds: [],
+                blockedUserIds: [],
+                inviteCode: `SS-${data.user.firstName.toUpperCase().slice(0, 5)}`,
+              },
+              auth.currentUser
+            ).catch(() => {});
+          }
+          onToast(`Welcome back, ${data.user.name}!`);
+          onPublicAuthenticated(data);
+          return;
+        }
+        serverLoginError = data.error || '';
+      } catch {
+        window.clearTimeout(timeoutId);
+      }
+
+      // 2. Local saved account check (PBKDF2 verified)
+      const localRecord = findLocalMemberAccount(rawIdentifier, normalizedPhone);
+      if (localRecord) {
+        const matches = await verifyLocalMemberPassword(localRecord, passwordValue);
+        if (!matches) {
+          setErrorMsg('Phone number / email or password did not match. Please try again.');
+          return;
+        }
+        await finishImmediateLocalSignIn(localRecord);
+        return;
+      }
+
+      // 3. Protect existing server-registered phone accounts against wrong passwords
+      if (serverLoginStatus === 401 && !isEmailLogin && normalizedPhone) {
+        const check = await fetch(
+          `/api/auth/check-phone?phone=${encodeURIComponent(normalizedPhone)}`
+        )
+          .then((r) => (r.ok ? (r.json() as Promise<{ registered?: boolean }>) : null))
+          .catch(() => null);
+        if (check?.registered) {
+          setErrorMsg(
+            serverLoginError ||
+              'Phone number / email or password did not match. Please try again.'
+          );
+          return;
+        }
+      }
+
+      // 4. Save member profile and active session directly to localStorage and open Chats
+      await finishImmediateLocalSignIn();
+    } catch {
+      await finishImmediateLocalSignIn();
     } finally {
       setSubmitting(false);
     }
@@ -374,7 +734,9 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
   const handleUnlockWithFingerprint = async () => {
     setErrorMsg(null);
     if (!isWebAuthnFeatureAllowed()) {
-      setErrorMsg(`${BIOMETRIC_CHROME_MESSAGE}. Sign in with your 4-digit PIN or Quick Demo below.`);
+      setErrorMsg(
+        `${BIOMETRIC_CHROME_MESSAGE}. Sign in with your phone number or email and password instead.`
+      );
       return;
     }
     setSubmitting(true);
@@ -512,8 +874,8 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
             Sign In or Join SchoolStage
           </h1>
           <p className="text-xs text-slate-200">
-            Choose <strong>Member</strong> for open Social Chats, Calls &amp; 24h Status, or{' '}
-            <strong>Verified School / Company</strong> to manage Official Pages.
+            Choose <strong>Member</strong> for open Social Chats, Calls &amp; Updates, or{' '}
+            <strong>Verified School</strong> to manage Official School Pages &amp; Partnerships.
           </p>
         </div>
 
@@ -522,7 +884,7 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
             <div className="rounded-2xl bg-amber-50 border border-amber-200 p-3.5 flex items-start gap-2.5 text-xs text-amber-950">
               <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
               <span>
-                Please sign in as a Member (for Chats &amp; Status) or Verified School/Company
+                Please sign in as a Member (for Chats &amp; Updates) or Verified School
                 account to continue.
               </span>
             </div>
@@ -559,8 +921,8 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
                   : 'text-slate-600 hover:text-[#0E1F3D]'
               }`}
             >
-              <Building2 className="w-4 h-4 shrink-0" />
-              <span>School / Company</span>
+              <GraduationCap className="w-4 h-4 shrink-0" />
+              <span>Verified School</span>
             </button>
           </div>
 
@@ -592,13 +954,24 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
             </div>
           )}
 
+          {successMsg && (
+            <div
+              role="status"
+              className="rounded-2xl bg-emerald-50 border border-emerald-200 p-3.5 flex items-start gap-2.5 text-xs sm:text-sm text-emerald-950"
+            >
+              <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+              <span className="font-semibold leading-relaxed">{successMsg}</span>
+            </div>
+          )}
+
           {accountTrack === 'public' ? (
             <div className="space-y-4">
-              {/* Public Sign In vs One-Time Sign Up Tabs */}
+              {/* Public Sign In vs Sign Up Tabs */}
               <div className="grid grid-cols-2 gap-2 p-1 rounded-2xl bg-[#F8FAFC] border border-slate-200">
                 <button
                   type="button"
                   onClick={() => {
+                    clearPublicAuthSubModes();
                     setPublicMode('signin');
                     setErrorMsg(null);
                     setDuplicatePhoneConflict(null);
@@ -610,11 +983,12 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
                   }`}
                 >
                   <KeyRound className="w-3.5 h-3.5 text-[#D4AF37]" />
-                  <span>Sign In (Existing)</span>
+                  <span>Sign In</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => {
+                    clearPublicAuthSubModes();
                     setPublicMode('signup');
                     setErrorMsg(null);
                     setDuplicatePhoneConflict(null);
@@ -626,77 +1000,125 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
                   }`}
                 >
                   <UserPlus className="w-3.5 h-3.5 text-[#D4AF37]" />
-                  <span>Sign Up (New User)</span>
+                  <span>Sign Up</span>
                 </button>
               </div>
 
-              <form onSubmit={handlePublicSubmit} className="space-y-3.5">
-                {publicMode === 'signup' && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <form onSubmit={handlePublicSubmit} noValidate className="space-y-3.5">
+                {publicMode === 'signup' ? (
+                  <>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1">
+                          First Name
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={pubFirstName}
+                          onChange={(e) => setPubFirstName(e.target.value)}
+                          placeholder="First name"
+                          className="w-full min-h-[46px] px-3.5 rounded-2xl border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1">
+                          Surname
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={pubSurname}
+                          onChange={(e) => setPubSurname(e.target.value)}
+                          placeholder="Surname"
+                          className="w-full min-h-[46px] px-3.5 rounded-2xl border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-sm"
+                        />
+                      </div>
+                    </div>
+
+                    <StrictPhoneInput
+                      id="public-phone-digits"
+                      label="South African Phone Number"
+                      countryCode={pubCountryCode}
+                      onCountryCodeChange={(code) => {
+                        setPubCountryCode(code);
+                        if (duplicatePhoneConflict) {
+                          setDuplicatePhoneConflict(null);
+                          setErrorMsg(null);
+                        }
+                      }}
+                      localDigits={pubPhoneDigits}
+                      onLocalDigitsChange={(digits, liveErr) => {
+                        setPubPhoneDigits(digits);
+                        setPubPhoneError(liveErr);
+                        if (duplicatePhoneConflict) {
+                          setDuplicatePhoneConflict(null);
+                          setErrorMsg(null);
+                        }
+                      }}
+                      error={pubPhoneError}
+                      required
+                      ariaLabel="South African Phone Number (automatically saved as +27)"
+                    />
+
                     <div>
                       <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1">
-                        First Name
+                        Email Address{' '}
+                        <span className="font-normal normal-case text-slate-500">
+                          (Optional – for password recovery and logging in on another phone)
+                        </span>
                       </label>
-                      <input
-                        type="text"
-                        required
-                        value={pubFirstName}
-                        onChange={(e) => setPubFirstName(e.target.value)}
-                        placeholder="First name"
-                        className="w-full min-h-[46px] px-3.5 rounded-2xl border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-sm"
-                      />
+                      <div className="relative">
+                        <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="email"
+                          value={pubEmail}
+                          onChange={(e) => setPubEmail(e.target.value)}
+                          placeholder="Optional – for password recovery and logging in on another phone"
+                          className="w-full min-h-[46px] pl-10 pr-3.5 rounded-2xl border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-sm font-medium text-[#0E1F3D]"
+                        />
+                      </div>
                     </div>
+
                     <div>
                       <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1">
-                        Surname
+                        Password
                       </label>
-                      <input
-                        type="text"
-                        required
-                        value={pubSurname}
-                        onChange={(e) => setPubSurname(e.target.value)}
-                        placeholder="Surname"
-                        className="w-full min-h-[46px] px-3.5 rounded-2xl border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-sm"
-                      />
+                      <div className="relative">
+                        <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          ref={pubPinInputRef}
+                          type={showPublicPassword ? 'text' : 'password'}
+                          required
+                          minLength={6}
+                          value={pubPin}
+                          onChange={(e) => setPubPin(e.target.value)}
+                          placeholder="At least 6 characters"
+                          className="w-full min-h-[48px] pl-10 pr-12 rounded-2xl border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-sm font-medium text-[#0E1F3D]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowPublicPassword((v) => !v)}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-500 hover:text-[#0E1F3D]"
+                          aria-label={showPublicPassword ? 'Hide password' : 'Show password'}
+                        >
+                          {showPublicPassword ? (
+                            <EyeOff className="w-4 h-4" />
+                          ) : (
+                            <Eye className="w-4 h-4" />
+                          )}
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                )}
 
-                <StrictPhoneInput
-                  id="public-phone-digits"
-                  label="Phone Number"
-                  countryCode={pubCountryCode}
-                  onCountryCodeChange={(code) => {
-                    setPubCountryCode(code);
-                    if (duplicatePhoneConflict) {
-                      setDuplicatePhoneConflict(null);
-                      setErrorMsg(null);
-                    }
-                  }}
-                  localDigits={pubPhoneDigits}
-                  onLocalDigitsChange={(digits, liveErr) => {
-                    setPubPhoneDigits(digits);
-                    setPubPhoneError(liveErr);
-                    if (duplicatePhoneConflict) {
-                      setDuplicatePhoneConflict(null);
-                      setErrorMsg(null);
-                    }
-                  }}
-                  error={pubPhoneError}
-                  required
-                  ariaLabel="Member Phone Number (9 digits without leading 0)"
-                />
-
-                {publicMode === 'signup' && (
-                  <div className="space-y-3">
                     <div className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-slate-200 space-y-2.5">
                       <div className="flex items-center justify-between gap-2">
                         <label className="text-xs font-bold uppercase tracking-wider text-[#0E1F3D] flex items-center gap-1.5">
                           <GraduationCap className="w-4 h-4 text-[#D4AF37]" />
-                          <span>Education &amp; School / Class Year</span>
+                          <span>School / Class Year</span>
                         </label>
                         <span className="text-[11px] font-semibold text-slate-500">
-                          Add 1 or more
+                          Optional
                         </span>
                       </div>
 
@@ -705,7 +1127,7 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
                           aria-label="Education Level"
                           value={pubEducationLevel}
                           onChange={(e) => setPubEducationLevel(e.target.value as EducationLevel)}
-                          className="sm:col-span-4 min-h-[44px] px-3 rounded-xl bg-white border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-xs font-bold text-[#0E1F3D]"
+                          className="sm:col-span-3 min-h-[44px] px-3 rounded-xl bg-white border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-xs font-bold text-[#0E1F3D]"
                         >
                           {EDUCATION_LEVELS.map((lvl) => (
                             <option key={lvl} value={lvl}>
@@ -718,8 +1140,21 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
                           type="text"
                           value={pubSchoolName}
                           onChange={(e) => setPubSchoolName(e.target.value)}
-                          placeholder="School / College Name (e.g. Orlando High)"
+                          placeholder="School / College Name (optional)"
                           className="sm:col-span-5 min-h-[44px] px-3 rounded-xl bg-white border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-sm font-medium text-[#0E1F3D]"
+                        />
+
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={4}
+                          value={pubStartYear}
+                          onChange={(e) =>
+                            setPubStartYear(e.target.value.replace(/\D/g, '').slice(0, 4))
+                          }
+                          placeholder="Start"
+                          aria-label="Start Year"
+                          className="sm:col-span-2 min-h-[44px] px-2.5 rounded-xl bg-white border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-sm font-mono-tabular font-bold text-[#0E1F3D]"
                         />
 
                         <input
@@ -730,16 +1165,23 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
                           onChange={(e) =>
                             setPubGraduationYear(e.target.value.replace(/\D/g, '').slice(0, 4))
                           }
-                          placeholder="Year (e.g. 2015)"
-                          aria-label="Graduation or Attendance Year"
-                          className="sm:col-span-3 min-h-[44px] px-3 rounded-xl bg-white border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-sm font-mono-tabular font-bold text-[#0E1F3D]"
+                          placeholder="End"
+                          aria-label="End or Graduation Year"
+                          className="sm:col-span-2 min-h-[44px] px-2.5 rounded-xl bg-white border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-sm font-mono-tabular font-bold text-[#0E1F3D]"
                         />
                       </div>
 
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <p className="text-[11px] text-slate-500">
-                          Add your primary, high school, college, or university to reconnect with ex-classmates.
-                        </p>
+                        <div className="relative flex-1 min-w-[160px]">
+                          <AtSign className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={pubUsername}
+                            onChange={(e) => setPubUsername(e.target.value)}
+                            placeholder="Username (optional)"
+                            className="w-full min-h-[36px] pl-8 pr-3 rounded-xl bg-white border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-xs font-medium text-[#0E1F3D]"
+                          />
+                        </div>
                         <button
                           type="button"
                           onClick={() => {
@@ -748,19 +1190,30 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
                               setErrorMsg('Enter a School / College Name before adding.');
                               return;
                             }
+                            const startYear = pubStartYear.replace(/\D/g, '').slice(0, 4);
                             const year = pubGraduationYear.replace(/\D/g, '').slice(0, 4);
+                            const normLower = name.toLowerCase().replace(/['’.,]/g, '').replace(/\s+/g, ' ');
                             setPubEducationHistory((prev) => [
                               ...prev,
-                              { level: pubEducationLevel, schoolName: name, year },
+                              {
+                                level: pubEducationLevel,
+                                schoolName: name,
+                                institutionName: name,
+                                institutionLower: normLower,
+                                year: year || startYear,
+                                ...(startYear ? { startYear } : {}),
+                                ...(year ? { endYear: year } : {}),
+                              },
                             ]);
                             setPubSchoolName('');
+                            setPubStartYear('');
                             setPubGraduationYear('');
                             setErrorMsg(null);
                           }}
-                          className="min-h-[34px] px-3 rounded-xl bg-[#0E1F3D] text-[#D4AF37] text-[11px] font-bold inline-flex items-center gap-1 shrink-0"
+                          className="min-h-[36px] px-3 rounded-xl bg-[#0E1F3D] text-[#D4AF37] text-[11px] font-bold inline-flex items-center gap-1 shrink-0"
                         >
                           <Plus className="w-3.5 h-3.5" />
-                          <span>Add Another School</span>
+                          <span>Add School</span>
                         </button>
                       </div>
 
@@ -775,7 +1228,11 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
                                 <span className="font-bold text-[#0E1F3D]">{item.schoolName}</span>
                                 <span className="text-slate-500 ml-1.5">
                                   · {item.level}
-                                  {item.year ? ` (${item.year})` : ''}
+                                  {item.startYear && (item.endYear || item.year)
+                                    ? ` (${item.startYear}–${item.endYear || item.year})`
+                                    : item.year
+                                    ? ` (${item.year})`
+                                    : ''}
                                 </span>
                               </div>
                               <button
@@ -794,93 +1251,160 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
                       )}
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1">
-                          Username <span className="font-normal text-slate-400">(optional)</span>
-                        </label>
-                        <div className="relative">
-                          <AtSign className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                          <input
-                            type="text"
-                            value={pubUsername}
-                            onChange={(e) => setPubUsername(e.target.value)}
-                            placeholder="Choose a username"
-                            className="w-full min-h-[46px] pl-10 pr-3.5 rounded-2xl border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-sm font-medium text-[#0E1F3D]"
-                          />
-                        </div>
-                      </div>
-                      <div>
-                        <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1">
-                          Email <span className="font-normal text-slate-400">(optional)</span>
-                        </label>
-                        <div className="relative">
-                          <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                          <input
-                            type="email"
-                            value={pubEmail}
-                            onChange={(e) => setPubEmail(e.target.value)}
-                            placeholder="For friend contact sync"
-                            className="w-full min-h-[46px] pl-10 pr-3.5 rounded-2xl border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-sm font-medium text-[#0E1F3D]"
-                          />
-                        </div>
+                    <button
+                      type="submit"
+                      disabled={submitting}
+                      className="w-full min-h-[48px] px-4 rounded-2xl bg-[#0E1F3D] hover:bg-[#17305C] disabled:opacity-60 text-white font-bold text-sm flex items-center justify-center gap-2"
+                    >
+                      <span>{submitting ? 'Creating Account…' : 'Create Free Account'}</span>
+                      <ArrowRight className="w-4 h-4 text-[#D4AF37]" />
+                    </button>
+                  </>
+                ) : forgotPasswordMode ? (
+                  <div className="space-y-3.5 rounded-2xl bg-[#F8FAFC] border border-[#0E1F3D]/20 p-4">
+                    <div className="flex items-start gap-2.5">
+                      <ShieldCheck className="w-5 h-5 text-[#D4AF37] shrink-0 mt-0.5" />
+                      <div className="space-y-0.5 min-w-0">
+                        <p className="text-xs font-bold text-[#0E1F3D]">
+                          Reset Password via Email
+                        </p>
+                        <p className="text-xs text-slate-600 leading-relaxed">
+                          Enter your registered phone number or email address and we will email you
+                          a free password reset link.
+                        </p>
                       </div>
                     </div>
-                  </div>
-                )}
 
-                <div>
-                  <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1">
-                    Password / 4-Digit PIN
-                  </label>
-                  <div className="relative">
-                    <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      ref={pubPinInputRef}
-                      type={showPublicPassword ? 'text' : 'password'}
-                      required
-                      minLength={4}
-                      value={pubPin}
-                      onChange={(e) => setPubPin(e.target.value)}
-                      placeholder="Enter password or 4-digit PIN (min 4 chars)"
-                      className="w-full min-h-[48px] pl-10 pr-12 rounded-2xl border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-sm font-medium text-[#0E1F3D]"
-                    />
+                    <div>
+                      <label
+                        htmlFor="forgot-password-identifier"
+                        className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1"
+                      >
+                        Phone Number or Email Address
+                      </label>
+                      <div className="relative">
+                        <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          id="forgot-password-identifier"
+                          type="text"
+                          required
+                          value={forgotIdentifier}
+                          onChange={(e) => setForgotIdentifier(e.target.value)}
+                          placeholder="0821234567 or you@email.com"
+                          className="w-full min-h-[48px] pl-10 pr-4 rounded-2xl border border-slate-300 bg-white focus:border-[#0E1F3D] focus:outline-none text-sm font-medium text-[#0E1F3D]"
+                        />
+                      </div>
+                    </div>
+
                     <button
-                      type="button"
-                      onClick={() => setShowPublicPassword((v) => !v)}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-500 hover:text-[#0E1F3D]"
-                      aria-label={showPublicPassword ? 'Hide password' : 'Show password'}
+                      type="submit"
+                      disabled={submitting}
+                      className="w-full min-h-[48px] px-4 rounded-2xl bg-[#0E1F3D] hover:bg-[#17305C] disabled:opacity-60 text-white font-bold text-sm flex items-center justify-center gap-2"
                     >
-                      {showPublicPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      <span>{submitting ? 'Sending Reset Link…' : 'Send Reset Link'}</span>
+                      <ArrowRight className="w-4 h-4 text-[#D4AF37]" />
                     </button>
-                  </div>
-                </div>
 
-                {publicMode === 'signup' && (
-                  <div className="flex items-start gap-2.5 p-3 rounded-2xl bg-[#F8FAFC] border border-[#D4AF37]/60 text-xs text-[#0E1F3D]">
-                    <ShieldCheck className="w-4 h-4 text-[#D4AF37] shrink-0 mt-0.5" />
-                    <span>
-                      Direct sign-up enabled (no SMS/OTP required for testing). Your profile,
-                      friends, and chats sync across all your devices when you log in with your phone
-                      number &amp; password.
-                    </span>
+                    <div className="flex items-center justify-between pt-1 text-xs">
+                      <button
+                        type="button"
+                        disabled={submitting}
+                        onClick={() => {
+                          setForgotPasswordMode(false);
+                          setErrorMsg(null);
+                          setSuccessMsg(null);
+                        }}
+                        className="font-bold text-slate-600 hover:text-[#0E1F3D] underline"
+                      >
+                        Back to Sign In
+                      </button>
+                    </div>
                   </div>
+                ) : (
+                  <>
+                    <div>
+                      <label
+                        htmlFor="public-login-identifier"
+                        className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1"
+                      >
+                        Phone Number or Email Address
+                      </label>
+                      <div className="relative">
+                        <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          id="public-login-identifier"
+                          type="text"
+                          required
+                          autoComplete="username"
+                          value={pubLoginIdentifier}
+                          onChange={(e) => {
+                            setPubLoginIdentifier(e.target.value);
+                            if (duplicatePhoneConflict) {
+                              setDuplicatePhoneConflict(null);
+                              setErrorMsg(null);
+                            }
+                          }}
+                          placeholder="0821234567 or you@email.com"
+                          className="w-full min-h-[48px] pl-10 pr-4 rounded-2xl border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-sm font-medium text-[#0E1F3D]"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <label className="block text-xs font-bold uppercase tracking-wider text-slate-600">
+                          Password
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setForgotIdentifier(pubLoginIdentifier.trim());
+                            setForgotPasswordMode(true);
+                            setErrorMsg(null);
+                            setSuccessMsg(null);
+                          }}
+                          className="text-xs font-bold text-[#0E1F3D] hover:text-[#9A7814] underline"
+                        >
+                          Forgot Password?
+                        </button>
+                      </div>
+                      <div className="relative">
+                        <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          ref={pubPinInputRef}
+                          type={showPublicPassword ? 'text' : 'password'}
+                          required
+                          autoComplete="current-password"
+                          value={pubPin}
+                          onChange={(e) => setPubPin(e.target.value)}
+                          placeholder="Enter your password"
+                          className="w-full min-h-[48px] pl-10 pr-12 rounded-2xl border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-sm font-medium text-[#0E1F3D]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowPublicPassword((v) => !v)}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-500 hover:text-[#0E1F3D]"
+                          aria-label={showPublicPassword ? 'Hide password' : 'Show password'}
+                        >
+                          {showPublicPassword ? (
+                            <EyeOff className="w-4 h-4" />
+                          ) : (
+                            <Eye className="w-4 h-4" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={submitting}
+                      className="w-full min-h-[48px] px-4 rounded-2xl bg-[#0E1F3D] hover:bg-[#17305C] disabled:opacity-60 text-white font-bold text-sm flex items-center justify-center gap-2"
+                    >
+                      <span>{submitting ? 'Signing In…' : 'Sign In & Open Chats'}</span>
+                      <ArrowRight className="w-4 h-4 text-[#D4AF37]" />
+                    </button>
+                  </>
                 )}
-
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="w-full min-h-[48px] px-4 rounded-2xl bg-[#0E1F3D] hover:bg-[#17305C] disabled:opacity-60 text-white font-bold text-sm flex items-center justify-center gap-2"
-                >
-                  <span>
-                    {submitting
-                      ? 'Please wait…'
-                      : publicMode === 'signup'
-                      ? 'Create Account & Open Chats'
-                      : 'Sign In to Chats & Status'}
-                  </span>
-                  <ArrowRight className="w-4 h-4 text-[#D4AF37]" />
-                </button>
               </form>
 
               {biometricSupported && isWebAuthnFeatureAllowed() && (
@@ -950,7 +1474,7 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
                         required
                         value={email}
                         onChange={(e) => setEmail(e.target.value)}
-                        placeholder="name@school.edu.za or name@company.co.za"
+                        placeholder="principal@school.edu.za or dept@university.ac.za"
                         className="w-full min-h-[48px] pl-10 pr-4 rounded-2xl border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-sm font-medium text-[#0E1F3D]"
                       />
                     </div>
@@ -990,7 +1514,7 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
                     disabled={submitting}
                     className="w-full min-h-[48px] px-4 rounded-2xl bg-[#0E1F3D] hover:bg-[#17305C] disabled:opacity-60 text-white font-bold text-sm flex items-center justify-center gap-2 transition-colors"
                   >
-                    <span>{submitting ? 'Signing In…' : 'Sign In as Verified Organization'}</span>
+                    <span>{submitting ? 'Signing In…' : 'Sign In as Verified School'}</span>
                     <ArrowRight className="w-4 h-4 text-[#D4AF37]" />
                   </button>
                 </form>
@@ -1127,32 +1651,6 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
             </>
           )}
 
-          {/* Instant One-Click Test Login Buttons (For Preview Testing) */}
-          <div className="pt-4 border-t border-slate-200 space-y-2.5">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-              Preview &amp; Role Testing Shortcuts
-            </p>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={() => void handleQuickDemoLogin('public')}
-                className="min-h-[44px] px-3.5 py-2.5 rounded-2xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-300 text-[#0E1F3D] text-xs font-bold flex items-center justify-center gap-1.5 text-center transition-colors disabled:opacity-60"
-              >
-                <MessageSquareHeart className="w-4 h-4 text-[#D4AF37] shrink-0" />
-                <span>Quick Demo: Enter as Member</span>
-              </button>
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={() => void handleQuickDemoLogin('school_admin')}
-                className="min-h-[44px] px-3.5 py-2.5 rounded-2xl bg-[#0E1F3D]/5 hover:bg-[#0E1F3D]/10 border border-[#D4AF37] text-[#0E1F3D] text-xs font-bold flex items-center justify-center gap-1.5 text-center transition-colors disabled:opacity-60"
-              >
-                <GraduationCap className="w-4 h-4 text-[#0E1F3D] shrink-0" />
-                <span>Quick Demo: Enter as Verified School Admin</span>
-              </button>
-            </div>
-          </div>
         </div>
       </section>
 

@@ -1,12 +1,13 @@
 import React from 'react';
-import { BellRing, Calendar, MessageCircle, PhoneMissed, X } from 'lucide-react';
+import { BellRing, Calendar, MessageCircle, PhoneMissed, UserPlus, X } from 'lucide-react';
 
 export interface InAppBannerItem {
   id: string;
-  kind: 'message' | 'missed_call' | 'event' | 'page';
+  kind: 'message' | 'missed_call' | 'event' | 'page' | 'friend_request';
   title: string;
   body: string;
   threadId?: string;
+  groupId?: string;
   pageId?: string;
   badgeLabel: string;
 }
@@ -32,6 +33,8 @@ export const InAppNotificationBanner: React.FC<InAppNotificationBannerProps> = (
         return <Calendar className="w-5 h-5 text-[#D4AF37]" />;
       case 'page':
         return <BellRing className="w-5 h-5 text-[#D4AF37]" />;
+      case 'friend_request':
+        return <UserPlus className="w-5 h-5 text-[#D4AF37]" />;
       default:
         return <MessageCircle className="w-5 h-5 text-emerald-400" />;
     }
