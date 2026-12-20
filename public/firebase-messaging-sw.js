@@ -154,6 +154,20 @@ function showPayloadNotification(payload) {
   const fcmLink = payload && payload.fcmOptions ? payload.fcmOptions.link : '';
   const targetUrl = resolveNotificationTargetUrl({ ...data, threadId: chatId, kind }, fcmLink);
 
+  // Update PWA home-screen app icon badge dot (Android / Chrome / iOS Safari 16.4+)
+  try {
+    if (self.navigator && typeof self.navigator.setAppBadge === 'function') {
+      const parsedCount = Number(data.unreadCount);
+      if (Number.isFinite(parsedCount) && parsedCount > 0) {
+        void self.navigator.setAppBadge(Math.floor(parsedCount)).catch(() => {});
+      } else {
+        void self.navigator.setAppBadge().catch(() => {});
+      }
+    }
+  } catch {
+    // Ignore unsupported Badging API
+  }
+
   return self.registration.showNotification(
     title,
     buildNotificationOptions({

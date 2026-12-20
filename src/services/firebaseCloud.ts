@@ -36,6 +36,7 @@ import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import {
   auth,
   db,
+  ensureAnonymousFirebaseAuth,
   googleProvider,
   handleFirestoreError,
   isFirebaseConfigured,
@@ -43,6 +44,10 @@ import {
   PUSH_WEBHOOK_URL,
   storage,
 } from '../firebase';
+import {
+  type SavedFriendRecord,
+  sortSavedFriendsNewestFirst,
+} from '../utils/savedFriends';
 import type {
   CallType,
   ChatMessage,
@@ -2375,6 +2380,7 @@ export async function sendCloudPrivateMessage(
   const safeThreadId = sanitizeSafeId(threadId);
   const messagesPath = `privateThreads/${safeThreadId}/messages`;
   const nowMs = Date.now();
+  const peerUid = safeThreadId.split('__').find((part) => part && part !== myUid);
 
   const payload: Record<string, unknown> = {
     senderUid: myUid,
@@ -2390,6 +2396,9 @@ export async function sendCloudPrivateMessage(
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
+  if (peerUid) {
+    payload.receiverId = sanitizeSafeId(peerUid);
+  }
 
   if (msg.isForwarded) {
     payload.isForwarded = true;
@@ -2461,7 +2470,6 @@ export async function sendCloudPrivateMessage(
       lastMessageAt: clampStr(String(payload.timestampLabel), 64),
       updatedAt: serverTimestamp(),
     });
-    const peerUid = safeThreadId.split('__').find((part) => part && part !== myUid);
     if (peerUid) {
       void sendPushNotification(
         peerUid,
@@ -4531,23 +4539,87 @@ export async function getCloudFirebaseIdToken(): Promise<string | null> {
   }
 }
 
+export interface PushTokenProfileMeta {
+  id?: string;
+  name?: string;
+  fullName?: string;
+  displayName?: string;
+  firstName?: string;
+  surname?: string;
+  email?: string;
+  schoolName?: string;
+  phone?: string;
+}
+
+function buildValidTokenOwnerDoc(
+  uid: string,
+  cleanToken: string,
+  localProfile?: PushTokenProfileMeta
+): Record<string, unknown> {
+  const safeSchoolStageId = sanitizeSafeId(localProfile?.id || uid, uid);
+  const nameMeta = resolveNameParts(
+    localProfile?.fullName || localProfile?.displayName || localProfile?.name,
+    localProfile?.firstName,
+    localProfile?.surname,
+    auth.currentUser?.displayName
+  );
+  const emailVal = clampStr(localProfile?.email || auth.currentUser?.email || '', 120);
+  const schoolName = clampStr(localProfile?.schoolName || '', 120);
+  const normalizedPhone = localProfile?.phone
+    ? normalizePhonePlus27(localProfile.phone) || ''
+    : '';
+
+  const docPayload: Record<string, unknown> = {
+    uid,
+    schoolStageId: safeSchoolStageId,
+    name: nameMeta.fullName,
+    fullName: nameMeta.fullName,
+    displayName: nameMeta.fullName,
+    firstName: nameMeta.firstName,
+    surname: nameMeta.surname,
+    lastName: nameMeta.surname,
+    searchName: nameMeta.searchName,
+    searchFirstName: nameMeta.searchFirstName,
+    searchSurname: nameMeta.searchSurname,
+    fullNameLowercase: nameMeta.searchName.slice(0, 120),
+    phone: normalizedPhone,
+    normalizedPhone,
+    phoneNumber: normalizedPhone,
+    phoneVerified: false,
+    email: emailVal,
+    schoolName,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (cleanToken && cleanToken.length >= 20 && cleanToken.length <= 512) {
+    docPayload.fcmToken = cleanToken;
+    docPayload.fcmTokens = [cleanToken];
+  }
+  return docPayload;
+}
+
 export async function saveCloudUserFcmTokenDetailed(
-  fcmToken: string
+  fcmToken: string,
+  localProfile?: PushTokenProfileMeta
 ): Promise<{ ok: boolean; error?: string }> {
   if (!isFirebaseConfigured) {
     return { ok: false, error: 'Firebase is not configured in this build.' };
   }
-  const user = auth.currentUser;
-  if (!user) {
-    return {
-      ok: false,
-      error:
-        'Not signed in to Firebase Auth yet — sign in with Cloud Sync to save your push token securely.',
-    };
-  }
   const cleanToken = (fcmToken || '').trim();
   if (cleanToken.length < 20 || cleanToken.length > 512) {
     return { ok: false, error: 'Generated FCM push token was empty or invalid.' };
+  }
+
+  let user = auth.currentUser;
+  if (!user) {
+    const anonRes = await ensureAnonymousFirebaseAuth();
+    user = anonRes.user;
+    if (!user) {
+      return {
+        ok: false,
+        error: anonRes.error || 'Could not initialize background push session.',
+      };
+    }
   }
 
   const uid = sanitizeSafeId(user.uid);
@@ -4556,28 +4628,50 @@ export async function saveCloudUserFcmTokenDetailed(
   try {
     const snap = await getDoc(privateRef);
     if (!snap.exists()) {
-      return {
-        ok: false,
-        error: `Member profile users/${uid} does not exist in Firestore yet. Save your profile first.`,
-      };
-    }
-    const existingData = snap.data();
-    const currentTokens = Array.isArray(existingData?.fcmTokens)
-      ? existingData.fcmTokens.filter(
-          (t): t is string => typeof t === 'string' && t.length >= 20 && t.length <= 512
-        )
-      : [];
+      await setDoc(privateRef, buildValidTokenOwnerDoc(uid, cleanToken, localProfile));
+    } else {
+      const existingData = snap.data();
+      const currentTokens = Array.isArray(existingData?.fcmTokens)
+        ? existingData.fcmTokens.filter(
+            (t): t is string => typeof t === 'string' && t.length >= 20 && t.length <= 512
+          )
+        : [];
 
-    if (currentTokens.includes(cleanToken) && existingData?.fcmToken === cleanToken) {
-      return { ok: true };
+      if (!currentTokens.includes(cleanToken) || existingData?.fcmToken !== cleanToken) {
+        const deduped = [...currentTokens.filter((t) => t !== cleanToken).slice(-9), cleanToken];
+        await updateDoc(privateRef, {
+          fcmToken: cleanToken,
+          fcmTokens: deduped,
+          updatedAt: serverTimestamp(),
+        });
+      }
     }
 
-    const deduped = [...currentTokens.filter((t) => t !== cleanToken).slice(-9), cleanToken];
-    await updateDoc(privateRef, {
-      fcmToken: cleanToken,
-      fcmTokens: deduped,
-      updatedAt: serverTimestamp(),
-    });
+    // Best-effort mirror to users/{localProfile.id} when distinct from auth UID
+    const safeLocalId = localProfile?.id ? sanitizeSafeId(localProfile.id) : '';
+    if (safeLocalId && safeLocalId !== uid) {
+      try {
+        const localRef = doc(db, 'users', safeLocalId);
+        const localSnap = await getDoc(localRef);
+        if (localSnap.exists()) {
+          const localData = localSnap.data();
+          const localTokens = Array.isArray(localData?.fcmTokens)
+            ? localData.fcmTokens.filter(
+                (t): t is string => typeof t === 'string' && t.length >= 20 && t.length <= 512
+              )
+            : [];
+          const dedupedLocal = [...localTokens.filter((t) => t !== cleanToken).slice(-9), cleanToken];
+          await updateDoc(localRef, {
+            fcmToken: cleanToken,
+            fcmTokens: dedupedLocal,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } catch {
+        // Owner-only rules keep users/{uid} isolated; primary token is already saved on users/{uid}.
+      }
+    }
+
     return { ok: true };
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
@@ -4585,12 +4679,15 @@ export async function saveCloudUserFcmTokenDetailed(
   }
 }
 
-export async function saveCloudUserFcmToken(fcmToken: string): Promise<boolean> {
-  const res = await saveCloudUserFcmTokenDetailed(fcmToken);
+export async function saveCloudUserFcmToken(
+  fcmToken: string,
+  localProfile?: PushTokenProfileMeta
+): Promise<boolean> {
+  const res = await saveCloudUserFcmTokenDetailed(fcmToken, localProfile);
   return res.ok;
 }
 
-export async function hasCloudFcmTokenSaved(): Promise<{
+export async function hasCloudFcmTokenSaved(localProfileId?: string): Promise<{
   saved: boolean;
   token?: string;
   error?: string;
@@ -4598,33 +4695,45 @@ export async function hasCloudFcmTokenSaved(): Promise<{
   if (!isFirebaseConfigured) {
     return { saved: false, error: 'Firebase is not configured.' };
   }
-  const user = auth.currentUser;
+  let user = auth.currentUser;
   if (!user) {
-    return {
-      saved: false,
-      error: 'No active Firebase Auth session — sign in with Cloud Sync to verify push status.',
-    };
+    const anonRes = await ensureAnonymousFirebaseAuth();
+    user = anonRes.user;
+    if (!user) {
+      return {
+        saved: false,
+        error: anonRes.error,
+      };
+    }
   }
   const uid = sanitizeSafeId(user.uid);
+  const candidateIds = [uid];
+  const safeLocalId = localProfileId ? sanitizeSafeId(localProfileId) : '';
+  if (safeLocalId && safeLocalId !== uid) {
+    candidateIds.push(safeLocalId);
+  }
   try {
-    const snap = await getDoc(doc(db, 'users', uid));
-    if (!snap.exists()) {
-      return { saved: false, error: 'Your cloud user profile has not been created yet.' };
+    for (const candidateId of candidateIds) {
+      const snap = await getDoc(doc(db, 'users', candidateId));
+      if (!snap.exists()) continue;
+      const data = snap.data();
+      const singular =
+        typeof data?.fcmToken === 'string' &&
+        data.fcmToken.length >= 20 &&
+        data.fcmToken.length <= 512
+          ? data.fcmToken
+          : '';
+      const arrayTokens = Array.isArray(data?.fcmTokens)
+        ? data.fcmTokens.filter(
+            (t): t is string => typeof t === 'string' && t.length >= 20 && t.length <= 512
+          )
+        : [];
+      const activeToken = singular || arrayTokens[arrayTokens.length - 1] || '';
+      if (activeToken) {
+        return { saved: true, token: activeToken };
+      }
     }
-    const data = snap.data();
-    const singular =
-      typeof data?.fcmToken === 'string' &&
-      data.fcmToken.length >= 20 &&
-      data.fcmToken.length <= 512
-        ? data.fcmToken
-        : '';
-    const arrayTokens = Array.isArray(data?.fcmTokens)
-      ? data.fcmTokens.filter(
-          (t): t is string => typeof t === 'string' && t.length >= 20 && t.length <= 512
-        )
-      : [];
-    const activeToken = singular || arrayTokens[arrayTokens.length - 1] || '';
-    return activeToken ? { saved: true, token: activeToken } : { saved: false };
+    return { saved: false };
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     return { saved: false, error: msg };
@@ -5127,6 +5236,98 @@ export function subscribeCloudAcceptedFriends(
     unsubReceived();
     unsubSent();
   };
+}
+
+export async function saveCloudSavedFriend(
+  friend: SavedFriendRecord,
+  localProfile?: PushTokenProfileMeta
+): Promise<boolean> {
+  if (!isFirebaseConfigured || !friend?.id) return false;
+
+  let user = auth.currentUser;
+  if (!user) {
+    const anonRes = await ensureAnonymousFirebaseAuth();
+    user = anonRes.user;
+    if (!user) return false;
+  }
+
+  const uid = sanitizeSafeId(user.uid);
+  const safeFriendId = sanitizeSafeId(friend.id);
+  if (!uid || !safeFriendId || safeFriendId === uid) return false;
+
+  try {
+    const ownerRef = doc(db, 'users', uid);
+    const ownerSnap = await getDoc(ownerRef);
+    if (!ownerSnap.exists()) {
+      await setDoc(ownerRef, buildValidTokenOwnerDoc(uid, '', localProfile));
+    }
+    const cleanName = clampStr((friend.name || '').trim() || 'SchoolStage Friend', 80);
+    const cleanSchool = clampStr((friend.school || '').trim(), 120);
+    const cleanAvatar = clampStr((friend.avatar || '').trim() || 'avatar-parent', 2048);
+    const cleanLastMessage = clampStr((friend.lastMessage || '').trim(), 500);
+    const cleanLastTimestamp =
+      typeof friend.lastTimestamp === 'number' && Number.isFinite(friend.lastTimestamp)
+        ? Math.max(0, Math.floor(friend.lastTimestamp))
+        : 0;
+
+    await setDoc(doc(db, 'users', uid, 'friends', safeFriendId), {
+      id: safeFriendId,
+      name: cleanName,
+      school: cleanSchool,
+      avatar: cleanAvatar,
+      lastMessage: cleanLastMessage,
+      lastTimestamp: cleanLastTimestamp,
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function subscribeCloudSavedFriends(
+  onFriends: (friends: SavedFriendRecord[]) => void
+): () => void {
+  const user = auth.currentUser;
+  if (!isFirebaseConfigured || !user) {
+    return () => {};
+  }
+  const uid = sanitizeSafeId(user.uid);
+  const friendsQuery = query(collection(db, 'users', uid, 'friends'), limit(200));
+
+  return onSnapshot(
+    friendsQuery,
+    (snapshot) => {
+      const items: SavedFriendRecord[] = [];
+      snapshot.docs.forEach((snapDoc) => {
+        const data = snapDoc.data() as Record<string, unknown>;
+        const id = typeof data.id === 'string' && data.id.trim() ? data.id.trim() : snapDoc.id;
+        if (!id || id === uid) return;
+        items.push({
+          id,
+          name:
+            typeof data.name === 'string' && data.name.trim()
+              ? data.name.trim().slice(0, 80)
+              : 'SchoolStage Friend',
+          school: typeof data.school === 'string' ? data.school.trim().slice(0, 120) : '',
+          avatar:
+            typeof data.avatar === 'string' && data.avatar.trim()
+              ? data.avatar.trim().slice(0, 2048)
+              : 'avatar-parent',
+          lastMessage:
+            typeof data.lastMessage === 'string' ? data.lastMessage.trim().slice(0, 500) : '',
+          lastTimestamp:
+            typeof data.lastTimestamp === 'number' && Number.isFinite(data.lastTimestamp)
+              ? Math.max(0, Math.floor(data.lastTimestamp))
+              : 0,
+        });
+      });
+      onFriends(sortSavedFriendsNewestFirst(items));
+    },
+    () => {
+      // Ignore transient offline/permission listener errors so local saved friends remain visible
+    }
+  );
 }
 
 

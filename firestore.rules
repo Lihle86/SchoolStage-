@@ -326,6 +326,36 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidSavedFriendEdge(data, friendId) {
+      return data.keys().hasAll([
+          'id',
+          'name',
+          'school',
+          'avatar',
+          'lastMessage',
+          'lastTimestamp',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'name',
+          'school',
+          'avatar',
+          'lastMessage',
+          'lastTimestamp',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == friendId
+        && data.id != request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.school is string && data.school.size() <= 120
+        && data.avatar is string && data.avatar.size() <= 2048
+        && data.lastMessage is string && data.lastMessage.size() <= 500
+        && data.lastTimestamp is number && data.lastTimestamp >= 0
+        && data.updatedAt is timestamp;
+    }
+
     function isValidFollowedPageEdge(data, userId, pageId) {
       return data.keys().hasAll(['ownerUid', 'pageId', 'pageName', 'pageType', 'createdAt'])
         && data.keys().hasOnly(['ownerUid', 'pageId', 'pageName', 'pageType', 'createdAt'])
@@ -487,6 +517,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'senderUid',
+          'receiverId',
           'senderName',
           'senderAvatarKey',
           'kind',
@@ -510,6 +541,7 @@ service cloud.firestore {
           'updatedAt'
         ])
         && isValidId(data.senderUid)
+        && (!('receiverId' in data) || isValidId(data.receiverId))
         && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80
         && data.senderAvatarKey is string && data.senderAvatarKey.size() >= 1 && data.senderAvatarKey.size() <= 2048
         && data.kind is string && data.kind.size() <= 16
@@ -1428,6 +1460,18 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['relation', 'updatedAt']);
 
         allow delete: if isOwner(userId) && isValidId(userId) && isValidId(peerUid);
+      }
+
+      match /friends/{friendId} {
+        allow get, list: if request.auth != null && request.auth.uid == userId && isValidId(userId);
+        allow create, update: if request.auth != null
+          && request.auth.uid == userId
+          && isValidId(userId)
+          && isValidId(friendId)
+          && isValidSavedFriendEdge(incoming(), friendId)
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow delete: if request.auth != null && request.auth.uid == userId && isValidId(userId) && isValidId(friendId);
       }
 
       match /followedPages/{pageId} {

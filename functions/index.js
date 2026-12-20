@@ -121,10 +121,16 @@ exports.sendMessagePushNotification = onDocumentCreated(
 
     const threadSnap = await db.collection('privateThreads').doc(threadId).get();
     const threadData = threadSnap.exists ? threadSnap.data() || {} : {};
+    const explicitReceiverId =
+      typeof msg.receiverId === 'string' && msg.receiverId.trim() ? msg.receiverId.trim() : '';
     const participants = Array.isArray(threadData.participantUids)
       ? threadData.participantUids.map(String)
       : String(threadId).split('__').filter(Boolean);
-    const recipientUids = participants.filter((uid) => uid && uid !== senderUid);
+    const recipientSet = new Set(participants.filter((uid) => uid && uid !== senderUid));
+    if (explicitReceiverId && explicitReceiverId !== senderUid) {
+      recipientSet.add(explicitReceiverId);
+    }
+    const recipientUids = Array.from(recipientSet);
     if (recipientUids.length === 0) return;
 
     const senderName = String(msg.senderName || 'SchoolStage Message').slice(0, 80);

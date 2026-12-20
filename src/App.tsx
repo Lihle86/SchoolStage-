@@ -165,6 +165,13 @@ import {
   saveCachedPrivateChats,
 } from './utils/offlineMessageStore';
 import {
+  type SavedFriendRecord,
+  mergeSavedFriendsLists,
+  readSavedFriends,
+  upsertSavedFriend,
+  writeSavedFriends,
+} from './utils/savedFriends';
+import {
   type CloudPublicProfile,
   addCloudCallIceCandidate,
   answerCloudCallSession,
@@ -184,6 +191,7 @@ import {
   markCloudMessagesDelivered,
   markCloudMessagesRead,
   markCloudThreadLatestDelivered,
+  saveCloudSavedFriend,
   sendCloudCallSignal,
   sendCloudPrivateMessage,
   signInGoogleCloudSync,
@@ -206,6 +214,7 @@ import {
   subscribeCloudOfficialPages,
   subscribeCloudPrivateThreads,
   subscribeCloudPublicDirectory,
+  subscribeCloudSavedFriends,
   subscribeCloudStatuses,
   subscribeCloudThreadMessages,
   subscribeCloudYoungStarPages,
@@ -485,6 +494,15 @@ export default function App() {
     }
     return INITIAL_PRIVATE_CHATS;
   });
+  const [savedFriends, setSavedFriends] = useState<SavedFriendRecord[]>(() => {
+    if (initialBootstrap.canOpenDirectlyToChats && initialBootstrap.snapshot?.id) {
+      return readSavedFriends(initialBootstrap.snapshot.id);
+    }
+    return [];
+  });
+  const recordSavedFriendRef = useRef<
+    ((entry: Partial<SavedFriendRecord> & { id: string }) => void) | null
+  >(null);
   const [groups, setGroups] = useState<CommunityGroup[]>(() => {
     if (initialBootstrap.canOpenDirectlyToChats && initialBootstrap.snapshot?.id) {
       const cached = readCachedGroups(initialBootstrap.snapshot.id);
@@ -796,6 +814,80 @@ export default function App() {
     followedSchoolIdsRef.current = currentUser.followedSchoolIds || [];
     followedPartnerIdsRef.current = currentUser.followedPartnerIds || [];
   }, [currentUserId, currentUser.followedSchoolIds, currentUser.followedPartnerIds]);
+
+  const recordSavedFriend = useCallback(
+    (entry: Partial<SavedFriendRecord> & { id: string }) => {
+      const myId = currentUserIdRef.current || currentUser.id;
+      const myFbUid = firebaseUidRef.current;
+      const rawPeerId = (entry.id || '').trim();
+      if (!myId || !rawPeerId || rawPeerId === myId || (myFbUid && rawPeerId === myFbUid)) {
+        return;
+      }
+      const existingDir = directoryUsersRef.current.find((u) => u.id === rawPeerId);
+      const isGoodName = (val?: string) =>
+        Boolean(
+          val &&
+            val.trim() &&
+            val !== 'SchoolStage Friend' &&
+            val !== 'SchoolStage Member' &&
+            !val.includes('@')
+        );
+      const resolvedName = isGoodName(entry.name)
+        ? entry.name!.trim()
+        : isGoodName(existingDir?.fullName)
+        ? existingDir!.fullName!
+        : isGoodName(existingDir?.name)
+        ? existingDir!.name
+        : (entry.name || existingDir?.fullName || existingDir?.name || 'SchoolStage Friend').trim();
+      const resolvedSchool = (entry.school || existingDir?.schoolName || '').trim();
+      const resolvedAvatar =
+        entry.avatar && entry.avatar !== 'avatar-parent'
+          ? entry.avatar
+          : existingDir?.avatarKey || entry.avatar || 'avatar-parent';
+      const resolvedTimestamp =
+        typeof entry.lastTimestamp === 'number' && Number.isFinite(entry.lastTimestamp)
+          ? Math.max(0, Math.floor(entry.lastTimestamp))
+          : Date.now();
+      const nextList = upsertSavedFriend(myId, {
+        id: rawPeerId,
+        name: resolvedName,
+        school: resolvedSchool,
+        avatar: resolvedAvatar,
+        lastMessage: (entry.lastMessage || '').trim(),
+        lastTimestamp: resolvedTimestamp,
+      });
+      setSavedFriends(nextList);
+      const persistedRecord = nextList.find((item) => item.id === rawPeerId);
+      if (persistedRecord) {
+        void saveCloudSavedFriend(persistedRecord, {
+          id: currentUser.id,
+          name: currentUser.name,
+          fullName: currentUser.fullName,
+          displayName: currentUser.displayName,
+          firstName: currentUser.firstName,
+          surname: currentUser.surname,
+          email: currentUser.email,
+          schoolName: currentUser.schoolName,
+          phone: currentUser.phone,
+        });
+      }
+    },
+    [
+      currentUser.id,
+      currentUser.name,
+      currentUser.fullName,
+      currentUser.displayName,
+      currentUser.firstName,
+      currentUser.surname,
+      currentUser.email,
+      currentUser.schoolName,
+      currentUser.phone,
+    ]
+  );
+
+  useEffect(() => {
+    recordSavedFriendRef.current = recordSavedFriend;
+  }, [recordSavedFriend]);
 
   useEffect(() => {
     callSessionRef.current = callSession;
@@ -1644,6 +1736,29 @@ export default function App() {
               }
             }
 
+            if (msg.senderId !== viewerId) {
+              const peerPreview =
+                msg.kind === 'image'
+                  ? 'Photo'
+                  : msg.kind === 'video'
+                  ? 'Video'
+                  : msg.kind === 'audio'
+                  ? `Music: ${msg.fileName || 'Audio track'}`
+                  : msg.kind === 'voice'
+                  ? 'Voice note'
+                  : msg.kind === 'location'
+                  ? `Location: ${msg.location?.placeName || 'Shared pin'}`
+                  : msg.text || '';
+              recordSavedFriendRef.current?.({
+                id: msg.senderId,
+                name: senderUser?.fullName || senderUser?.name || msg.senderName,
+                school: senderUser?.schoolName || '',
+                avatar: senderUser?.avatarKey || msg.senderAvatarKey || 'avatar-parent',
+                lastMessage: peerPreview,
+                lastTimestamp: msg.createdAtMs || Date.now(),
+              });
+            }
+
             setPrivateChats((prev) => {
               const existing = prev.find((c) => c.id === targetId);
               if (existing) {
@@ -2174,17 +2289,43 @@ export default function App() {
     }
     const perm = getNotificationPermissionStatus();
     setNotificationPerm(perm);
+    const pushProfile = {
+      id: currentUser.id,
+      name: currentUser.name,
+      fullName: currentUser.fullName,
+      displayName: currentUser.displayName,
+      firstName: currentUser.firstName,
+      surname: currentUser.surname,
+      email: currentUser.email,
+      schoolName: currentUser.schoolName,
+      phone: currentUser.phone,
+    };
     if (perm === 'granted') {
-      void requestPushNotificationPermission({ authSessionToken });
+      void requestPushNotificationPermission({ authSessionToken, profile: pushProfile });
       return;
     }
     if (perm === 'default' && !autoRequestedNotifRef.current) {
       autoRequestedNotifRef.current = true;
-      void requestPushNotificationPermission({ authSessionToken }).then((res) => {
-        setNotificationPerm(res.permission);
-      });
+      void requestPushNotificationPermission({ authSessionToken, profile: pushProfile }).then(
+        (res) => {
+          setNotificationPerm(res.permission);
+        }
+      );
     }
-  }, [isAuthenticated, authSessionToken, cloudAuthState.firebaseUser?.uid]);
+  }, [
+    isAuthenticated,
+    authSessionToken,
+    cloudAuthState.firebaseUser?.uid,
+    currentUser.id,
+    currentUser.name,
+    currentUser.fullName,
+    currentUser.displayName,
+    currentUser.firstName,
+    currentUser.surname,
+    currentUser.email,
+    currentUser.schoolName,
+    currentUser.phone,
+  ]);
 
   // Persist seen followed-page post IDs and clear badge when viewing Updates / Pages
   const markAllFollowedPageUpdatesRead = useCallback(() => {
@@ -3028,6 +3169,12 @@ export default function App() {
         return next;
       });
       for (const item of acceptedList) {
+        recordSavedFriendRef.current?.({
+          id: item.peerUid,
+          name: item.displayName || 'SchoolStage Friend',
+          school: item.schoolName || '',
+          lastTimestamp: item.acceptedAtMs || 0,
+        });
         if (!requestedCloudPeerUidsRef.current.has(item.peerUid)) {
           requestedCloudPeerUidsRef.current.add(item.peerUid);
           void fetchCloudPublicProfileByUid(item.peerUid).then((peerProfile) => {
@@ -3040,14 +3187,31 @@ export default function App() {
                 ? prev.map((u) => (u.id === peerProfile.firebaseUid ? mapped : u))
                 : [mapped, ...prev];
             });
+            recordSavedFriendRef.current?.({
+              id: peerProfile.firebaseUid,
+              name: peerProfile.fullName || peerProfile.name,
+              school: peerProfile.schoolName || '',
+              avatar: peerProfile.avatarKey || 'avatar-parent',
+              lastTimestamp: item.acceptedAtMs || 0,
+            });
           });
         }
       }
     });
 
+    const unsubSavedFriends = subscribeCloudSavedFriends((cloudList) => {
+      const activeLocalId = currentUser.id;
+      if (!activeLocalId) return;
+      const localList = readSavedFriends(activeLocalId);
+      const merged = mergeSavedFriendsLists(localList, cloudList);
+      writeSavedFriends(activeLocalId, merged);
+      setSavedFriends(merged);
+    });
+
     return () => {
       unsubFriendReqs();
       unsubAcceptedFriends();
+      unsubSavedFriends();
     };
   }, [cloudAuthState.authReady, cloudAuthState.firebaseUser, isAuthenticated, currentUser.id]);
 
@@ -3261,9 +3425,16 @@ export default function App() {
         return sortPrivateThreadsNewestFirst(next);
       });
 
-      // Ensure every peer in a cloud conversation has their profile photo & name hydrated
+      // Ensure every peer in a cloud conversation has their profile photo, name, and saved-friend row hydrated
       for (const ct of cloudThreads) {
         const peerUid = ct.participantIds.find((pid) => pid !== myFbUid);
+        if (peerUid) {
+          recordSavedFriendRef.current?.({
+            id: peerUid,
+            lastMessage: ct.lastMessageText || '',
+            lastTimestamp: ct.updatedAtMs || 0,
+          });
+        }
         if (peerUid && !requestedCloudPeerUidsRef.current.has(peerUid)) {
           requestedCloudPeerUidsRef.current.add(peerUid);
           void fetchCloudPublicProfileByUid(peerUid).then((peerProfile) => {
@@ -3276,6 +3447,14 @@ export default function App() {
                 return prev.map((u) => (u.id === peerProfile.firebaseUid ? mapped : u));
               }
               return [mapped, ...prev];
+            });
+            recordSavedFriendRef.current?.({
+              id: peerProfile.firebaseUid,
+              name: peerProfile.fullName || peerProfile.name,
+              school: peerProfile.schoolName || '',
+              avatar: peerProfile.avatarKey || 'avatar-parent',
+              lastMessage: ct.lastMessageText || '',
+              lastTimestamp: ct.updatedAtMs || 0,
             });
           });
         }
@@ -3325,6 +3504,13 @@ export default function App() {
                     ? `Shared song: ${latestIncoming.fileName || 'Audio track'}`
                     : latestIncoming.text || 'New message';
                 const senderTitle = latestIncoming.senderName || 'New Message';
+                recordSavedFriendRef.current?.({
+                  id: latestIncoming.senderId,
+                  name: latestIncoming.senderName,
+                  avatar: latestIncoming.senderAvatarKey || 'avatar-parent',
+                  lastMessage: bodyPreview,
+                  lastTimestamp: msgMs || Date.now(),
+                });
                 stampForegroundPushDedup(
                   `msg-fg:message:${ct.id}:${senderTitle}:${bodyPreview.slice(0, 60)}`
                 );
@@ -4180,6 +4366,7 @@ export default function App() {
     if (cachedThreads.length > 0) {
       setPrivateChats(cachedThreads);
     }
+    setSavedFriends(readSavedFriends(resolvedId));
     const cachedGroups = readCachedGroups(resolvedId);
     if (cachedGroups.length > 0) {
       setGroups(cachedGroups);
@@ -4302,6 +4489,7 @@ export default function App() {
     if (cachedThreads.length > 0) {
       setPrivateChats(cachedThreads);
     }
+    setSavedFriends(readSavedFriends(resolvedId));
     const cachedGroups = readCachedGroups(resolvedId);
     if (cachedGroups.length > 0) {
       setGroups(cachedGroups);
@@ -4572,6 +4760,7 @@ export default function App() {
     if (cachedThreads.length > 0) {
       setPrivateChats(cachedThreads);
     }
+    setSavedFriends(readSavedFriends(resolvedId));
     const cachedGroups = readCachedGroups(resolvedId);
     if (cachedGroups.length > 0) {
       setGroups(cachedGroups);
@@ -5513,6 +5702,24 @@ export default function App() {
       };
       return sortPrivateThreadsNewestFirst([updated, ...prev.filter((c) => c.id !== chatId)]);
     });
+
+    const targetThread = privateChats.find((c) => c.id === chatId);
+    const peerIdForSave =
+      targetThread?.participantIds.find(
+        (id) => id !== currentUser.id && id !== firebaseUidRef.current
+      ) ||
+      (chatId.includes('__')
+        ? chatId
+            .split('__')
+            .find((part) => part && part !== firebaseUidRef.current && part !== currentUser.id)
+        : '');
+    if (peerIdForSave) {
+      recordSavedFriend({
+        id: peerIdForSave,
+        lastMessage: previewText,
+        lastTimestamp: nowMs,
+      });
+    }
 
     if (offlineNow) {
       await enqueueOfflineOutboxMessage({
@@ -6634,6 +6841,12 @@ export default function App() {
         if (cloudConnected) {
           syncCloudContactEdge(req.fromUserId, 'accepted').catch(() => {});
         }
+        recordSavedFriend({
+          id: req.fromUserId,
+          name: req.senderName || 'SchoolStage Friend',
+          school: req.senderSchool || '',
+          lastTimestamp: Date.now(),
+        });
         showToast(`You are now friends with ${req.senderName || 'this member'}!`);
       } else {
         showToast('Friend request declined.');
@@ -6689,6 +6902,13 @@ export default function App() {
           );
           setRequestedChatId(data.thread.id);
         }
+        recordSavedFriend({
+          id: data.peerUser?.id || req.fromUserId,
+          name: data.peerUser?.fullName || data.peerUser?.name || req.senderName || 'SchoolStage Friend',
+          school: data.peerUser?.schoolName || req.senderSchool || '',
+          avatar: data.peerUser?.avatarKey || 'avatar-parent',
+          lastTimestamp: Date.now(),
+        });
         showToast('Contact accepted! Safe chat opened.');
       } else if (decision === 'blocked') {
         updateCurrentUser((u) => ({
@@ -8003,7 +8223,20 @@ export default function App() {
                   setEnablingAlerts(true);
                   try {
                     await unlockAlertsAudioSession();
-                    const res = await requestPushNotificationPermission({ authSessionToken });
+                    const res = await requestPushNotificationPermission({
+                      authSessionToken,
+                      profile: {
+                        id: currentUser.id,
+                        name: currentUser.name,
+                        fullName: currentUser.fullName,
+                        displayName: currentUser.displayName,
+                        firstName: currentUser.firstName,
+                        surname: currentUser.surname,
+                        email: currentUser.email,
+                        schoolName: currentUser.schoolName,
+                        phone: currentUser.phone,
+                      },
+                    });
                     setNotificationPerm(res.permission);
                     if (res.granted || res.permission === 'unsupported') {
                       showToast(
@@ -8054,6 +8287,7 @@ export default function App() {
             privateChats={privateChats}
             groups={groups}
             contactRequests={contactRequests}
+            savedFriends={savedFriends}
             cloudFriendRequestsReady={cloudFriendRequestsReady}
             authSessionToken={authSessionToken}
             cloudConnected={cloudConnected}

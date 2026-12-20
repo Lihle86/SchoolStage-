@@ -360,6 +360,47 @@
       },
       "required": ["pinOrPasswordHash", "updatedAt"]
     },
+    "SavedFriendEdge": {
+      "title": "SavedFriendEdge",
+      "description": "Permanently saved friend or chatted peer record owned by a user for immediate display on the Chats tab.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "school": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "avatar": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2048
+        },
+        "lastMessage": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "lastTimestamp": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "name", "school", "avatar", "lastMessage", "lastTimestamp", "updatedAt"]
+    },
     "UserContactEdge": {
       "title": "UserContactEdge",
       "description": "Accepted or blocked peer relationship owned by a user.",
@@ -561,6 +602,12 @@
       "type": "object",
       "properties": {
         "senderUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "receiverId": {
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
@@ -1902,6 +1949,10 @@
     "/users/{userId}/contacts/{peerUid}": {
       "schema": { "$ref": "#/entities/UserContactEdge" },
       "description": "Owner-managed accepted and blocked relationship edges."
+    },
+    "/users/{userId}/friends/{friendId}": {
+      "schema": { "$ref": "#/entities/SavedFriendEdge" },
+      "description": "Owner-managed permanently saved friends list for instant Chats tab startup display."
     },
     "/users/{userId}/security/{docId}": {
       "schema": { "$ref": "#/entities/UserSecurityCredentials" },

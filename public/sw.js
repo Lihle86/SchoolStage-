@@ -1,7 +1,7 @@
 /* SchoolStage Root PWA Service Worker (Offline Shell + Top-Bar Notifications & Call Alerts) */
 /* eslint-disable no-restricted-globals */
 
-const CACHE_NAME = 'schoolstage-app-v5';
+const CACHE_NAME = 'schoolstage-app-v6';
 const DEFAULT_ICON = '/icon-192.png';
 const DEFAULT_BADGE = '/icon-192.png';
 const SHELL_ASSETS = [
@@ -32,7 +32,7 @@ function buildNotificationOptions(params) {
     tag: params.tag || `schoolstage-${kind}-${Date.now()}`,
     renotify: true,
     requireInteraction: isCall || isMissedCall || Boolean(params.requireInteraction),
-    silent: Boolean(params.silent),
+    silent: false,
     vibrate,
     timestamp: Date.now(),
     data: {
@@ -200,7 +200,7 @@ self.addEventListener('push', (event) => {
         callType,
         kind,
         requireInteraction: kind === 'call' || kind === 'missed_call',
-        silent: data.silent === 'true' || data.silent === true,
+        silent: false,
       })
     )
   );
@@ -243,7 +243,7 @@ self.addEventListener('message', (event) => {
         callId: msg.callId || '',
         callType: msg.callType || 'audio',
         kind: msg.kind || 'message',
-        silent: Boolean(msg.silent),
+        silent: false,
         requireInteraction: Boolean(
           msg.requireInteraction || msg.kind === 'call' || msg.kind === 'missed_call'
         ),

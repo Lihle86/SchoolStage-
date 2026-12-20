@@ -1,8 +1,13 @@
 import { getToken, onMessage, type MessagePayload } from 'firebase/messaging';
-import { FIREBASE_VAPID_KEY, getFirebaseMessagingSafe } from '../firebase';
+import {
+  ensureAnonymousFirebaseAuth,
+  FIREBASE_VAPID_KEY,
+  getFirebaseMessagingSafe,
+} from '../firebase';
 import {
   getCloudFirebaseIdToken,
   getCloudUserFcmTokens,
+  type PushTokenProfileMeta,
   saveCloudUserFcmTokenDetailed,
   sendPushNotification,
 } from './firebaseCloud';
@@ -128,14 +133,15 @@ export function getNotificationPermissionStatus(): NotificationPermission | 'uns
 
 export async function syncFcmTokenWithBackend(
   fcmToken: string,
-  authSessionToken?: string | null
+  authSessionToken?: string | null,
+  profile?: PushTokenProfileMeta
 ): Promise<{ savedToFirestore: boolean; error?: string }> {
   const cleanToken = (fcmToken || '').trim();
   if (cleanToken.length < 20 || cleanToken.length > 512) {
     return { savedToFirestore: false, error: 'FCM token was empty or invalid.' };
   }
 
-  const cloudRes = await saveCloudUserFcmTokenDetailed(cleanToken);
+  const cloudRes = await saveCloudUserFcmTokenDetailed(cleanToken, profile);
 
   if (authSessionToken) {
     const firebaseIdToken = await getCloudFirebaseIdToken().catch(() => null);
@@ -200,6 +206,7 @@ export async function dispatchPushAlertViaBackend(params: {
 
 export async function requestPushNotificationPermission(options?: {
   authSessionToken?: string | null;
+  profile?: PushTokenProfileMeta;
 }): Promise<{
   granted: boolean;
   permission: NotificationPermission | 'unsupported';
@@ -244,6 +251,9 @@ export async function requestPushNotificationPermission(options?: {
     };
   }
 
+  // Silently establish a Firebase Auth session (Anonymous Auth) if needed so token saving never blocks
+  void ensureAnonymousFirebaseAuth();
+
   await ensureRootAppServiceWorker();
   const swReg = await ensurePushServiceWorker();
   let fcmToken: string | null = getStoredFcmToken();
@@ -280,7 +290,11 @@ export async function requestPushNotificationPermission(options?: {
   let savedToFirestore = false;
   let errorMessage = tokenError;
   if (fcmToken) {
-    const syncRes = await syncFcmTokenWithBackend(fcmToken, options?.authSessionToken);
+    const syncRes = await syncFcmTokenWithBackend(
+      fcmToken,
+      options?.authSessionToken,
+      options?.profile
+    );
     savedToFirestore = syncRes.savedToFirestore;
     if (!savedToFirestore && syncRes.error) {
       errorMessage = syncRes.error;
@@ -508,13 +522,12 @@ export async function dispatchSchoolStageNotification(
         ? `/school/${encodeURIComponent(payload.pageId)}`
         : '/updates'
       : '/chats');
-  const vibrate = !prefs.vibrationEnabled
-    ? []
-    : kind === 'call'
-    ? [500, 200, 500, 200, 500]
-    : kind === 'missed_call'
-    ? [280, 120, 280]
-    : [200, 100, 200];
+  const vibrate =
+    kind === 'call'
+      ? [500, 200, 500, 200, 500]
+      : kind === 'missed_call'
+      ? [280, 120, 280]
+      : [200, 100, 200];
 
   const actions =
     kind === 'call'
@@ -529,7 +542,7 @@ export async function dispatchSchoolStageNotification(
         ]
       : undefined;
 
-  // Prefer the FCM service worker or root PWA service worker so top-bar status notifications belong to the installed app
+  // Prefer the root PWA service worker or FCM service worker so top-bar status notifications belong to the installed app
   let swReg: ServiceWorkerRegistration | null = await ensureRootAppServiceWorker();
   if ((!swReg || typeof swReg.showNotification !== 'function') && 'serviceWorker' in navigator) {
     try {
@@ -554,8 +567,8 @@ export async function dispatchSchoolStageNotification(
         tag: resolvedTag,
         renotify: true,
         requireInteraction,
-        silent: !prefs.soundEnabled,
-        ...(prefs.vibrationEnabled ? { vibrate } : {}),
+        silent: false,
+        vibrate,
         data: {
           url: resolvedUrl,
           threadId: payload.threadId || '',
@@ -589,7 +602,7 @@ export async function dispatchSchoolStageNotification(
         callType: payload.callType || 'audio',
         kind,
         requireInteraction,
-        silent: !prefs.soundEnabled,
+        silent: false,
         vibrate,
       });
       return true;
@@ -604,7 +617,7 @@ export async function dispatchSchoolStageNotification(
       icon: '/icon-192.png',
       tag: resolvedTag,
       requireInteraction,
-      silent: !prefs.soundEnabled,
+      silent: false,
     });
     return true;
   } catch {

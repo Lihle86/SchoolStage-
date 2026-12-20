@@ -313,10 +313,37 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     setPushStatus(nextPermission);
     setSoundPrefs(readSoundPrefs());
     let active = true;
-    void hasCloudFcmTokenSaved().then((res) => {
+    const pushProfile = {
+      id: currentUser.id,
+      name: currentUser.name,
+      fullName: currentUser.fullName,
+      displayName: currentUser.displayName,
+      firstName: currentUser.firstName,
+      surname: currentUser.surname,
+      email: currentUser.email,
+      schoolName: currentUser.schoolName,
+      phone: currentUser.phone,
+    };
+    void hasCloudFcmTokenSaved(currentUser.id).then(async (res) => {
       if (!active) return;
-      setFcmSavedInFirestore(res.saved);
-      setPushErrorMsg(res.saved ? null : res.error || null);
+      if (res.saved) {
+        setFcmSavedInFirestore(true);
+        setPushErrorMsg(null);
+        return;
+      }
+      if (nextPermission === 'granted') {
+        const regRes = await requestPushNotificationPermission({
+          authSessionToken,
+          profile: pushProfile,
+        });
+        if (!active) return;
+        setPushStatus(regRes.permission);
+        setFcmSavedInFirestore(regRes.savedToFirestore);
+        setPushErrorMsg(regRes.savedToFirestore ? null : regRes.errorMessage || null);
+      } else {
+        setFcmSavedInFirestore(false);
+        setPushErrorMsg(res.error || null);
+      }
     });
     isPlatformFingerprintAvailable()
       .then((supported) => {
@@ -328,7 +355,19 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     return () => {
       active = false;
     };
-  }, [visible]);
+  }, [
+    visible,
+    authSessionToken,
+    currentUser.id,
+    currentUser.name,
+    currentUser.fullName,
+    currentUser.displayName,
+    currentUser.firstName,
+    currentUser.surname,
+    currentUser.email,
+    currentUser.schoolName,
+    currentUser.phone,
+  ]);
 
   if (!visible) return null;
 
@@ -1456,11 +1495,19 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                     ? 'Push Status: Checking…'
                     : 'Push Status: Not Connected'}
                 </p>
-                {pushStatus === 'granted' && fcmSavedInFirestore === true && (
-                  <span className="text-[11px] font-semibold text-emerald-700">
-                    Token saved
-                  </span>
-                )}
+                <span
+                  className={`text-[11px] font-semibold ${
+                    pushStatus === 'granted' && fcmSavedInFirestore === true
+                      ? 'text-emerald-700'
+                      : 'text-amber-800'
+                  }`}
+                >
+                  {pushStatus === 'granted' && fcmSavedInFirestore === true
+                    ? 'fcmToken saved in Firestore ✅'
+                    : fcmSavedInFirestore === null
+                    ? 'Verifying Firestore…'
+                    : 'fcmToken not saved yet'}
+                </span>
               </div>
               {pushErrorMsg && (
                 <p
@@ -1479,16 +1526,29 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                     setPushErrorMsg(null);
                     try {
                       await unlockAlertsAudioSession();
-                      const res = await requestPushNotificationPermission({ authSessionToken });
+                      const res = await requestPushNotificationPermission({
+                        authSessionToken,
+                        profile: {
+                          id: currentUser.id,
+                          name: currentUser.name,
+                          fullName: currentUser.fullName,
+                          displayName: currentUser.displayName,
+                          firstName: currentUser.firstName,
+                          surname: currentUser.surname,
+                          email: currentUser.email,
+                          schoolName: currentUser.schoolName,
+                          phone: currentUser.phone,
+                        },
+                      });
                       setPushStatus(res.permission);
                       setFcmSavedInFirestore(res.savedToFirestore);
                       if (res.savedToFirestore) {
                         setPushErrorMsg(null);
-                        onToast('Push alerts connected and token saved!');
+                        onToast('Push Status: Connected! Token saved.');
                       } else {
                         const msg =
                           res.errorMessage ||
-                          'Could not save your push token yet. Please try again after signing in.';
+                          'Could not register your push token yet. Please try again.';
                         setPushErrorMsg(msg);
                         onToast(msg);
                       }
@@ -1499,7 +1559,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                   className="w-full min-h-[42px] px-4 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] disabled:opacity-60 text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
                 >
                   <BellRing className="w-4 h-4 text-[#D4AF37] shrink-0" />
-                  <span>{fixingPush ? 'Connecting Push Alerts…' : 'Fix / Enable Push Alerts'}</span>
+                  <span>{fixingPush ? 'Connecting Push Alerts…' : 'Enable / Fix Push Alerts'}</span>
                 </button>
               )}
             </div>
@@ -1532,22 +1592,38 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                       vibrationEnabled: true,
                     });
                     setSoundPrefs(next);
-                    const res = await requestPushNotificationPermission({ authSessionToken });
+                    const res = await requestPushNotificationPermission({
+                      authSessionToken,
+                      profile: {
+                        id: currentUser.id,
+                        name: currentUser.name,
+                        fullName: currentUser.fullName,
+                        displayName: currentUser.displayName,
+                        firstName: currentUser.firstName,
+                        surname: currentUser.surname,
+                        email: currentUser.email,
+                        schoolName: currentUser.schoolName,
+                        phone: currentUser.phone,
+                      },
+                    });
                     setPushStatus(res.permission);
                     setFcmSavedInFirestore(res.savedToFirestore);
                     setPushErrorMsg(res.savedToFirestore ? null : res.errorMessage || null);
-                    void playMessageAlert({ kind: 'message' });
                     if (res.granted) {
                       const sent = await dispatchSchoolStageNotification({
                         title: 'SchoolStage Alerts Active',
-                        body: 'Incoming messages, friend requests, calls, and followed school updates will appear here.',
+                        body: res.savedToFirestore
+                          ? 'fcmToken saved in Firestore! Messages and calls will alert you even when SchoolStage is closed.'
+                          : 'Alerts enabled — tap Enable / Fix Push Alerts above to finish saving your fcmToken.',
                         kind: 'message',
                         url: '/chats',
                         tag: `test-${Date.now()}`,
                       });
                       onToast(
                         sent
-                          ? 'Test phone notification sent with sound & vibration!'
+                          ? res.savedToFirestore
+                            ? 'Test closed-app push sent — fcmToken saved in Firestore!'
+                            : 'Test alert sent (fcmToken not yet saved in Firestore).'
                           : 'Notifications allowed — tap again if your device hid the preview.'
                       );
                     } else if (res.permission === 'denied') {
@@ -1569,7 +1645,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
               >
                 <BellRing className="w-4 h-4 shrink-0" />
                 <span>
-                  {testingNotifications ? 'Sending Test Alert…' : 'Test Phone Notification'}
+                  {testingNotifications ? 'Testing Closed-App Push…' : 'Test Closed-App Push'}
                 </span>
               </button>
             </div>
@@ -1657,7 +1733,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
               Pop-ups, sound, vibration, and previews are ON automatically until you switch them off. Turn off Show Message Preview to hide message text behind pop-ups.
             </p>
 
-            {/* 1. Incoming Call Ringtone Picker (4 Built-In Tones + Phone Music Library) */}
+            {/* 1. Incoming Call Ringtone Picker (Phone Default System Ringtone + Custom Phone Audio File) */}
             <div className="p-3.5 rounded-xl bg-white border border-slate-200 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-bold text-[#0E1F3D] flex items-center gap-1.5">
@@ -1682,7 +1758,6 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
               <div className="space-y-1.5">
                 {RINGTONE_OPTIONS.map((opt) => {
                   const isSelected = soundPrefs.ringtoneId === opt.id;
-                  const isPreviewingThis = previewingRingtone && previewingRingtoneId === opt.id;
                   return (
                     <div
                       key={opt.id}
@@ -1695,17 +1770,16 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          unlockNotificationAudio();
+                          stopIncomingCallRingtone();
+                          setPreviewingRingtone(false);
+                          setPreviewingRingtoneId(null);
                           const next = saveSoundPrefs({
                             ...soundPrefs,
                             soundEnabled: true,
                             ringtoneId: opt.id,
                           });
                           setSoundPrefs(next);
-                          stopIncomingCallRingtone();
-                          setPreviewingRingtone(true);
-                          setPreviewingRingtoneId(opt.id);
-                          void startIncomingCallRingtone(opt.id);
+                          onToast('Call alerts will use your phone’s real default ringtone.');
                         }}
                         className="flex-1 min-h-[36px] text-left text-xs font-bold flex items-center gap-2 min-w-0"
                       >
@@ -1716,30 +1790,13 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                         />
                         <span className="truncate">{opt.label}</span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          unlockNotificationAudio();
-                          if (isPreviewingThis) {
-                            stopIncomingCallRingtone();
-                            setPreviewingRingtone(false);
-                            setPreviewingRingtoneId(null);
-                          } else {
-                            setPreviewingRingtone(true);
-                            setPreviewingRingtoneId(opt.id);
-                            void startIncomingCallRingtone(opt.id);
-                          }
-                        }}
-                        className={`min-h-[36px] px-3 rounded-lg text-[11px] font-bold shrink-0 ${
-                          isPreviewingThis
-                            ? 'bg-rose-600 text-white'
-                            : isSelected
-                            ? 'bg-[#D4AF37] text-[#0E1F3D]'
-                            : 'bg-white border border-slate-200 text-[#0E1F3D]'
+                      <span
+                        className={`text-[11px] font-semibold shrink-0 ${
+                          isSelected ? 'text-[#D4AF37]' : 'text-slate-500'
                         }`}
                       >
-                        {isPreviewingThis ? 'Stop' : 'Preview'}
-                      </button>
+                        Native
+                      </span>
                     </div>
                   );
                 })}
@@ -1759,14 +1816,13 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                     />
                     <span className="truncate">
                       {soundPrefs.ringtoneId === 'custom' && soundPrefs.customRingtoneName
-                        ? `Song: ${soundPrefs.customRingtoneName}`
-                        : soundPrefs.customRingtoneName
-                        ? `Use Song: ${soundPrefs.customRingtoneName}`
-                        : 'Choose Song From Phone Music Library'}
+                        ? `Call Ringtone: ${soundPrefs.customRingtoneName}`
+                        : 'Choose Call Ringtone from Phone'}
                     </span>
                     <input
                       type="file"
-                      accept="audio/*,.mp3,.m4a,.wav,.aac,.ogg,.flac"
+                      accept="audio/*"
+                      aria-label="Choose Call Ringtone from Phone"
                       onChange={(e) => void handleCustomAudioUpload('ringtone', e)}
                       className="hidden"
                     />
@@ -1811,7 +1867,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                           setPreviewingRingtoneId(null);
                           const next = await clearCustomAudioTone('ringtone');
                           setSoundPrefs(next);
-                          onToast('Custom ringtone cleared — restored SchoolStage Classic.');
+                          onToast('Custom ringtone removed — using Phone Default System Ringtone.');
                         }}
                         className="min-h-[36px] px-2.5 rounded-lg bg-slate-100 hover:bg-rose-50 text-slate-700 hover:text-rose-700 text-[11px] font-bold inline-flex items-center gap-1"
                         aria-label="Remove custom ringtone"
@@ -1822,10 +1878,13 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                     </div>
                   )}
                 </div>
+                <p className="text-[11px] text-slate-500 leading-snug">
+                  Saved on your phone and played at full crystal-clear volume (100%) for in-app calls. Top-bar call alerts always use your phone’s system sound &amp; vibration.
+                </p>
               </div>
             </div>
 
-            {/* 2. Message & Followed School Alert Sound Picker (4 Built-In Tones + Phone Music Library) */}
+            {/* 2. Message & Followed School Alert Sound Picker (Phone Default System Tone + Custom Phone Audio File) */}
             <div className="p-3.5 rounded-xl bg-white border border-slate-200 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-bold text-[#0E1F3D] flex items-center gap-1.5">
@@ -1848,9 +1907,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
 
               <div className="space-y-1.5">
                 {MESSAGE_TONE_OPTIONS.map((opt) => {
-                  const isSelected =
-                    soundPrefs.messageToneId === opt.id ||
-                    (soundPrefs.messageToneId === 'bell' && opt.id === 'chime');
+                  const isSelected = soundPrefs.messageToneId !== 'custom';
                   return (
                     <div
                       key={opt.id}
@@ -1863,7 +1920,6 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          unlockNotificationAudio();
                           stopMessageAlertPreview();
                           setPreviewingMessageCustom(false);
                           const next = saveSoundPrefs({
@@ -1872,7 +1928,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                             messageToneId: opt.id,
                           });
                           setSoundPrefs(next);
-                          void playMessageAlert({ kind: 'message', forceToneId: opt.id });
+                          onToast('Message alerts will use your phone’s real default notification tone.');
                         }}
                         className="flex-1 min-h-[36px] text-left text-xs font-bold flex items-center gap-2 min-w-0"
                       >
@@ -1883,22 +1939,13 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                         />
                         <span className="truncate">{opt.label}</span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          unlockNotificationAudio();
-                          stopMessageAlertPreview();
-                          setPreviewingMessageCustom(false);
-                          void playMessageAlert({ kind: 'message', forceToneId: opt.id });
-                        }}
-                        className={`min-h-[36px] px-3 rounded-lg text-[11px] font-bold shrink-0 ${
-                          isSelected
-                            ? 'bg-[#D4AF37] text-[#0E1F3D]'
-                            : 'bg-white border border-slate-200 text-[#0E1F3D]'
+                      <span
+                        className={`text-[11px] font-semibold shrink-0 ${
+                          isSelected ? 'text-[#D4AF37]' : 'text-slate-500'
                         }`}
                       >
-                        Preview
-                      </button>
+                        Native
+                      </span>
                     </div>
                   );
                 })}
@@ -1918,14 +1965,13 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                     />
                     <span className="truncate">
                       {soundPrefs.messageToneId === 'custom' && soundPrefs.customMessageToneName
-                        ? `Song: ${soundPrefs.customMessageToneName}`
-                        : soundPrefs.customMessageToneName
-                        ? `Use Song: ${soundPrefs.customMessageToneName}`
-                        : 'Choose Song From Phone Music Library'}
+                        ? `Message Tone: ${soundPrefs.customMessageToneName}`
+                        : 'Choose Message Tone from Phone'}
                     </span>
                     <input
                       type="file"
-                      accept="audio/*,.mp3,.m4a,.wav,.aac,.ogg,.flac"
+                      accept="audio/*"
+                      aria-label="Choose Message Tone from Phone"
                       onChange={(e) => void handleCustomAudioUpload('message', e)}
                       className="hidden"
                     />
@@ -1965,10 +2011,10 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                           setPreviewingMessageCustom(false);
                           const next = await clearCustomAudioTone('message');
                           setSoundPrefs(next);
-                          onToast('Custom message song cleared — restored SchoolStage Classic.');
+                          onToast('Custom message tone removed — using Phone Default System Tone.');
                         }}
                         className="min-h-[36px] px-2.5 rounded-lg bg-slate-100 hover:bg-rose-50 text-slate-700 hover:text-rose-700 text-[11px] font-bold inline-flex items-center gap-1"
-                        aria-label="Remove custom message song"
+                        aria-label="Remove custom message tone"
                       >
                         <X className="w-3.5 h-3.5" />
                         <span>Reset</span>
@@ -1976,6 +2022,9 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                     </div>
                   )}
                 </div>
+                <p className="text-[11px] text-slate-500 leading-snug">
+                  Saved on your phone and played at full crystal-clear volume (100%) inside open chats. No muffled synth beeps.
+                </p>
               </div>
             </div>
 

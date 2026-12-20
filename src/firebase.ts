@@ -1,5 +1,13 @@
 import { FirebaseApp, getApp, getApps, initializeApp } from 'firebase/app';
-import { Auth, browserLocalPersistence, getAuth, GoogleAuthProvider, setPersistence } from 'firebase/auth';
+import {
+  Auth,
+  browserLocalPersistence,
+  getAuth,
+  GoogleAuthProvider,
+  setPersistence,
+  signInAnonymously,
+  type User,
+} from 'firebase/auth';
 import {
   doc,
   Firestore,
@@ -129,6 +137,48 @@ setPersistence(auth, browserLocalPersistence).catch(() => {});
 export const storage: FirebaseStorage = getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+let anonSignInInFlight: Promise<{ user: User | null; error?: string }> | null = null;
+
+/**
+ * Silently signs the browser into Firebase Anonymous Auth when no Firebase Auth
+ * session is active so members can register FCM push tokens automatically
+ * without seeing any Cloud Sync login prompts.
+ */
+export async function ensureAnonymousFirebaseAuth(): Promise<{
+  user: User | null;
+  error?: string;
+}> {
+  if (!isFirebaseConfigured) {
+    return { user: null, error: 'Firebase is not configured in this build.' };
+  }
+  if (auth.currentUser) {
+    return { user: auth.currentUser };
+  }
+  if (!anonSignInInFlight) {
+    anonSignInInFlight = signInAnonymously(auth)
+      .then((cred) => ({ user: cred.user }))
+      .catch((err: unknown) => {
+        const code =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code || '')
+            : '';
+        if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
+          return {
+            user: null,
+            error:
+              'Anonymous sign-in is disabled in Firebase Console. Enable Authentication → Sign-in method → Anonymous to save push tokens automatically.',
+          };
+        }
+        const message = err instanceof Error ? err.message : String(err);
+        return { user: null, error: message };
+      })
+      .finally(() => {
+        anonSignInInFlight = null;
+      });
+  }
+  return anonSignInInFlight;
+}
 
 let messagingPromise: Promise<Messaging | null> | null = null;
 

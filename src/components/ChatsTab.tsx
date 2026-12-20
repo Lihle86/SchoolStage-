@@ -103,6 +103,7 @@ import {
   uploadVoiceNoteToFirebaseStorage,
 } from '../services/firebaseCloud';
 import { saveMediaToPhone } from '../utils/mediaSave';
+import type { SavedFriendRecord } from '../utils/savedFriends';
 import { UserAvatar } from './MediaArtwork';
 import { StrictPhoneInput } from './StrictPhoneInput';
 import { SuggestedFriendCard } from './SuggestedFriendCard';
@@ -130,6 +131,7 @@ interface ChatsTabProps {
   blockedUsers: DiscoveryUser[];
   groups: CommunityGroup[];
   contactRequests: ContactRequest[];
+  savedFriends?: SavedFriendRecord[];
   cloudFriendRequestsReady?: boolean;
   authSessionToken: string | null;
   cloudConnected?: boolean;
@@ -398,6 +400,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   privateChats,
   groups,
   contactRequests,
+  savedFriends = [],
   cloudFriendRequestsReady = false,
   authSessionToken,
   cloudConnected = false,
@@ -4996,14 +4999,23 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                   )}
                 </section>
 
-                {/* Clean Vertical List of Recent Conversations & All Accepted Friends */}
+                {/* Clean Vertical List of Recent Conversations & All Permanently Saved Friends */}
                 {(() => {
+                  const savedFriendsById = new Map<string, SavedFriendRecord>();
+                  savedFriends.forEach((sf) => {
+                    if (sf.id && !isSelfUser(undefined, sf.id)) {
+                      savedFriendsById.set(sf.id, sf);
+                    }
+                  });
                   const chattedPeerIds = new Set<string>();
                   visibleChats.forEach((chat) => {
                     const otherId = chat.participantIds.find((id) => id !== currentUser.id);
                     if (otherId) chattedPeerIds.add(otherId);
                   });
                   const acceptedIdSet = new Set<string>(currentUser.acceptedContactIds || []);
+                  savedFriends.forEach((sf) => {
+                    if (sf.id) acceptedIdSet.add(sf.id);
+                  });
                   contactRequests.forEach((r) => {
                     if (r.status !== 'accepted') return;
                     if (r.fromUserId === currentUser.id && r.toUserId) {
@@ -5012,22 +5024,78 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                       acceptedIdSet.add(r.fromUserId);
                     }
                   });
-                  const friendsWithoutChat: UserProfile[] = [];
+                  const friendsWithoutChat: Array<{
+                    profile: UserProfile;
+                    lastMessage: string;
+                    lastTimestamp: number;
+                  }> = [];
                   acceptedIdSet.forEach((friendId) => {
                     if (!friendId || isSelfUser(undefined, friendId)) return;
                     if (currentUser.blockedUserIds.includes(friendId)) return;
                     if (chattedPeerIds.has(friendId)) return;
-                    const profile = getUser(friendId);
-                    if (profile) {
-                      friendsWithoutChat.push(profile);
+                    const saved = savedFriendsById.get(friendId);
+                    const dirProfile = getUser(friendId);
+                    const isRealName = (val?: string) =>
+                      Boolean(
+                        val &&
+                          val.trim() &&
+                          val !== 'SchoolStage Friend' &&
+                          val !== 'SchoolStage Member' &&
+                          !val.includes('@')
+                      );
+                    const resolvedProfile: UserProfile | null = dirProfile
+                      ? {
+                          ...dirProfile,
+                          name: isRealName(dirProfile.name)
+                            ? dirProfile.name
+                            : saved?.name || dirProfile.name,
+                          fullName: isRealName(dirProfile.fullName)
+                            ? dirProfile.fullName
+                            : isRealName(saved?.name)
+                            ? saved?.name
+                            : dirProfile.fullName || dirProfile.name,
+                          schoolName: dirProfile.schoolName || saved?.school || '',
+                          avatarKey:
+                            dirProfile.avatarKey && dirProfile.avatarKey !== 'avatar-parent'
+                              ? dirProfile.avatarKey
+                              : saved?.avatar || dirProfile.avatarKey || 'avatar-parent',
+                        }
+                      : saved
+                      ? {
+                          id: saved.id,
+                          name: saved.name || 'SchoolStage Friend',
+                          fullName: saved.name || 'SchoolStage Friend',
+                          role: 'Public / Parent / Elder',
+                          phone: '',
+                          schoolName: saved.school || '',
+                          avatarKey: saved.avatar || 'avatar-parent',
+                          isOnline: false,
+                          lastSeen: 'Friend on SchoolStage',
+                          hideOnlineStatus: false,
+                          followedSchoolIds: [],
+                          followedPartnerIds: [],
+                          acceptedContactIds: [],
+                          blockedUserIds: [],
+                          inviteCode: '',
+                        }
+                      : null;
+                    if (resolvedProfile) {
+                      friendsWithoutChat.push({
+                        profile: resolvedProfile,
+                        lastMessage: saved?.lastMessage || '',
+                        lastTimestamp: saved?.lastTimestamp || 0,
+                      });
                     }
                   });
                   friendsWithoutChat.sort((a, b) => {
-                    const aOn = isUserVisiblyOnline(a) ? 1 : 0;
-                    const bOn = isUserVisiblyOnline(b) ? 1 : 0;
+                    if (b.lastTimestamp !== a.lastTimestamp) {
+                      return b.lastTimestamp - a.lastTimestamp;
+                    }
+                    const aOn = isUserVisiblyOnline(a.profile) ? 1 : 0;
+                    const bOn = isUserVisiblyOnline(b.profile) ? 1 : 0;
                     if (bOn !== aOn) return bOn - aOn;
-                    const aName = (a.fullName || a.name || '').toLowerCase();
-                    const bName = (b.fullName || b.name || '').toLowerCase();
+                    const aName = (a.profile.fullName || a.profile.name || '').toLowerCase();
+                    const bName = (b.profile.fullName || b.profile.name || '').toLowerCase();
                     return aName.localeCompare(bName);
                   });
 
@@ -5187,9 +5255,16 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                         );
                       })}
 
-                      {friendsWithoutChat.map((friend) => {
+                      {friendsWithoutChat.map(({ profile: friend, lastMessage, lastTimestamp }) => {
                         const displayName = friend.fullName || friend.name;
                         const online = isUserVisiblyOnline(friend);
+                        const formattedSavedTime =
+                          lastTimestamp > 0
+                            ? new Date(lastTimestamp).toLocaleTimeString([], {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })
+                            : '';
                         const discoveryPayload: DiscoveryUser = {
                           id: friend.id,
                           name: friend.name,
@@ -5238,14 +5313,24 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                                 <p className="font-bold text-sm text-[#0E1F3D] truncate">
                                   {displayName}
                                 </p>
-                                {friend.schoolName && (
-                                  <span className="text-[11px] font-medium text-slate-400 truncate max-w-[40%] shrink-0">
-                                    {friend.schoolName}
+                                {formattedSavedTime ? (
+                                  <span className="text-[11px] font-mono-tabular text-slate-400 shrink-0">
+                                    {formattedSavedTime}
                                   </span>
+                                ) : (
+                                  friend.schoolName && (
+                                    <span className="text-[11px] font-medium text-slate-400 truncate max-w-[40%] shrink-0">
+                                      {friend.schoolName}
+                                    </span>
+                                  )
                                 )}
                               </div>
-                              <p className="text-xs text-[#1877F2] font-medium truncate mt-0.5">
-                                Tap to start chatting
+                              <p
+                                className={`text-xs truncate mt-0.5 ${
+                                  lastMessage ? 'text-slate-500' : 'text-[#1877F2] font-medium'
+                                }`}
+                              >
+                                {lastMessage || 'Tap to start chatting'}
                               </p>
                             </div>
                           </button>
