@@ -389,13 +389,51 @@ export async function subscribeForegroundPushMessages(
   };
 }
 
+export function clearAllSchoolStageNotifications(): void {
+  if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+  try {
+    void navigator.serviceWorker?.ready
+      .then((reg) =>
+        reg
+          .getNotifications()
+          .then((list) => list.forEach((n) => n.close()))
+      )
+      .catch(() => {});
+    if (typeof navigator.serviceWorker.getRegistration === 'function') {
+      void navigator.serviceWorker
+        .getRegistration(FCM_SW_SCOPE)
+        .then((reg) =>
+          reg
+            ? reg.getNotifications().then((list) => list.forEach((n) => n.close()))
+            : undefined
+        )
+        .catch(() => {});
+    }
+  } catch {
+    // ignore unsupported SW notification API
+  }
+}
+
 export function subscribeServiceWorkerNotificationActions(
   onAction: (evt: SchoolStageNotificationActionEvent) => void
 ): () => void {
   if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return () => {};
   const handler = (event: MessageEvent) => {
     const data = event.data;
-    if (!data || data.type !== 'SCHOOLSTAGE_NOTIFICATION_CLICK') return;
+    if (!data) return;
+    if (data.type === 'OPEN_CHAT') {
+      const chatId = typeof data.chatId === 'string' ? data.chatId : '';
+      clearAllSchoolStageNotifications();
+      onAction({
+        action: 'open',
+        url: chatId ? `/?chatId=${encodeURIComponent(chatId)}` : '/chats',
+        threadId: chatId || undefined,
+        kind: 'message',
+      });
+      return;
+    }
+    if (data.type !== 'SCHOOLSTAGE_NOTIFICATION_CLICK') return;
+    clearAllSchoolStageNotifications();
     onAction({
       action:
         data.action === 'answer' || data.action === 'decline' || data.action === 'callback'
@@ -417,6 +455,10 @@ export function subscribeServiceWorkerNotificationActions(
 
 export async function closeSchoolStageNotification(tag: string): Promise<void> {
   if (typeof window === 'undefined' || !tag) return;
+  const isCallTag = tag === 'incoming-call' || tag.startsWith('call-');
+  if (!isCallTag) {
+    clearAllSchoolStageNotifications();
+  }
   const regs = await Promise.all([
     ensureRootAppServiceWorker(),
     ensurePushServiceWorker(),
@@ -426,14 +468,21 @@ export async function closeSchoolStageNotification(tag: string): Promise<void> {
     const worker = swReg.active || swReg.waiting || swReg.installing;
     if (worker) {
       try {
-        worker.postMessage({ type: 'SCHOOLSTAGE_CLOSE_NOTIFICATION', tag });
+        worker.postMessage({
+          type: isCallTag
+            ? 'SCHOOLSTAGE_CLOSE_NOTIFICATION'
+            : 'SCHOOLSTAGE_CLOSE_ALL_NOTIFICATIONS',
+          tag,
+        });
       } catch {
         // ignore
       }
     }
     if (typeof swReg.getNotifications === 'function') {
       try {
-        const existing = await swReg.getNotifications({ tag });
+        const existing = isCallTag
+          ? await swReg.getNotifications({ tag })
+          : await swReg.getNotifications();
         existing.forEach((n) => n.close());
       } catch {
         // ignore
@@ -454,18 +503,24 @@ export function updateSchoolStageAppBadge(totalCount: number): void {
   }
 
   // Update PWA home-screen app icon badge (Android / iOS Safari 16.4+ / Chrome / Edge)
-  const nav = navigator as Navigator & {
-    setAppBadge?: (contents?: number) => Promise<void>;
-    clearAppBadge?: () => Promise<void>;
-  };
-  try {
-    if (count > 0 && typeof nav.setAppBadge === 'function') {
-      void nav.setAppBadge(count).catch(() => {});
-    } else if (count === 0 && typeof nav.clearAppBadge === 'function') {
-      void nav.clearAppBadge().catch(() => {});
+  if (typeof navigator !== 'undefined' && 'setAppBadge' in navigator) {
+    const nav = navigator as Navigator & {
+      setAppBadge?: (contents?: number) => Promise<void>;
+      clearAppBadge?: () => Promise<void>;
+    };
+    try {
+      if (count > 0) {
+        void nav.setAppBadge?.(count).catch(() => {});
+      } else {
+        void nav.clearAppBadge?.().catch(() => {});
+      }
+    } catch {
+      // ignore unsupported Badging API errors
     }
-  } catch {
-    // ignore unsupported Badging API errors
+  }
+
+  if (count === 0) {
+    clearAllSchoolStageNotifications();
   }
 }
 

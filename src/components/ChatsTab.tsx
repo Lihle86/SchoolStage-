@@ -18,6 +18,7 @@ import {
   Forward,
   GraduationCap,
   Image as ImageIcon,
+  Loader2,
   Lock,
   MapPin,
   Megaphone,
@@ -92,18 +93,25 @@ import {
 } from '../utils/deviceSession';
 import { buildPeopleYouMayKnow } from '../utils/suggestedFriends';
 import { onAuthStateChanged } from 'firebase/auth';
-import { auth } from '../firebase';
+import { deleteDoc, doc } from 'firebase/firestore';
+import { auth, db } from '../firebase';
 import {
   fetchAllCloudUsersDirect,
   fetchCloudSameSchoolProfiles,
   matchCloudContactsByPhone,
+  deduplicateSearchUsers,
   searchCloudMembers,
   subscribeAllCloudUsersDirect,
   uploadMediaToFirebaseStorage,
   uploadVoiceNoteToFirebaseStorage,
 } from '../services/firebaseCloud';
 import { saveMediaToPhone } from '../utils/mediaSave';
-import type { SavedFriendRecord } from '../utils/savedFriends';
+import { readCachedPrivateChats, saveCachedPrivateChats } from '../utils/offlineMessageStore';
+import {
+  type SavedFriendRecord,
+  readSavedFriends,
+  writeSavedFriends,
+} from '../utils/savedFriends';
 import { UserAvatar } from './MediaArtwork';
 import { StrictPhoneInput } from './StrictPhoneInput';
 import { SuggestedFriendCard } from './SuggestedFriendCard';
@@ -184,9 +192,12 @@ interface ChatsTabProps {
     memberIds: string[],
     photoUrl?: string
   ) => Promise<void> | void;
-  onRespondContactRequest: (requestId: string, decision: 'accepted' | 'declined' | 'blocked') => void;
-  onSendContactRequest: (toUserId: string) => void;
-  onConnectDiscoveryUser: (user: DiscoveryUser, openChat?: boolean) => void;
+  onRespondContactRequest: (
+    requestId: string,
+    decision: 'accepted' | 'declined' | 'blocked'
+  ) => Promise<void> | void;
+  onSendContactRequest: (toUserId: string) => Promise<void> | void;
+  onConnectDiscoveryUser: (user: DiscoveryUser, openChat?: boolean) => Promise<void> | void;
   onBlockUser: (userId: string) => void;
   onUnblockUser: (userId: string) => void;
   onAddGroupMember?: (groupId: string, memberId: string) => Promise<void> | void;
@@ -392,6 +403,218 @@ const VoiceNoteInlinePlayer: React.FC<VoiceNoteInlinePlayerProps> = ({
   );
 };
 
+interface SwipeableChatListRowProps {
+  rowKey: string;
+  isSwipedOpen: boolean;
+  onSetSwipedOpen: (key: string | null) => void;
+  onOpen: () => void;
+  onRequestDelete: () => void;
+  children: React.ReactNode;
+}
+
+const SWIPE_REVEAL_THRESHOLD = 70;
+const SWIPE_OPEN_WIDTH = 84;
+const LONG_PRESS_DURATION_MS = 600;
+
+const SwipeableChatListRow: React.FC<SwipeableChatListRowProps> = ({
+  rowKey,
+  isSwipedOpen,
+  onSetSwipedOpen,
+  onOpen,
+  onRequestDelete,
+  children,
+}) => {
+  const [dragOffsetX, setDragOffsetX] = useState<number | null>(null);
+  const touchStartXRef = useRef<number | null>(null);
+  const touchStartYRef = useRef<number | null>(null);
+  const startOffsetRef = useRef<number>(0);
+  const lastDeltaXRef = useRef<number>(0);
+  const horizontalLockedRef = useRef<boolean>(false);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressFiredRef = useRef<boolean>(false);
+  const didSwipeRef = useRef<boolean>(false);
+
+  const clearLongPressTimer = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const translateX = dragOffsetX !== null ? dragOffsetX : isSwipedOpen ? -SWIPE_OPEN_WIDTH : 0;
+
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) return;
+    const touch = e.touches[0];
+    touchStartXRef.current = touch.clientX;
+    touchStartYRef.current = touch.clientY;
+    startOffsetRef.current = isSwipedOpen ? -SWIPE_OPEN_WIDTH : 0;
+    lastDeltaXRef.current = 0;
+    horizontalLockedRef.current = false;
+    longPressFiredRef.current = false;
+    didSwipeRef.current = false;
+
+    clearLongPressTimer();
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressTimerRef.current = null;
+      longPressFiredRef.current = true;
+      onSetSwipedOpen(null);
+      setDragOffsetX(null);
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        try {
+          navigator.vibrate(30);
+        } catch {
+          // ignore vibrate failures
+        }
+      }
+      onRequestDelete();
+    }, LONG_PRESS_DURATION_MS);
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (touchStartXRef.current === null || touchStartYRef.current === null) return;
+    if (e.touches.length !== 1) {
+      clearLongPressTimer();
+      return;
+    }
+    const touch = e.touches[0];
+    const deltaX = touch.clientX - touchStartXRef.current;
+    const deltaY = touch.clientY - touchStartYRef.current;
+
+    if (Math.abs(deltaX) > 10 || Math.abs(deltaY) > 10) {
+      clearLongPressTimer();
+    }
+
+    if (!horizontalLockedRef.current) {
+      if (Math.abs(deltaY) > Math.abs(deltaX) && Math.abs(deltaY) > 10) {
+        touchStartXRef.current = null;
+        touchStartYRef.current = null;
+        setDragOffsetX(null);
+        return;
+      }
+      if (Math.abs(deltaX) > 10) {
+        horizontalLockedRef.current = true;
+      } else {
+        return;
+      }
+    }
+
+    didSwipeRef.current = true;
+    lastDeltaXRef.current = deltaX;
+    const nextOffset = Math.max(-96, Math.min(0, startOffsetRef.current + deltaX));
+    setDragOffsetX(nextOffset);
+  };
+
+  const handleTouchEnd = () => {
+    clearLongPressTimer();
+    const hadHorizontalSwipe = horizontalLockedRef.current;
+    const deltaX = lastDeltaXRef.current;
+    const startOffset = startOffsetRef.current;
+    touchStartXRef.current = null;
+    touchStartYRef.current = null;
+    horizontalLockedRef.current = false;
+    setDragOffsetX(null);
+
+    if (!hadHorizontalSwipe) return;
+
+    if (startOffset === 0) {
+      if (deltaX < -SWIPE_REVEAL_THRESHOLD) {
+        onSetSwipedOpen(rowKey);
+      } else {
+        onSetSwipedOpen(null);
+      }
+    } else if (deltaX > 24) {
+      onSetSwipedOpen(null);
+    } else {
+      onSetSwipedOpen(rowKey);
+    }
+  };
+
+  const handleTouchCancel = () => {
+    clearLongPressTimer();
+    touchStartXRef.current = null;
+    touchStartYRef.current = null;
+    horizontalLockedRef.current = false;
+    setDragOffsetX(null);
+  };
+
+  const handleRowClick = () => {
+    if (longPressFiredRef.current) {
+      longPressFiredRef.current = false;
+      return;
+    }
+    if (didSwipeRef.current) {
+      didSwipeRef.current = false;
+      return;
+    }
+    if (isSwipedOpen) {
+      onSetSwipedOpen(null);
+      return;
+    }
+    onOpen();
+  };
+
+  const handleContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    clearLongPressTimer();
+    onSetSwipedOpen(null);
+    setDragOffsetX(null);
+    onRequestDelete();
+  };
+
+  return (
+    <div className="relative overflow-hidden bg-rose-600 select-none">
+      {/* Revealed Delete Action on Right */}
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onRequestDelete();
+        }}
+        aria-label="Delete chat"
+        className="absolute inset-y-0 right-0 w-[84px] bg-rose-600 hover:bg-rose-700 active:bg-rose-800 text-white text-xs font-bold flex flex-col items-center justify-center gap-1 transition-colors"
+      >
+        <Trash2 className="w-4 h-4" />
+        <span>Delete</span>
+      </button>
+
+      {/* Sliding Chat Row Foreground */}
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={handleRowClick}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            handleRowClick();
+          }
+        }}
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchCancel}
+        onContextMenu={handleContextMenu}
+        style={{
+          transform: `translate3d(${translateX}px, 0, 0)`,
+          transition: dragOffsetX !== null ? 'none' : 'transform 180ms ease-out',
+        }}
+        className="relative z-10 w-full bg-white px-3.5 py-3 flex items-center gap-3 text-left hover:bg-slate-50 active:bg-slate-100 cursor-pointer"
+      >
+        {children}
+      </div>
+    </div>
+  );
+};
+
 export const ChatsTab: React.FC<ChatsTabProps> = ({
   currentUser,
   directoryUsers,
@@ -498,6 +721,8 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   const [directCloudUsers, setDirectCloudUsers] = useState<DiscoveryUser[]>([]);
   const [loadingDirectUsers, setLoadingDirectUsers] = useState(false);
   const [usersPermissionError, setUsersPermissionError] = useState<string | null>(null);
+  const [sendingFriendIds, setSendingFriendIds] = useState<Record<string, boolean>>({});
+  const [respondingRequestIds, setRespondingRequestIds] = useState<Record<string, boolean>>({});
   const [syncingContacts, setSyncingContacts] = useState(false);
   const [hasSyncedContacts, setHasSyncedContacts] = useState(matchedPhoneContacts.length > 0);
   const [friendsOnSchoolStage, setFriendsOnSchoolStage] = useState<MatchedSchoolStageContact[]>(
@@ -527,6 +752,16 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     readDismissedSuggestions(currentUser.id)
   );
   const [chatListSearch, setChatListSearch] = useState('');
+  const [swipedChatRowKey, setSwipedChatRowKey] = useState<string | null>(null);
+  const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<{
+    rowKey: string;
+    kind: 'thread' | 'friend';
+    id: string;
+    peerId: string;
+    displayName: string;
+  } | null>(null);
+  const [deletingChatRow, setDeletingChatRow] = useState(false);
+  const [deletedChatKeys, setDeletedChatKeys] = useState<Set<string>>(() => new Set());
   const [chatsBarFriendMatches, setChatsBarFriendMatches] = useState<DiscoveryUser[]>([]);
   const [searchingChatsBarFriends, setSearchingChatsBarFriends] = useState(false);
   const [newChatModalOpen, setNewChatModalOpen] = useState(false);
@@ -1657,6 +1892,13 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
       mediaRecorderRef.current = recorder;
       recorder.start(250);
       setIsRecording(true);
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        try {
+          navigator.vibrate(20);
+        } catch {
+          // ignore unsupported vibrate
+        }
+      }
 
       if (activeChatId) {
         if (typingIdleTimerRef.current) {
@@ -1687,6 +1929,13 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     }
     setIsRecording(false);
     resetMicGestureState();
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      try {
+        navigator.vibrate(20);
+      } catch {
+        // ignore unsupported vibrate
+      }
+    }
     if (activeChatId) {
       emitTypingTransition(activeChatId, null);
     }
@@ -2000,6 +2249,16 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
       clearOwnActivityStatus(activeChat.id);
     }
 
+    const vibrateSend = () => {
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        try {
+          navigator.vibrate(20);
+        } catch {
+          // ignore unsupported vibrate
+        }
+      }
+    };
+
     if (draftMedia) {
       const msg: Omit<ChatMessage, 'id' | 'timestamp'> = {
         senderId: currentUser.id,
@@ -2012,6 +2271,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
       };
       if (activeChat) onSendPrivateMessage(activeChat.id, msg);
       if (activeGroup) onSendGroupMessage(activeGroup.id, msg);
+      vibrateSend();
       setDraftMedia(null);
       setDraftText('');
       return;
@@ -2031,6 +2291,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
       };
       if (activeChat) onSendPrivateMessage(activeChat.id, msg);
       if (activeGroup) onSendGroupMessage(activeGroup.id, msg);
+      vibrateSend();
       setDraftVoice(null);
       return;
     }
@@ -2045,6 +2306,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     };
     if (activeChat) onSendPrivateMessage(activeChat.id, msg);
     if (activeGroup) onSendGroupMessage(activeGroup.id, msg);
+    vibrateSend();
     setDraftText('');
   };
 
@@ -2130,18 +2392,13 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
         ]);
 
         if (!cancelled) {
-          const merged: DiscoveryUser[] = [];
-          const seenIds = new Set<string>();
-          for (const u of [...cloudUsers, ...apiUsers]) {
-            if (isSelfUser(u.uid, u.id, u.phone) || currentUser.blockedUserIds.includes(u.id)) {
-              continue;
-            }
-            if (!matchesUniversalNameFilter(u, rawQuery)) continue;
-            if (seenIds.has(u.id)) continue;
-            seenIds.add(u.id);
-            merged.push(u);
-          }
-          setSearchResults(merged);
+          const candidates = [...cloudUsers, ...apiUsers].filter(
+            (u) =>
+              !isSelfUser(u.uid, u.id, u.phone) &&
+              !currentUser.blockedUserIds.includes(u.id) &&
+              matchesUniversalNameFilter(u, rawQuery)
+          );
+          setSearchResults(deduplicateSearchUsers(candidates, auth.currentUser?.uid || currentUser.id));
         }
       } catch {
         if (!cancelled) {
@@ -2192,7 +2449,12 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     let cancelled = false;
     setSearchingChatsBarFriends(true);
 
-    const localMatches = registeredMembers.filter((u) => matchesUniversalNameFilter(u, raw));
+    const localMatches = deduplicateSearchUsers(
+      registeredMembers.filter(
+        (u) => !isSelfUser(u.uid, u.id, u.phone) && matchesUniversalNameFilter(u, raw)
+      ),
+      auth.currentUser?.uid || currentUser.id
+    );
     setChatsBarFriendMatches(localMatches);
 
     const timer = window.setTimeout(async () => {
@@ -2216,15 +2478,15 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
         ]);
 
         if (!cancelled) {
-          const merged = new Map<string, DiscoveryUser>();
-          for (const u of [...cloudUsers, ...apiUsers, ...localMatches]) {
-            if (isSelfUser(u.uid, u.id, u.phone) || currentUser.blockedUserIds.includes(u.id)) {
-              continue;
-            }
-            if (!matchesUniversalNameFilter(u, raw)) continue;
-            if (!merged.has(u.id)) merged.set(u.id, u);
-          }
-          setChatsBarFriendMatches(Array.from(merged.values()));
+          const candidates = [...cloudUsers, ...apiUsers, ...localMatches].filter(
+            (u) =>
+              !isSelfUser(u.uid, u.id, u.phone) &&
+              !currentUser.blockedUserIds.includes(u.id) &&
+              matchesUniversalNameFilter(u, raw)
+          );
+          setChatsBarFriendMatches(
+            deduplicateSearchUsers(candidates, auth.currentUser?.uid || currentUser.id)
+          );
           if (raw.length >= 2 && !/^[+\d\s()-]+$/.test(raw)) {
             const updated = recordRecentFriendSearch(currentUser.id, raw);
             setRecentSearches(updated);
@@ -2264,8 +2526,51 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     return true;
   };
 
+  const triggerHaptic = (ms = 20) => {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      try {
+        navigator.vibrate(ms);
+      } catch {
+        // ignore unsupported vibrate
+      }
+    }
+  };
+
+  const handleAddFriendTap = async (person: DiscoveryUser) => {
+    if (!person?.id || sendingFriendIds[person.id]) return;
+    triggerHaptic(30);
+    setSendingFriendIds((prev) => ({ ...prev, [person.id]: true }));
+    try {
+      await onConnectDiscoveryUser(person, false);
+    } finally {
+      setSendingFriendIds((prev) => {
+        if (!prev[person.id]) return prev;
+        const next = { ...prev };
+        delete next[person.id];
+        return next;
+      });
+    }
+  };
+
+  const handleAcceptRequestTap = async (requestId: string) => {
+    if (!requestId || respondingRequestIds[requestId]) return;
+    triggerHaptic(20);
+    setRespondingRequestIds((prev) => ({ ...prev, [requestId]: true }));
+    try {
+      await onRespondContactRequest(requestId, 'accepted');
+    } finally {
+      setRespondingRequestIds((prev) => {
+        if (!prev[requestId]) return prev;
+        const next = { ...prev };
+        delete next[requestId];
+        return next;
+      });
+    }
+  };
+
   const isExistingFriend = (userId: string) =>
     currentUser.acceptedContactIds.includes(userId) ||
+    savedFriends.some((f) => f.id === userId) ||
     privateChats.some(
       (c) => c.participantIds.includes(currentUser.id) && c.participantIds.includes(userId)
     );
@@ -2275,7 +2580,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     if (!cloudFriendRequestsReady && contactRequests.length === 0) return false;
     return contactRequests.some(
       (r) =>
-        r.fromUserId === currentUser.id &&
+        (r.fromUserId === currentUser.id || (liveFirebaseUid && r.fromUserId === liveFirebaseUid)) &&
         r.toUserId === userId &&
         r.status === 'pending' &&
         r.source === 'firestore'
@@ -2284,7 +2589,10 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
 
   const getIncomingPendingRequest = (userId: string) =>
     contactRequests.find(
-      (r) => r.fromUserId === userId && r.toUserId === currentUser.id && r.status === 'pending'
+      (r) =>
+        r.fromUserId === userId &&
+        (r.toUserId === currentUser.id || (liveFirebaseUid && r.toUserId === liveFirebaseUid)) &&
+        r.status === 'pending'
     );
 
   const getPersonSchoolsSummary = (person: DiscoveryUser): string[] => {
@@ -2941,6 +3249,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
               type="button"
               disabled={popiaDirectRestricted}
               onClick={() => {
+                triggerHaptic(20);
                 if (activeChat && activeChatPartner) {
                   onStartCall(
                     'audio',
@@ -2961,7 +3270,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                   );
                 }
               }}
-              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-slate-100 hover:bg-[#0E1F3D] hover:text-[#D4AF37] text-[#0E1F3D] disabled:opacity-40 transition-colors"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-slate-100 hover:bg-[#0E1F3D] hover:text-[#D4AF37] text-[#0E1F3D] disabled:opacity-40 transition-transform duration-100 active:scale-95"
               aria-label={t.voiceCall}
               title={popiaDirectRestricted ? 'Blocked by POPIA Child Protection' : t.voiceCall}
             >
@@ -2972,6 +3281,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
               type="button"
               disabled={popiaDirectRestricted}
               onClick={() => {
+                triggerHaptic(20);
                 if (activeChat && activeChatPartner) {
                   onStartCall(
                     'video',
@@ -2992,7 +3302,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                   );
                 }
               }}
-              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-[#0E1F3D] text-[#D4AF37] hover:bg-[#19335E] disabled:opacity-40 transition-colors"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-[#0E1F3D] text-[#D4AF37] hover:bg-[#19335E] disabled:opacity-40 transition-transform duration-100 active:scale-95"
               aria-label={t.videoCall}
               title={popiaDirectRestricted ? 'Blocked by POPIA Child Protection' : t.videoCall}
             >
@@ -3108,6 +3418,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                   type="button"
                   disabled={popiaDirectRestricted}
                   onClick={() => {
+                    triggerHaptic(20);
                     const callType = activeThreadMissedBanner.callType;
                     setActiveThreadMissedBanner(null);
                     onStartCall(
@@ -3119,7 +3430,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                       activeChatPartner.avatarKey
                     );
                   }}
-                  className="min-h-[40px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  className="min-h-[40px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-transform duration-100 active:scale-95"
                 >
                   {activeThreadMissedBanner.callType === 'video' ? (
                     <Video className="w-3.5 h-3.5" />
@@ -3671,7 +3982,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
               <button
                 type="button"
                 onClick={handleCancelRecording}
-                className="min-h-[40px] px-3 rounded-xl bg-white/15 hover:bg-rose-600/80 text-white text-xs font-bold flex items-center gap-1.5 transition-colors"
+                className="min-h-[40px] px-3 rounded-xl bg-white/15 hover:bg-rose-600/80 text-white text-xs font-bold flex items-center gap-1.5 transition-transform duration-100 active:scale-95"
                 aria-label="Delete recording"
               >
                 <Trash2 className="w-3.5 h-3.5" />
@@ -3680,7 +3991,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
               <button
                 type="button"
                 onClick={handleSendLockedRecording}
-                className="min-h-[40px] px-3.5 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold flex items-center gap-1.5 transition-colors"
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold flex items-center gap-1.5 transition-transform duration-100 active:scale-95"
                 aria-label="Send voice note"
               >
                 <Send className="w-3.5 h-3.5" />
@@ -3847,7 +4158,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
               onPointerUp={handleMicPointerUp}
               onPointerCancel={handleMicPointerCancel}
               onContextMenu={(e) => e.preventDefault()}
-              className={`min-h-[44px] min-w-[44px] rounded-xl border flex items-center justify-center disabled:opacity-40 shrink-0 touch-none select-none transition-colors ${
+              className={`min-h-[44px] min-w-[44px] rounded-xl border flex items-center justify-center disabled:opacity-40 shrink-0 touch-none select-none transition-transform duration-100 active:scale-95 ${
                 isRecording
                   ? isRecordingLocked
                     ? 'bg-[#D4AF37] text-[#0E1F3D] border-[#D4AF37]'
@@ -3896,7 +4207,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
               uploadingVoice ||
               (!draftText.trim() && !draftVoice && !draftMedia)
             }
-            className="min-h-[44px] min-w-[44px] rounded-xl bg-[#0E1F3D] text-[#D4AF37] flex items-center justify-center disabled:opacity-40 shrink-0"
+            className="min-h-[44px] min-w-[44px] rounded-xl bg-[#0E1F3D] text-[#D4AF37] flex items-center justify-center disabled:opacity-40 shrink-0 transition-transform duration-100 active:scale-95"
             aria-label="Send message"
           >
             <Send className="w-4 h-4" />
@@ -5099,7 +5410,13 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                     return aName.localeCompare(bName);
                   });
 
-                  const totalEntries = visibleChats.length + friendsWithoutChat.length;
+                  const visibleChatRows = visibleChats.filter(
+                    (chat) => !deletedChatKeys.has(`thread:${chat.id}`)
+                  );
+                  const visibleFriendRows = friendsWithoutChat.filter(
+                    ({ profile: friend }) => !deletedChatKeys.has(`friend:${friend.id}`)
+                  );
+                  const totalEntries = visibleChatRows.length + visibleFriendRows.length;
                   if (totalEntries === 0) {
                     return (
                       <section className="bg-white rounded-2xl border border-slate-200 px-6 py-10 text-center space-y-3 shadow-sm">
@@ -5125,9 +5442,10 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                       aria-label="Recent conversations and accepted friends"
                       className="bg-white rounded-2xl border border-slate-200 divide-y divide-slate-100 shadow-sm overflow-hidden"
                     >
-                      {visibleChats.map((chat) => {
+                      {visibleChatRows.map((chat) => {
                         const otherId = chat.participantIds.find((id) => id !== currentUser.id) || '';
                         if (!otherId || isSelfUser(undefined, otherId)) return null;
+                        const rowKey = `thread:${chat.id}`;
                         const other: UserProfile = getUser(otherId) || {
                           id: otherId,
                           name:
@@ -5167,14 +5485,24 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                         const timestamp = lastMsg?.timestamp || chat.lastMessageAt || '';
 
                         return (
-                          <button
+                          <SwipeableChatListRow
                             key={chat.id}
-                            type="button"
-                            onClick={() => {
+                            rowKey={rowKey}
+                            isSwipedOpen={swipedChatRowKey === rowKey}
+                            onSetSwipedOpen={setSwipedChatRowKey}
+                            onOpen={() => {
                               onClearMissedCallsForPeer?.(other.id);
                               setActiveChatId(chat.id);
                             }}
-                            className="w-full px-3.5 py-3 flex items-center gap-3 text-left hover:bg-slate-50 active:bg-slate-100 transition-colors"
+                            onRequestDelete={() => {
+                              setDeleteConfirmTarget({
+                                rowKey,
+                                kind: 'thread',
+                                id: chat.id,
+                                peerId: other.id,
+                                displayName,
+                              });
+                            }}
                           >
                             <div className="relative shrink-0">
                               <UserAvatar avatarKey={other.avatarKey} name={displayName} size="md" />
@@ -5251,11 +5579,12 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                                 )}
                               </div>
                             </div>
-                          </button>
+                          </SwipeableChatListRow>
                         );
                       })}
 
-                      {friendsWithoutChat.map(({ profile: friend, lastMessage, lastTimestamp }) => {
+                      {visibleFriendRows.map(({ profile: friend, lastMessage, lastTimestamp }) => {
+                        const rowKey = `friend:${friend.id}`;
                         const displayName = friend.fullName || friend.name;
                         const online = isUserVisiblyOnline(friend);
                         const formattedSavedTime =
@@ -5285,14 +5614,24 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                           phone: friend.phone,
                         };
                         return (
-                          <button
+                          <SwipeableChatListRow
                             key={`friend-row-${friend.id}`}
-                            type="button"
-                            onClick={() => {
+                            rowKey={rowKey}
+                            isSwipedOpen={swipedChatRowKey === rowKey}
+                            onSetSwipedOpen={setSwipedChatRowKey}
+                            onOpen={() => {
                               onClearMissedCallsForPeer?.(friend.id);
                               onConnectDiscoveryUser(discoveryPayload, true);
                             }}
-                            className="w-full px-3.5 py-3 flex items-center gap-3 text-left hover:bg-slate-50 active:bg-slate-100 transition-colors"
+                            onRequestDelete={() => {
+                              setDeleteConfirmTarget({
+                                rowKey,
+                                kind: 'friend',
+                                id: friend.id,
+                                peerId: friend.id,
+                                displayName,
+                              });
+                            }}
                           >
                             <div className="relative shrink-0">
                               <UserAvatar
@@ -5333,7 +5672,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                                 {lastMessage || 'Tap to start chatting'}
                               </p>
                             </div>
-                          </button>
+                          </SwipeableChatListRow>
                         );
                       })}
                     </section>
@@ -5359,27 +5698,46 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
             }
             const friend = isExistingFriend(person.id);
             const sent = hasPendingOutgoingRequest(person.id);
+            const sending = Boolean(sendingFriendIds[person.id]);
             const incoming = getIncomingPendingRequest(person.id);
+            const accepting = Boolean(incoming && respondingRequestIds[incoming.id]);
 
             return (
               <div className="flex items-center gap-1.5 shrink-0">
                 {friend ? (
                   <button
                     type="button"
-                    onClick={() => onConnectDiscoveryUser(person, true)}
-                    className="min-h-[44px] px-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap hover:bg-emerald-100 transition-colors"
+                    onClick={() => {
+                      triggerHaptic(20);
+                      onConnectDiscoveryUser(person, true);
+                    }}
+                    className="min-h-[44px] px-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap hover:bg-emerald-100 transition-transform duration-100 active:scale-95"
                   >
                     <UserCheck className="w-4 h-4 text-emerald-700 shrink-0" />
-                    <span>Friends</span>
+                    <span>Friends ✓</span>
                   </button>
                 ) : incoming ? (
                   <button
                     type="button"
-                    onClick={() => onRespondContactRequest(incoming.id, 'accepted')}
-                    className="min-h-[44px] px-3.5 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                    disabled={accepting}
+                    onClick={() => void handleAcceptRequestTap(incoming.id)}
+                    className="min-h-[44px] px-3.5 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] disabled:opacity-60 text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition-transform duration-100 active:scale-95"
                   >
-                    <UserCheck className="w-4 h-4 shrink-0" />
-                    <span>Accept Friend</span>
+                    {accepting ? (
+                      <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                    ) : (
+                      <UserCheck className="w-4 h-4 shrink-0" />
+                    )}
+                    <span>{accepting ? 'Accepting...' : 'Accept Request'}</span>
+                  </button>
+                ) : sending ? (
+                  <button
+                    type="button"
+                    disabled
+                    className="min-h-[44px] px-3.5 rounded-xl bg-slate-100 border border-slate-200 text-slate-600 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-wait opacity-80"
+                  >
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0E1F3D] shrink-0" />
+                    <span>Sending...</span>
                   </button>
                 ) : sent ? (
                   <button
@@ -5387,14 +5745,14 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                     disabled
                     className="min-h-[44px] px-3.5 rounded-xl bg-slate-100 border border-slate-200 text-slate-600 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-default"
                   >
-                    <Clock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                    <span>Request Sent</span>
+                    <Check className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                    <span>Request Sent ✓</span>
                   </button>
                 ) : (
                   <button
                     type="button"
-                    onClick={() => onConnectDiscoveryUser(person, false)}
-                    className="min-h-[44px] px-4 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shadow-sm transition-colors"
+                    onClick={() => void handleAddFriendTap(person)}
+                    className="min-h-[44px] px-4 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shadow-sm transition-transform duration-100 active:scale-95"
                   >
                     <UserPlus className="w-4 h-4 shrink-0" />
                     <span>Add Friend</span>
@@ -5404,8 +5762,11 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                 {showMessageShortcut && (
                   <button
                     type="button"
-                    onClick={() => onConnectDiscoveryUser(person, true)}
-                    className="min-h-[44px] px-3.5 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-200 text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                    onClick={() => {
+                      triggerHaptic(20);
+                      onConnectDiscoveryUser(person, true);
+                    }}
+                    className="min-h-[44px] px-3.5 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-200 text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition-transform duration-100 active:scale-95"
                     aria-label={`Message ${person.name}`}
                   >
                     <MessageCircle className="w-4 h-4 text-[#0E1F3D] shrink-0" />
@@ -5694,8 +6055,11 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                               <div className="flex items-center gap-1.5">
                                 <button
                                   type="button"
-                                  onClick={() => onConnectDiscoveryUser(item.user, true)}
-                                  className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+                                  onClick={() => {
+                                    triggerHaptic(20);
+                                    onConnectDiscoveryUser(item.user, true);
+                                  }}
+                                  className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-transform duration-100 active:scale-95"
                                 >
                                   <MessageCircle className="w-4 h-4 text-[#D4AF37] shrink-0" />
                                   <span>Message</span>
@@ -5704,22 +6068,40 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                                   incoming ? (
                                     <button
                                       type="button"
-                                      onClick={() => onRespondContactRequest(incoming.id, 'accepted')}
-                                      className="min-h-[44px] px-3 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold inline-flex items-center justify-center gap-1 whitespace-nowrap"
+                                      disabled={Boolean(respondingRequestIds[incoming.id])}
+                                      onClick={() => void handleAcceptRequestTap(incoming.id)}
+                                      className="min-h-[44px] px-3 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] disabled:opacity-60 text-[#0E1F3D] text-xs font-bold inline-flex items-center justify-center gap-1 whitespace-nowrap transition-transform duration-100 active:scale-95"
                                     >
-                                      <UserCheck className="w-4 h-4 shrink-0" />
-                                      <span>Accept</span>
+                                      {respondingRequestIds[incoming.id] ? (
+                                        <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                                      ) : (
+                                        <UserCheck className="w-4 h-4 shrink-0" />
+                                      )}
+                                      <span>
+                                        {respondingRequestIds[incoming.id]
+                                          ? 'Accepting...'
+                                          : 'Accept Request'}
+                                      </span>
+                                    </button>
+                                  ) : sendingFriendIds[item.user.id] ? (
+                                    <button
+                                      type="button"
+                                      disabled
+                                      className="min-h-[44px] px-3 rounded-xl bg-slate-100 border border-slate-200 text-slate-600 text-xs font-bold inline-flex items-center justify-center gap-1 whitespace-nowrap cursor-wait opacity-80"
+                                    >
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                                      <span>Sending...</span>
                                     </button>
                                   ) : sent ? (
                                     <span className="min-h-[44px] px-3 rounded-xl bg-slate-100 border border-slate-200 text-slate-600 text-xs font-bold inline-flex items-center justify-center gap-1 whitespace-nowrap">
-                                      <Clock className="w-3.5 h-3.5 shrink-0" />
-                                      <span>Sent</span>
+                                      <Check className="w-3.5 h-3.5 shrink-0" />
+                                      <span>Request Sent ✓</span>
                                     </span>
                                   ) : (
                                     <button
                                       type="button"
-                                      onClick={() => onConnectDiscoveryUser(item.user, false)}
-                                      className="min-h-[44px] px-3 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-[#0E1F3D] text-xs font-bold inline-flex items-center justify-center gap-1 whitespace-nowrap"
+                                      onClick={() => void handleAddFriendTap(item.user)}
+                                      className="min-h-[44px] px-3 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-[#0E1F3D] text-xs font-bold inline-flex items-center justify-center gap-1 whitespace-nowrap transition-transform duration-100 active:scale-95"
                                     >
                                       <UserPlus className="w-4 h-4 text-[#0E1F3D] shrink-0" />
                                       <span>Add Friend</span>
@@ -5905,21 +6287,55 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                                 {friend ? (
                                   <button
                                     type="button"
-                                    onClick={() => onConnectDiscoveryUser(person, true)}
-                                    className="flex-1 min-h-[44px] px-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap"
+                                    onClick={() => {
+                                      triggerHaptic(20);
+                                      onConnectDiscoveryUser(person, true);
+                                    }}
+                                    className="flex-1 min-h-[44px] px-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap transition-transform duration-100 active:scale-95"
                                   >
                                     <UserCheck className="w-4 h-4 text-emerald-700 shrink-0" />
-                                    <span>Message</span>
+                                    <span>Friends ✓</span>
                                   </button>
                                 ) : incoming ? (
                                   <button
                                     type="button"
-                                    onClick={() => onRespondContactRequest(incoming.id, 'accepted')}
-                                    className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap"
+                                    disabled={Boolean(respondingRequestIds[incoming.id])}
+                                    onClick={() => void handleAcceptRequestTap(incoming.id)}
+                                    className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] disabled:opacity-60 text-[#0E1F3D] text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap transition-transform duration-100 active:scale-95"
                                   >
-                                    <UserCheck className="w-4 h-4 shrink-0" />
-                                    <span>Accept Friend</span>
+                                    {respondingRequestIds[incoming.id] ? (
+                                      <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                                    ) : (
+                                      <UserCheck className="w-4 h-4 shrink-0" />
+                                    )}
+                                    <span>
+                                      {respondingRequestIds[incoming.id]
+                                        ? 'Accepting...'
+                                        : 'Accept Request'}
+                                    </span>
                                   </button>
+                                ) : sendingFriendIds[person.id] ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled
+                                      className="flex-1 min-h-[44px] px-3 rounded-xl bg-slate-100 border border-slate-200 text-slate-600 text-xs font-bold flex items-center justify-center gap-1.5 cursor-wait opacity-80 whitespace-nowrap"
+                                    >
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0E1F3D] shrink-0" />
+                                      <span>Sending...</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        triggerHaptic(20);
+                                        onConnectDiscoveryUser(person, true);
+                                      }}
+                                      className="min-h-[44px] px-3 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold inline-flex items-center gap-1 whitespace-nowrap transition-transform duration-100 active:scale-95"
+                                    >
+                                      <MessageCircle className="w-3.5 h-3.5 text-[#D4AF37] shrink-0" />
+                                      <span>Message</span>
+                                    </button>
+                                  </>
                                 ) : sent ? (
                                   <>
                                     <button
@@ -5927,13 +6343,16 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                                       disabled
                                       className="flex-1 min-h-[44px] px-3 rounded-xl bg-slate-100 border border-slate-200 text-slate-600 text-xs font-bold flex items-center justify-center gap-1.5 cursor-default whitespace-nowrap"
                                     >
-                                      <Clock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                                      <span>Request Sent</span>
+                                      <Check className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                                      <span>Request Sent ✓</span>
                                     </button>
                                     <button
                                       type="button"
-                                      onClick={() => onConnectDiscoveryUser(person, true)}
-                                      className="min-h-[44px] px-3 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold inline-flex items-center gap-1 whitespace-nowrap"
+                                      onClick={() => {
+                                        triggerHaptic(20);
+                                        onConnectDiscoveryUser(person, true);
+                                      }}
+                                      className="min-h-[44px] px-3 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold inline-flex items-center gap-1 whitespace-nowrap transition-transform duration-100 active:scale-95"
                                     >
                                       <MessageCircle className="w-3.5 h-3.5 text-[#D4AF37] shrink-0" />
                                       <span>Message</span>
@@ -5943,16 +6362,19 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                                   <>
                                     <button
                                       type="button"
-                                      onClick={() => onConnectDiscoveryUser(person, false)}
-                                      className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                                      onClick={() => void handleAddFriendTap(person)}
+                                      className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold flex items-center justify-center gap-1.5 transition-transform duration-100 active:scale-95 whitespace-nowrap"
                                     >
                                       <UserPlus className="w-4 h-4 text-[#D4AF37] shrink-0" />
                                       <span>Add Friend</span>
                                     </button>
                                     <button
                                       type="button"
-                                      onClick={() => onConnectDiscoveryUser(person, true)}
-                                      className="min-h-[44px] px-3 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap"
+                                      onClick={() => {
+                                        triggerHaptic(20);
+                                        onConnectDiscoveryUser(person, true);
+                                      }}
+                                      className="min-h-[44px] px-3 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1 transition-transform duration-100 active:scale-95 whitespace-nowrap"
                                     >
                                       <MessageCircle className="w-3.5 h-3.5 text-[#0E1F3D] shrink-0" />
                                       <span>Message</span>
@@ -6141,16 +6563,24 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                         <div className="flex items-center gap-2 shrink-0">
                           <button
                             type="button"
-                            onClick={() => onRespondContactRequest(req.id, 'accepted')}
-                            className="min-h-[44px] px-4 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] text-[#D4AF37] text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                            disabled={Boolean(respondingRequestIds[req.id])}
+                            onClick={() => void handleAcceptRequestTap(req.id)}
+                            className="min-h-[44px] px-4 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] disabled:opacity-60 text-[#D4AF37] text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-transform duration-100 active:scale-95"
                           >
-                            <UserCheck className="w-4 h-4 shrink-0" />
-                            <span>Accept</span>
+                            {respondingRequestIds[req.id] ? (
+                              <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                            ) : (
+                              <UserCheck className="w-4 h-4 shrink-0" />
+                            )}
+                            <span>{respondingRequestIds[req.id] ? 'Accepting...' : 'Accept'}</span>
                           </button>
                           <button
                             type="button"
-                            onClick={() => onRespondContactRequest(req.id, 'declined')}
-                            className="min-h-[44px] px-4 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                            onClick={() => {
+                              triggerHaptic(20);
+                              onRespondContactRequest(req.id, 'declined');
+                            }}
+                            className="min-h-[44px] px-4 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-transform duration-100 active:scale-95"
                           >
                             <X className="w-4 h-4 shrink-0" />
                             <span>Decline</span>
@@ -6783,17 +7213,27 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                                   {friend ? (
                                     <span className="min-h-[38px] px-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-bold inline-flex items-center gap-1">
                                       <UserCheck className="w-3.5 h-3.5 text-emerald-700" />
-                                      <span>Friends</span>
+                                      <span>Friends ✓</span>
                                     </span>
+                                  ) : sendingFriendIds[member.id] ? (
+                                    <button
+                                      type="button"
+                                      disabled
+                                      className="min-h-[38px] px-2.5 rounded-xl bg-slate-100 border border-slate-200 text-slate-600 text-xs font-bold inline-flex items-center gap-1 cursor-wait opacity-80"
+                                    >
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                                      <span>Sending...</span>
+                                    </button>
                                   ) : sent ? (
-                                    <span className="min-h-[38px] px-2.5 rounded-xl bg-slate-100 text-slate-600 text-xs font-bold inline-flex items-center">
-                                      Request Sent
+                                    <span className="min-h-[38px] px-2.5 rounded-xl bg-slate-100 border border-slate-200 text-slate-600 text-xs font-bold inline-flex items-center gap-1">
+                                      <Check className="w-3.5 h-3.5 shrink-0" />
+                                      <span>Request Sent ✓</span>
                                     </span>
                                   ) : (
                                     <button
                                       type="button"
-                                      onClick={() => onConnectDiscoveryUser(member, false)}
-                                      className="min-h-[38px] px-2.5 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] text-white text-xs font-bold inline-flex items-center gap-1"
+                                      onClick={() => void handleAddFriendTap(member)}
+                                      className="min-h-[38px] px-2.5 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] text-white text-xs font-bold inline-flex items-center gap-1 transition-transform duration-100 active:scale-95"
                                     >
                                       <UserPlus className="w-3.5 h-3.5" />
                                       <span>Add Friend</span>
@@ -6801,8 +7241,11 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                                   )}
                                   <button
                                     type="button"
-                                    onClick={() => handleStartNewChatWithUser(member)}
-                                    className="min-h-[38px] px-3 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-200 text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1"
+                                    onClick={() => {
+                                      triggerHaptic(20);
+                                      handleStartNewChatWithUser(member);
+                                    }}
+                                    className="min-h-[38px] px-3 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-200 text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1 transition-transform duration-100 active:scale-95"
                                   >
                                     <MessageCircle className="w-3.5 h-3.5" />
                                     <span>Message</span>
@@ -7041,6 +7484,127 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                   );
                 })
               )}
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Delete Chat Confirmation Popup */}
+      {deleteConfirmTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-chat-dialog-title"
+          onClick={() => {
+            if (!deletingChatRow) setDeleteConfirmTarget(null);
+          }}
+          className="fixed inset-0 z-50 bg-[#0E1F3D]/70 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-xs bg-white rounded-3xl overflow-hidden shadow-2xl border border-slate-200"
+          >
+            <div className="p-5 text-center space-y-2">
+              <div className="w-12 h-12 rounded-full bg-rose-100 text-rose-600 flex items-center justify-center mx-auto">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <h3 id="delete-chat-dialog-title" className="font-display font-bold text-base text-[#0E1F3D]">
+                Delete this chat?
+              </h3>
+              <p className="text-xs text-slate-500 leading-snug">
+                Remove your conversation with{' '}
+                <span className="font-semibold text-[#0E1F3D]">{deleteConfirmTarget.displayName}</span>
+                ? This removes it directly from your chat list.
+              </p>
+            </div>
+            <div className="px-4 pb-4 grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                disabled={deletingChatRow}
+                onClick={() => {
+                  setDeleteConfirmTarget(null);
+                  setSwipedChatRowKey(null);
+                }}
+                className="min-h-[44px] rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-bold transition-colors disabled:opacity-60"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingChatRow}
+                onClick={async () => {
+                  const target = deleteConfirmTarget;
+                  if (!target) return;
+                  setDeletingChatRow(true);
+                  try {
+                    const activeAuthUid = auth.currentUser?.uid || '';
+                    if (target.kind === 'thread') {
+                      if (activeAuthUid) {
+                        try {
+                          await deleteDoc(doc(db, 'privateThreads', target.id));
+                        } catch (err) {
+                          console.error('Failed to delete privateThreads doc:', target.id, err);
+                        }
+                        if (target.peerId && target.peerId !== activeAuthUid) {
+                          try {
+                            await deleteDoc(doc(db, 'users', activeAuthUid, 'friends', target.peerId));
+                          } catch {
+                            // Peer friend edge may not exist
+                          }
+                        }
+                      }
+                      if (currentUser.id) {
+                        const cached = readCachedPrivateChats(currentUser.id);
+                        saveCachedPrivateChats(
+                          currentUser.id,
+                          cached.filter((c) => c.id !== target.id)
+                        );
+                        if (target.peerId) {
+                          const saved = readSavedFriends(currentUser.id);
+                          writeSavedFriends(
+                            currentUser.id,
+                            saved.filter((f) => f.id !== target.peerId)
+                          );
+                        }
+                      }
+                      if (activeChatId === target.id) {
+                        setActiveChatId(null);
+                      }
+                    } else {
+                      if (activeAuthUid && target.peerId && target.peerId !== activeAuthUid) {
+                        try {
+                          await deleteDoc(doc(db, 'users', activeAuthUid, 'friends', target.peerId));
+                        } catch (err) {
+                          console.error('Failed to delete saved friend doc:', target.peerId, err);
+                        }
+                      }
+                      if (currentUser.id && target.peerId) {
+                        const saved = readSavedFriends(currentUser.id);
+                        writeSavedFriends(
+                          currentUser.id,
+                          saved.filter((f) => f.id !== target.peerId)
+                        );
+                      }
+                    }
+
+                    setDeletedChatKeys((prev) => {
+                      const next = new Set(prev);
+                      next.add(target.rowKey);
+                      if (target.peerId) {
+                        next.add(`friend:${target.peerId}`);
+                      }
+                      return next;
+                    });
+                    setSwipedChatRowKey(null);
+                    setDeleteConfirmTarget(null);
+                    onToast('Chat deleted.');
+                  } finally {
+                    setDeletingChatRow(false);
+                  }
+                }}
+                className="min-h-[44px] rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition-colors disabled:opacity-60"
+              >
+                {deletingChatRow ? 'Deleting…' : 'Delete'}
+              </button>
             </div>
           </div>
         </div>

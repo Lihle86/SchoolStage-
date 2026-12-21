@@ -20,7 +20,9 @@ import {
   doc,
   getDoc,
   getDocs,
+  increment,
   limit,
+  limitToLast,
   onSnapshot,
   orderBy,
   query,
@@ -419,7 +421,95 @@ function mapDocToCloudPublicProfile(
     isOnline: Boolean(data.isOnline),
     lastSeen: String(data.lastSeen || 'Last seen recently'),
     hideOnlineStatus: Boolean(data.hideOnlineStatus),
+    email:
+      typeof data.email === 'string' && data.email.trim().includes('@')
+        ? data.email.trim().toLowerCase()
+        : typeof data.recoveryEmail === 'string' && data.recoveryEmail.trim().includes('@')
+        ? data.recoveryEmail.trim().toLowerCase()
+        : undefined,
+    lastSeenMs: Math.max(
+      extractTimestampMs(data.lastSeenAt),
+      extractTimestampMs(data.lastSeenMs),
+      extractTimestampMs(data.lastSeen)
+    ),
+    updatedAtMs: Math.max(
+      extractTimestampMs(data.updatedAt),
+      extractTimestampMs(data.updatedAtMs),
+      extractTimestampMs(data.createdAt)
+    ),
   };
+}
+
+function extractTimestampMs(val: unknown): number {
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) return val;
+  if (typeof val === 'string') {
+    const parsed = Date.parse(val);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  if (val && typeof val === 'object') {
+    const rec = val as { toMillis?: () => number; seconds?: number };
+    if (typeof rec.toMillis === 'function') {
+      try {
+        const ms = rec.toMillis();
+        if (Number.isFinite(ms) && ms > 0) return ms;
+      } catch {
+        // ignore
+      }
+    }
+    if (typeof rec.seconds === 'number' && Number.isFinite(rec.seconds) && rec.seconds > 0) {
+      return rec.seconds * 1000;
+    }
+  }
+  return 0;
+}
+
+export function deduplicateSearchUsers<T extends DiscoveryUser>(
+  users: T[],
+  excludeUid?: string
+): T[] {
+  const authUid = (auth.currentUser?.uid || '').trim();
+  const excluded = new Set([excludeUid, authUid].filter((id): id is string => Boolean(id && id.trim())));
+  const bestByKey = new Map<string, T>();
+
+  const getRecency = (u: T): number => Math.max(u.lastSeenMs || 0, u.updatedAtMs || 0);
+
+  for (const entry of users) {
+    const entryUid = (entry.uid || '').trim();
+    const entryId = (entry.id || '').trim();
+    if ((entryUid && excluded.has(entryUid)) || (entryId && excluded.has(entryId))) {
+      continue;
+    }
+
+    const emailKey =
+      typeof entry.email === 'string' && entry.email.trim().includes('@')
+        ? `email:${entry.email.trim().toLowerCase()}`
+        : '';
+    const fullNameNorm = (entry.fullName || entry.displayName || entry.name || '')
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, ' ');
+    const key = emailKey || (fullNameNorm ? `name:${fullNameNorm}` : `id:${entryUid || entryId}`);
+
+    const existing = bestByKey.get(key);
+    if (!existing) {
+      bestByKey.set(key, entry);
+      continue;
+    }
+
+    const entryTime = getRecency(entry);
+    const existingTime = getRecency(existing);
+    if (entryTime > existingTime) {
+      bestByKey.set(key, entry);
+    } else if (entryTime === existingTime) {
+      const entryScore = (entry.isOnline ? 2 : 0) + (entry.isCloudUser ? 1 : 0);
+      const existingScore = (existing.isOnline ? 2 : 0) + (existing.isCloudUser ? 1 : 0);
+      if (entryScore > existingScore) {
+        bestByKey.set(key, entry);
+      }
+    }
+  }
+
+  return Array.from(bestByKey.values());
 }
 
 export function makeCloudThreadId(uid1: string, uid2: string): string {
@@ -812,10 +902,78 @@ export async function lookupCloudPhoneAuthRecord(
   return { exists: false, normalizedPhone };
 }
 
+const DUPLICATE_ACCOUNT_ERROR =
+  'An account with these details already exists. Please log in.';
+const REAL_NAME_WORD_REGEX = /^[A-Za-zÀ-ÖØ-öø-ÿ]{2,}$/;
+
+function isPlaceholderMemberValue(val: string | undefined | null): boolean {
+  const clean = (val || '').trim().toLowerCase();
+  return !clean || clean === 'member' || clean === 'schoolstage member' || clean === 'unknown';
+}
+
+function validateRealFullNameParts(
+  firstName: string | undefined | null,
+  surname: string | undefined | null
+): { ok: boolean; error?: string } {
+  const f = (firstName || '').trim();
+  const s = (surname || '').trim();
+  const combined = `${f} ${s}`.trim();
+  const words = combined.split(/\s+/).filter(Boolean);
+  if (
+    isPlaceholderMemberValue(f) ||
+    isPlaceholderMemberValue(s) ||
+    words.length < 2 ||
+    !words.every((w) => REAL_NAME_WORD_REGEX.test(w))
+  ) {
+    return {
+      ok: false,
+      error:
+        'Please enter your real First Name and Surname (minimum 2 words, letters only, at least 2 letters each).',
+    };
+  }
+  return { ok: true };
+}
+
+async function checkDuplicateAccountInUsers(
+  normalizedPhone: string,
+  realEmail: string,
+  excludeUid?: string
+): Promise<boolean> {
+  const queries: Promise<{ docs: Array<{ id: string; data: () => Record<string, unknown> }> }>[] = [];
+  if (normalizedPhone && isValidStrictE164(normalizedPhone)) {
+    queries.push(
+      getDocs(query(collection(db, 'users'), where('normalizedPhone', '==', normalizedPhone), limit(5))),
+      getDocs(query(collection(db, 'users'), where('phoneNumber', '==', normalizedPhone), limit(5))),
+      getDocs(query(collection(db, 'users'), where('phone', '==', normalizedPhone), limit(5)))
+    );
+  }
+  if (realEmail) {
+    const cleanEmail = realEmail.trim().toLowerCase();
+    queries.push(
+      getDocs(query(collection(db, 'users'), where('email', '==', cleanEmail), limit(5))),
+      getDocs(query(collection(db, 'users'), where('recoveryEmail', '==', cleanEmail), limit(5))),
+      getDocs(query(collection(db, 'users'), where('authEmail', '==', cleanEmail), limit(5)))
+    );
+  }
+  if (queries.length === 0) return false;
+  const settled = await Promise.allSettled(queries);
+  for (const result of settled) {
+    if (result.status !== 'fulfilled') continue;
+    for (const d of result.value.docs) {
+      const data = d.data();
+      const ownerUid = typeof data.uid === 'string' && data.uid ? data.uid : d.id;
+      if (!excludeUid || ownerUid !== excludeUid) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export async function registerCloudAccountWithPhoneAndPassword(input: {
   firstName: string;
   surname: string;
-  phone: string;
+  phone?: string;
   recoveryEmail?: string;
   password: string;
   schoolName: string;
@@ -846,31 +1004,87 @@ export async function registerCloudAccountWithPhoneAndPassword(input: {
       error: 'Could not reach cloud sign-up.',
     };
   }
-  const normalizedPhone = normalizePhonePlus27(input.phone) || input.phone.trim();
-  if (!normalizedPhone || !isValidStrictE164(normalizedPhone)) {
+
+  const trimmedFirst = clampStr((input.firstName || '').trim(), 60);
+  const trimmedSurname = clampStr((input.surname || '').trim(), 60);
+  const trimmedSchool = clampStr((input.schoolName || '').trim(), 120);
+  if (
+    isPlaceholderMemberValue(trimmedFirst) ||
+    isPlaceholderMemberValue(trimmedSurname) ||
+    isPlaceholderMemberValue(trimmedSchool)
+  ) {
+    return {
+      ok: false,
+      error: 'Please enter your First Name, Surname, and School before signing up.',
+    };
+  }
+
+  const nameValidation = validateRealFullNameParts(trimmedFirst, trimmedSurname);
+  if (!nameValidation.ok) {
+    return {
+      ok: false,
+      error: nameValidation.error || 'Please enter your real First Name and Surname (letters only).',
+    };
+  }
+
+  const rawPhone = (input.phone || '').trim();
+  const normalizedPhone = rawPhone ? normalizePhonePlus27(rawPhone) || rawPhone : '';
+  const hasValidPhone = Boolean(normalizedPhone && isValidStrictE164(normalizedPhone));
+  if (rawPhone && !hasValidPhone) {
     return {
       ok: false,
       error: 'Please enter a valid South African phone number (e.g. 0821234567 -> +27821234567).',
     };
   }
+
+  const recoveryEmail = (input.recoveryEmail || '').trim().toLowerCase();
+  const realRecoveryEmail =
+    recoveryEmail && !recoveryEmail.endsWith('@schoolstages.org') ? recoveryEmail : '';
+  if (realRecoveryEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(realRecoveryEmail)) {
+    return {
+      ok: false,
+      error: 'Please enter a valid email address.',
+    };
+  }
+  if (!realRecoveryEmail && !hasValidPhone) {
+    return {
+      ok: false,
+      error: 'Please enter a valid email address or South African phone number.',
+    };
+  }
+
   const password = (input.password || '').trim();
   if (password.length < 6) {
     return { ok: false, error: 'Password must be at least 6 characters.' };
   }
 
-  const recoveryEmail = (input.recoveryEmail || '').trim().toLowerCase();
-  const realRecoveryEmail =
-    recoveryEmail && !recoveryEmail.endsWith('@schoolstages.org') ? recoveryEmail : '';
   const authEmail = realRecoveryEmail || buildSyntheticPhoneAuthEmail(normalizedPhone);
 
-  // 1. Pre-check phoneRegistry/{normalizedPhone} before creating Auth account
-  const existingPhone = await lookupCloudPhoneAuthRecord(normalizedPhone);
-  if (existingPhone.exists) {
-    return {
-      ok: false,
-      alreadyRegistered: true,
-      error: DUPLICATE_PHONE_SIGNUP_ERROR,
-    };
+  // 1a. If already signed in, pre-check Firestore `users` collection directly before creating account
+  if (auth.currentUser) {
+    const duplicatePreCheck = await checkDuplicateAccountInUsers(
+      hasValidPhone ? normalizedPhone : '',
+      realRecoveryEmail
+    );
+    if (duplicatePreCheck) {
+      return {
+        ok: false,
+        alreadyRegistered: true,
+        error: DUPLICATE_ACCOUNT_ERROR,
+      };
+    }
+  }
+
+  // 1b. Pre-check phoneRegistry/{normalizedPhone} before creating Auth account if phone provided
+  if (hasValidPhone) {
+    const existingPhone = await lookupCloudPhoneAuthRecord(normalizedPhone);
+    if (existingPhone.exists) {
+      return {
+        ok: false,
+        alreadyRegistered: true,
+        error: DUPLICATE_ACCOUNT_ERROR,
+      };
+    }
   }
 
   try {
@@ -878,29 +1092,26 @@ export async function registerCloudAccountWithPhoneAndPassword(input: {
     const cred = await createUserWithEmailAndPassword(auth, authEmail, password);
     const fbUser = cred.user;
 
-    // 2. Now signed in: double-check Firestore 'users' collection for any legacy duplicate phone number
+    // 2. Now authenticated: enforce duplicate check on `users` for normalized +27 phone OR email
     try {
-      const [normSnap, phoneNumSnap] = await Promise.all([
-        getDocs(query(collection(db, 'users'), where('normalizedPhone', '==', normalizedPhone), limit(5))),
-        getDocs(query(collection(db, 'users'), where('phoneNumber', '==', normalizedPhone), limit(5))),
-      ]);
-      const conflictDoc = [...normSnap.docs, ...phoneNumSnap.docs].find((d) => {
-        const data = d.data();
-        const ownerUid = typeof data.uid === 'string' && data.uid ? data.uid : d.id;
-        return ownerUid !== fbUser.uid;
-      });
-      if (conflictDoc) {
+      const hasDuplicate = await checkDuplicateAccountInUsers(
+        hasValidPhone ? normalizedPhone : '',
+        realRecoveryEmail,
+        fbUser.uid
+      );
+      if (hasDuplicate) {
         await deleteUser(fbUser).catch(() => signOut(auth).catch(() => {}));
         return {
           ok: false,
           alreadyRegistered: true,
-          error: DUPLICATE_PHONE_SIGNUP_ERROR,
+          error: DUPLICATE_ACCOUNT_ERROR,
         };
       }
     } catch {
       // Proceed safely if query fails transiently
     }
 
+    // 3. Automatically trigger Firebase email verification for real emails
     let verificationEmailSent = false;
     if (realRecoveryEmail) {
       try {
@@ -911,12 +1122,81 @@ export async function registerCloudAccountWithPhoneAndPassword(input: {
       }
     }
 
+    // 4. Immediately write profile doc to doc(db, 'users', fbUser.uid) with verified: false
+    const uid = sanitizeSafeId(fbUser.uid);
+    const fullName = clampStr(`${trimmedFirst} ${trimmedSurname}`.trim(), 80);
+    const educationHistory = sanitizeEducationHistory(input.educationHistory);
+    const primaryEdu = educationHistory[0];
+    const educationLevel = normalizeEduLevel(input.educationLevel || primaryEdu?.level) || '';
+    const graduationYear = clampStr(input.graduationYear || primaryEdu?.endYear || primaryEdu?.year || '', 8);
+    const schoolsAttended = sanitizeSchoolsAttended(
+      educationHistory,
+      undefined,
+      trimmedSchool,
+      educationLevel,
+      graduationYear
+    );
+    try {
+      const batch = writeBatch(db);
+      const userDocRef = doc(db, 'users', uid);
+      batch.set(
+        userDocRef,
+        {
+          uid,
+          schoolStageId: uid,
+          firstName: trimmedFirst,
+          surname: trimmedSurname,
+          lastName: trimmedSurname,
+          name: fullName,
+          fullName,
+          displayName: fullName,
+          searchName: fullName.toLowerCase(),
+          searchFirstName: trimmedFirst.toLowerCase(),
+          searchSurname: trimmedSurname.toLowerCase(),
+          fullNameLowercase: fullName.toLowerCase().slice(0, 120),
+          phone: hasValidPhone ? normalizedPhone : '',
+          normalizedPhone: hasValidPhone ? normalizedPhone : '',
+          phoneNumber: hasValidPhone ? normalizedPhone : '',
+          phoneVerified: false,
+          verified: false,
+          email: clampStr(realRecoveryEmail || authEmail, 120),
+          authEmail: clampStr(authEmail, 160),
+          recoveryEmail: clampStr(realRecoveryEmail, 160),
+          schoolName: trimmedSchool,
+          educationLevel,
+          graduationYear,
+          educationHistory,
+          schoolsAttended,
+          avatarKey: 'avatar-parent',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+      if (hasValidPhone) {
+        const regRef = doc(db, 'phoneRegistry', normalizedPhone);
+        batch.set(
+          regRef,
+          {
+            uid,
+            authEmail: clampStr(authEmail, 160),
+            recoveryEmail: clampStr(realRecoveryEmail, 160),
+            createdAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `users/${uid}`);
+    }
+
     const idToken = await fbUser.getIdToken(true);
     return {
       ok: true,
       user: fbUser,
       idToken,
-      normalizedPhone,
+      normalizedPhone: hasValidPhone ? normalizedPhone : '',
       authEmail,
       recoveryEmail: realRecoveryEmail,
       verificationEmailSent,
@@ -930,8 +1210,138 @@ export async function registerCloudAccountWithPhoneAndPassword(input: {
       ok: false,
       alreadyRegistered: code === 'auth/email-already-in-use',
       errorCode: code || 'unknown',
-      error: formatFirebaseEmailAuthError(err),
+      error:
+        code === 'auth/email-already-in-use'
+          ? DUPLICATE_ACCOUNT_ERROR
+          : formatFirebaseEmailAuthError(err),
     };
+  }
+}
+
+export async function refreshCloudEmailVerificationStatus(): Promise<{
+  ok: boolean;
+  emailVerified: boolean;
+  user?: User;
+  idToken?: string;
+  profileData?: Record<string, unknown> | null;
+  error?: string;
+}> {
+  if (!isFirebaseConfigured || !auth.currentUser) {
+    return {
+      ok: false,
+      emailVerified: false,
+      error: 'Please sign in again to check your email verification status.',
+    };
+  }
+  try {
+    await auth.currentUser.reload();
+    const fbUser = auth.currentUser;
+    const idToken = await fbUser.getIdToken(true);
+    const uid = sanitizeSafeId(fbUser.uid);
+    let profileData: Record<string, unknown> | null = null;
+    if (fbUser.emailVerified) {
+      try {
+        await setDoc(
+          doc(db, 'users', uid),
+          {
+            verified: true,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      } catch {
+        // ignore if doc hasn't propagated yet; caller may follow up with syncMemberProfileToCloud
+      }
+    }
+    try {
+      const snap = await getDoc(doc(db, 'users', uid));
+      if (snap.exists()) {
+        profileData = snap.data() as Record<string, unknown>;
+      }
+    } catch {
+      // ignore transient read error
+    }
+    return {
+      ok: true,
+      emailVerified: Boolean(fbUser.emailVerified),
+      user: fbUser,
+      idToken,
+      profileData,
+    };
+  } catch {
+    return {
+      ok: false,
+      emailVerified: false,
+      error: 'Could not refresh verification status. Please check your connection and try again.',
+    };
+  }
+}
+
+export async function resendCloudVerificationEmail(): Promise<{ ok: boolean; message: string }> {
+  if (!isFirebaseConfigured || !auth.currentUser) {
+    return { ok: false, message: 'Please sign in first to resend the verification email.' };
+  }
+  const email = (auth.currentUser.email || '').trim().toLowerCase();
+  if (!email || email.endsWith('@schoolstages.org')) {
+    return { ok: false, message: 'No real email address is attached to this account.' };
+  }
+  try {
+    await sendEmailVerification(auth.currentUser);
+    return { ok: true, message: `Verification email resent to ${email}. Check your inbox and spam folder.` };
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    if (code === 'auth/too-many-requests') {
+      return { ok: false, message: 'Too many requests. Please wait a minute before resending.' };
+    }
+    return { ok: false, message: 'Could not resend verification email. Please try again shortly.' };
+  }
+}
+
+export async function updateCloudMemberNameFields(input: {
+  firstName: string;
+  surname: string;
+  schoolName?: string;
+}): Promise<{ ok: boolean; fullName?: string; error?: string }> {
+  const trimmedFirst = clampStr((input.firstName || '').trim(), 60);
+  const trimmedSurname = clampStr((input.surname || '').trim(), 60);
+  const trimmedSchool = clampStr((input.schoolName || '').trim(), 120);
+  const nameValidation = validateRealFullNameParts(trimmedFirst, trimmedSurname);
+  if (!nameValidation.ok) {
+    return {
+      ok: false,
+      error: nameValidation.error || 'Please enter your real First Name and Surname (letters only).',
+    };
+  }
+  const fullName = clampStr(`${trimmedFirst} ${trimmedSurname}`.trim(), 80);
+  if (!isFirebaseConfigured || !auth.currentUser) {
+    return { ok: true, fullName };
+  }
+  const uid = sanitizeSafeId(auth.currentUser.uid);
+  try {
+    await setDoc(
+      doc(db, 'users', uid),
+      {
+        firstName: trimmedFirst,
+        surname: trimmedSurname,
+        lastName: trimmedSurname,
+        name: fullName,
+        fullName,
+        displayName: fullName,
+        searchName: fullName.toLowerCase(),
+        searchFirstName: trimmedFirst.toLowerCase(),
+        searchSurname: trimmedSurname.toLowerCase(),
+        fullNameLowercase: fullName.toLowerCase().slice(0, 120),
+        ...(trimmedSchool ? { schoolName: trimmedSchool } : {}),
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+    return { ok: true, fullName };
+  } catch {
+    return { ok: false, error: 'Could not save your name to the cloud. Please try again.' };
   }
 }
 
@@ -1385,65 +1795,75 @@ export async function syncMemberProfileToCloud(
             // ignore storage errors
           }
         }
-        batch.set(privateRef, {
-          uid,
-          schoolStageId,
-          name,
-          fullName: nameMeta.fullName,
-          displayName: nameMeta.fullName,
-          firstName: nameMeta.firstName,
-          surname: nameMeta.surname,
-          lastName: nameMeta.surname,
-          searchName: nameMeta.searchName,
-          searchFirstName: nameMeta.searchFirstName,
-          searchSurname: nameMeta.searchSurname,
-          fullNameLowercase: nameMeta.searchName.slice(0, 120),
-          phone: normalizedPhone,
-          normalizedPhone,
-          phoneNumber: normalizedPhone,
-          phoneVerified: isPhoneVerifiedForDoc,
-          email: emailVal,
-          authEmail: authEmailVal,
-          recoveryEmail: rawRecoveryVal,
-          schoolName,
-          educationLevel,
-          graduationYear,
-          educationHistory,
-          schoolsAttended,
-          avatarKey,
-          ...(initialFcmTokens.length > 0
-            ? { fcmToken: initialFcmTokens[0], fcmTokens: initialFcmTokens }
-            : {}),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        batch.set(
+          privateRef,
+          {
+            uid,
+            schoolStageId,
+            name,
+            fullName: nameMeta.fullName,
+            displayName: nameMeta.fullName,
+            firstName: nameMeta.firstName,
+            surname: nameMeta.surname,
+            lastName: nameMeta.surname,
+            searchName: nameMeta.searchName,
+            searchFirstName: nameMeta.searchFirstName,
+            searchSurname: nameMeta.searchSurname,
+            fullNameLowercase: nameMeta.searchName.slice(0, 120),
+            phone: normalizedPhone,
+            normalizedPhone,
+            phoneNumber: normalizedPhone,
+            phoneVerified: isPhoneVerifiedForDoc,
+            ...(typeof profile.verified === 'boolean' ? { verified: profile.verified } : {}),
+            email: emailVal,
+            authEmail: authEmailVal,
+            recoveryEmail: rawRecoveryVal,
+            schoolName,
+            educationLevel,
+            graduationYear,
+            educationHistory,
+            schoolsAttended,
+            avatarKey,
+            ...(initialFcmTokens.length > 0
+              ? { fcmToken: initialFcmTokens[0], fcmTokens: initialFcmTokens }
+              : {}),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
       } else {
-        batch.update(privateRef, {
-          name,
-          fullName: nameMeta.fullName,
-          displayName: nameMeta.fullName,
-          firstName: nameMeta.firstName,
-          surname: nameMeta.surname,
-          lastName: nameMeta.surname,
-          searchName: nameMeta.searchName,
-          searchFirstName: nameMeta.searchFirstName,
-          searchSurname: nameMeta.searchSurname,
-          fullNameLowercase: nameMeta.searchName.slice(0, 120),
-          phone: normalizedPhone,
-          normalizedPhone,
-          phoneNumber: normalizedPhone,
-          phoneVerified: isPhoneVerifiedForDoc,
-          email: emailVal,
-          authEmail: authEmailVal,
-          recoveryEmail: rawRecoveryVal,
-          schoolName,
-          educationLevel,
-          graduationYear,
-          educationHistory,
-          schoolsAttended,
-          avatarKey,
-          updatedAt: serverTimestamp(),
-        });
+        batch.set(
+          privateRef,
+          {
+            name,
+            fullName: nameMeta.fullName,
+            displayName: nameMeta.fullName,
+            firstName: nameMeta.firstName,
+            surname: nameMeta.surname,
+            lastName: nameMeta.surname,
+            searchName: nameMeta.searchName,
+            searchFirstName: nameMeta.searchFirstName,
+            searchSurname: nameMeta.searchSurname,
+            fullNameLowercase: nameMeta.searchName.slice(0, 120),
+            phone: normalizedPhone,
+            normalizedPhone,
+            phoneNumber: normalizedPhone,
+            phoneVerified: isPhoneVerifiedForDoc,
+            ...(typeof profile.verified === 'boolean' ? { verified: profile.verified } : {}),
+            email: emailVal,
+            authEmail: authEmailVal,
+            recoveryEmail: rawRecoveryVal,
+            schoolName,
+            educationLevel,
+            graduationYear,
+            educationHistory,
+            schoolsAttended,
+            avatarKey,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
       }
 
       // Release old phoneRegistry and verified claims atomically if the user changed numbers
@@ -1530,67 +1950,77 @@ export async function syncMemberProfileToCloud(
   // Always ensure the user exists in the `users` collection even before a phone number is added (or if phone conflicted, leave phone empty/unchanged)
   if (!syncedPrivateUser) {
     if (!existingPrivate) {
-      batch.set(privateRef, {
-        uid,
-        schoolStageId,
-        name,
-        fullName: nameMeta.fullName,
-        displayName: nameMeta.fullName,
-        firstName: nameMeta.firstName,
-        surname: nameMeta.surname,
-        lastName: nameMeta.surname,
-        searchName: nameMeta.searchName,
-        searchFirstName: nameMeta.searchFirstName,
-        searchSurname: nameMeta.searchSurname,
-        phone: '',
-        normalizedPhone: '',
-        phoneNumber: '',
-        phoneVerified: false,
-        email: emailVal,
-        schoolName,
-        educationLevel,
-        graduationYear,
-        educationHistory,
-        schoolsAttended,
-        avatarKey,
-        ...(typeof window !== 'undefined'
-          ? (() => {
-              try {
-                const cachedToken = (
-                  window.localStorage.getItem('schoolstage_fcm_token_v1') || ''
-                ).trim();
-                if (cachedToken.length >= 20 && cachedToken.length <= 512) {
-                  return { fcmToken: cachedToken, fcmTokens: [cachedToken] };
+      batch.set(
+        privateRef,
+        {
+          uid,
+          schoolStageId,
+          name,
+          fullName: nameMeta.fullName,
+          displayName: nameMeta.fullName,
+          firstName: nameMeta.firstName,
+          surname: nameMeta.surname,
+          lastName: nameMeta.surname,
+          searchName: nameMeta.searchName,
+          searchFirstName: nameMeta.searchFirstName,
+          searchSurname: nameMeta.searchSurname,
+          phone: '',
+          normalizedPhone: '',
+          phoneNumber: '',
+          phoneVerified: false,
+          ...(typeof profile.verified === 'boolean' ? { verified: profile.verified } : {}),
+          email: emailVal,
+          schoolName,
+          educationLevel,
+          graduationYear,
+          educationHistory,
+          schoolsAttended,
+          avatarKey,
+          ...(typeof window !== 'undefined'
+            ? (() => {
+                try {
+                  const cachedToken = (
+                    window.localStorage.getItem('schoolstage_fcm_token_v1') || ''
+                  ).trim();
+                  if (cachedToken.length >= 20 && cachedToken.length <= 512) {
+                    return { fcmToken: cachedToken, fcmTokens: [cachedToken] };
+                  }
+                } catch {
+                  // ignore storage errors
                 }
-              } catch {
-                // ignore storage errors
-              }
-              return {};
-            })()
-          : {}),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+                return {};
+              })()
+            : {}),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
     } else {
-      batch.update(privateRef, {
-        name,
-        fullName: nameMeta.fullName,
-        displayName: nameMeta.fullName,
-        firstName: nameMeta.firstName,
-        surname: nameMeta.surname,
-        lastName: nameMeta.surname,
-        searchName: nameMeta.searchName,
-        searchFirstName: nameMeta.searchFirstName,
-        searchSurname: nameMeta.searchSurname,
-        email: emailVal,
-        schoolName,
-        educationLevel,
-        graduationYear,
-        educationHistory,
-        schoolsAttended,
-        avatarKey,
-        updatedAt: serverTimestamp(),
-      });
+      batch.set(
+        privateRef,
+        {
+          name,
+          fullName: nameMeta.fullName,
+          displayName: nameMeta.fullName,
+          firstName: nameMeta.firstName,
+          surname: nameMeta.surname,
+          lastName: nameMeta.surname,
+          searchName: nameMeta.searchName,
+          searchFirstName: nameMeta.searchFirstName,
+          searchSurname: nameMeta.searchSurname,
+          ...(typeof profile.verified === 'boolean' ? { verified: profile.verified } : {}),
+          email: emailVal,
+          schoolName,
+          educationLevel,
+          graduationYear,
+          educationHistory,
+          schoolsAttended,
+          avatarKey,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
     }
   }
 
@@ -1729,7 +2159,7 @@ export async function fetchAllCloudUsersDirect(): Promise<DirectCloudUsersResult
   }
 
   return {
-    users: Array.from(merged.values()),
+    users: deduplicateSearchUsers(Array.from(merged.values()), myUid),
     permissionError,
     errorMessage,
   };
@@ -1757,7 +2187,7 @@ export function subscribeAllCloudUsersDirect(
             list.push(mapped);
           }
         });
-        onUsers(list);
+        onUsers(deduplicateSearchUsers(list, myUid));
       },
       (err) => {
         if (isFirestorePermissionError(err)) {
@@ -2220,7 +2650,10 @@ export async function searchCloudMembers(
     })
     .sort((a, b) => b.score - a.score || a.entry.name.localeCompare(b.entry.name));
 
-  return scored.map((item) => item.entry);
+  return deduplicateSearchUsers(
+    scored.map((item) => item.entry),
+    user.uid
+  );
 }
 
 export async function matchCloudContactsByPhone(
@@ -2337,32 +2770,336 @@ export function subscribeCloudPublicDirectory(
   );
 }
 
-export async function ensureCloudPrivateThread(peerUid: string): Promise<string | null> {
-  const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified) return null;
-  const myUid = sanitizeSafeId(user.uid);
-  const otherUid = sanitizeSafeId(peerUid);
-  if (!otherUid || myUid === otherUid) return null;
+export function buildSharedChatId(uidA: string, uidB: string): string {
+  const a = sanitizeSafeId(uidA);
+  const b = sanitizeSafeId(uidB);
+  if (!a || !b) return '';
+  return [a, b].sort().join('_').slice(0, 128);
+}
 
-  const [uidA, uidB] = [myUid, otherUid].sort();
-  const threadId = `${uidA}__${uidB}`.slice(0, 128);
-  const path = `privateThreads/${threadId}`;
-  const threadRef = doc(db, 'privateThreads', threadId);
+export function isSharedCloudChatId(chatId: string | null | undefined): boolean {
+  if (!chatId) return false;
+  return chatId.includes('__') || (chatId.includes('_') && !chatId.startsWith('chat-'));
+}
+
+export function extractPeerUidFromChatId(chatId: string, myUid: string): string {
+  const cleanId = (chatId || '').trim();
+  const cleanMy = (myUid || '').trim();
+  if (!cleanId) return '';
+  if (cleanId.includes('__')) {
+    return cleanId.split('__').find((part) => part && part !== cleanMy) || '';
+  }
+  if (cleanMy && cleanId.startsWith(`${cleanMy}_`)) {
+    return cleanId.slice(cleanMy.length + 1);
+  }
+  if (cleanMy && cleanId.endsWith(`_${cleanMy}`)) {
+    return cleanId.slice(0, -(cleanMy.length + 1));
+  }
+  return cleanId.split('_').find((part) => part && part !== cleanMy) || '';
+}
+
+function normalizeToCanonicalChatId(rawThreadId: string, myUid: string): string {
+  const safe = sanitizeSafeId(rawThreadId);
+  if (!safe) return '';
+  if (safe.includes('__')) {
+    const parts = safe.split('__').filter(Boolean);
+    if (parts.length === 2) {
+      return buildSharedChatId(parts[0], parts[1]);
+    }
+  }
+  if (safe.includes('_')) return safe;
+  return buildSharedChatId(myUid, safe);
+}
+
+export interface ResolvedActiveFriendAccount {
+  uid: string;
+  matched: boolean;
+  profile?: CloudPublicProfile;
+}
+
+export async function resolveActiveFriendAccount(friend: {
+  uid?: string;
+  email?: string;
+  phone?: string;
+  displayName?: string;
+}): Promise<ResolvedActiveFriendAccount> {
+  const candidateUid = friend.uid ? sanitizeSafeId(friend.uid) : '';
+  if (!isFirebaseConfigured) {
+    return { uid: candidateUid, matched: false };
+  }
+  let user = auth.currentUser;
+  if (!user) {
+    const anonRes = await ensureAnonymousFirebaseAuth();
+    user = anonRes.user;
+    if (!user) return { uid: candidateUid, matched: false };
+  }
+  const myUid = sanitizeSafeId(user.uid);
+
+  const toResolved = (snapId: string, data: Record<string, unknown>): ResolvedActiveFriendAccount => ({
+    uid: snapId,
+    matched: true,
+    profile: mapDocToCloudPublicProfile(snapId, data),
+  });
+
+  // 1. Verify recipient uid exists directly in Firestore users collection
+  if (candidateUid) {
+    try {
+      const userSnap = await getDoc(doc(db, 'users', candidateUid));
+      if (userSnap.exists()) {
+        return toResolved(userSnap.id, userSnap.data() as Record<string, unknown>);
+      }
+    } catch {
+      // Fall through to email / phone / display name lookup
+    }
+  }
+
+  // 2. Fallback lookup by email
+  const cleanEmail = (friend.email || '').trim().toLowerCase();
+  if (cleanEmail && cleanEmail.includes('@')) {
+    try {
+      const byEmail = await getDocs(
+        query(collection(db, 'users'), where('email', '==', cleanEmail), limit(5))
+      );
+      const hit = byEmail.docs.find((d) => d.id !== myUid);
+      if (hit) {
+        return toResolved(hit.id, hit.data() as Record<string, unknown>);
+      }
+    } catch {
+      // Fall through to phone lookup
+    }
+  }
+
+  // 3. Fallback lookup by normalized phone or raw phone
+  const rawPhone = (friend.phone || '').trim();
+  if (rawPhone) {
+    const normalizedPhone = normalizePhonePlus27(rawPhone) || rawPhone;
+    const phoneQueries: Array<[string, string]> = [
+      ['normalizedPhone', normalizedPhone],
+      ['phone', normalizedPhone],
+      ['phoneNumber', normalizedPhone],
+      ['phone', rawPhone],
+    ];
+    for (const [field, val] of phoneQueries) {
+      if (!val) continue;
+      try {
+        const byPhone = await getDocs(
+          query(collection(db, 'users'), where(field, '==', val), limit(5))
+        );
+        const hit = byPhone.docs.find((d) => d.id !== myUid);
+        if (hit) {
+          return toResolved(hit.id, hit.data() as Record<string, unknown>);
+        }
+      } catch {
+        // Continue trying next phone field
+      }
+    }
+  }
+
+  // 4. Fallback lookup by matching display name (fullName / name / displayName)
+  const rawName = (friend.displayName || '').trim();
+  const cleanNameLower = rawName.toLowerCase();
+  if (
+    cleanNameLower &&
+    cleanNameLower.length >= 2 &&
+    cleanNameLower !== 'schoolstage member' &&
+    cleanNameLower !== 'schoolstage friend' &&
+    cleanNameLower !== 'member'
+  ) {
+    const nameQueries: Array<[string, string]> = [
+      ['fullNameLowercase', cleanNameLower],
+      ['searchName', cleanNameLower],
+      ['nameLower', cleanNameLower],
+      ['fullName', rawName],
+      ['displayName', rawName],
+      ['name', rawName],
+    ];
+    for (const [field, val] of nameQueries) {
+      try {
+        const byName = await getDocs(
+          query(collection(db, 'users'), where(field, '==', val), limit(5))
+        );
+        const hit = byName.docs.find((d) => d.id !== myUid);
+        if (hit) {
+          return toResolved(hit.id, hit.data() as Record<string, unknown>);
+        }
+      } catch {
+        // Continue trying next name field
+      }
+    }
+
+    // Bounded case-insensitive fallback scan when stored name casing or whitespace differs
+    try {
+      const scanSnap = await getDocs(query(collection(db, 'users'), limit(100)));
+      const normalizedTarget = cleanNameLower.replace(/\s+/g, ' ');
+      const matchedDoc = scanSnap.docs.find((d) => {
+        if (d.id === myUid) return false;
+        const data = d.data() as Record<string, unknown>;
+        const candidates = [
+          typeof data.fullName === 'string' ? data.fullName : '',
+          typeof data.displayName === 'string' ? data.displayName : '',
+          typeof data.name === 'string' ? data.name : '',
+          [
+            typeof data.firstName === 'string' ? data.firstName : '',
+            typeof (data.surname ?? data.lastName) === 'string'
+              ? String(data.surname ?? data.lastName)
+              : '',
+          ]
+            .filter(Boolean)
+            .join(' '),
+        ]
+          .map((s) => s.trim().toLowerCase().replace(/\s+/g, ' '))
+          .filter(Boolean);
+        return candidates.includes(normalizedTarget);
+      });
+      if (matchedDoc) {
+        return toResolved(matchedDoc.id, matchedDoc.data() as Record<string, unknown>);
+      }
+    } catch {
+      // Ignore scan failure
+    }
+  }
+
+  return { uid: '', matched: false };
+}
+
+export async function resolveActiveFriendUid(friend: {
+  uid?: string;
+  email?: string;
+  phone?: string;
+  displayName?: string;
+}): Promise<string> {
+  const candidateUid = friend.uid ? sanitizeSafeId(friend.uid) : '';
+  const resolved = await resolveActiveFriendAccount(friend);
+  return resolved.matched ? resolved.uid : candidateUid;
+}
+
+export async function repairCloudChatLink(params: {
+  oldPeerId: string;
+  activePeerUid: string;
+  activeProfile?: CloudPublicProfile;
+  localProfile?: PushTokenProfileMeta;
+}): Promise<string | null> {
+  if (!isFirebaseConfigured || !params.activePeerUid) return null;
+  let user = auth.currentUser;
+  if (!user) {
+    const anonRes = await ensureAnonymousFirebaseAuth();
+    user = anonRes.user;
+    if (!user) return null;
+  }
+  const myUid = sanitizeSafeId(user.uid);
+  const activePeerUid = sanitizeSafeId(params.activePeerUid);
+  const oldPeerId = sanitizeSafeId(params.oldPeerId || '');
+  if (!myUid || !activePeerUid || myUid === activePeerUid) return null;
+
+  const chatId = await ensureCloudPrivateThread(activePeerUid, {
+    email: undefined,
+    phone: params.activeProfile?.phone,
+  });
+
+  if (oldPeerId && oldPeerId !== activePeerUid) {
+    // Save repaired friend edge with active UID and remove stale old friend edge
+    if (params.activeProfile) {
+      await saveCloudSavedFriend(
+        {
+          id: activePeerUid,
+          name:
+            params.activeProfile.fullName ||
+            params.activeProfile.displayName ||
+            params.activeProfile.name ||
+            'SchoolStage Friend',
+          school: params.activeProfile.schoolName || '',
+          avatar: params.activeProfile.photoUrl || params.activeProfile.avatarKey || 'avatar-parent',
+          lastMessage: '',
+          lastTimestamp: Date.now(),
+        },
+        params.localProfile
+      ).catch(() => false);
+    }
+    try {
+      await deleteDoc(doc(db, 'users', myUid, 'friends', oldPeerId));
+    } catch {
+      // Old friend doc may not exist
+    }
+  }
+
+  return chatId;
+}
+
+export async function removeStaleChatRowFromFirestore(params: {
+  peerId: string;
+  chatId?: string;
+}): Promise<void> {
+  if (!isFirebaseConfigured) return;
+  let user = auth.currentUser;
+  if (!user) {
+    const anonRes = await ensureAnonymousFirebaseAuth();
+    user = anonRes.user;
+    if (!user) return;
+  }
+  const myUid = sanitizeSafeId(user.uid);
+  const peerId = params.peerId ? sanitizeSafeId(params.peerId) : '';
+  const chatId = params.chatId ? sanitizeSafeId(params.chatId) : '';
+
+  if (peerId && peerId !== myUid) {
+    try {
+      await deleteDoc(doc(db, 'users', myUid, 'friends', peerId));
+    } catch {
+      // Ignore missing friend doc
+    }
+  }
+  if (chatId) {
+    try {
+      await deleteDoc(doc(db, 'chats', chatId));
+    } catch {
+      // Ignore missing chat doc
+    }
+    try {
+      await deleteDoc(doc(db, 'privateThreads', chatId));
+    } catch {
+      // Ignore missing legacy thread doc
+    }
+  }
+}
+
+export async function ensureCloudPrivateThread(
+  peerUid: string,
+  peerLookup?: { email?: string; phone?: string; displayName?: string }
+): Promise<string | null> {
+  let user = auth.currentUser;
+  if (!isFirebaseConfigured) return null;
+  if (!user) {
+    const anonRes = await ensureAnonymousFirebaseAuth();
+    user = anonRes.user;
+    if (!user) return null;
+  }
+  const myUid = sanitizeSafeId(user.uid);
+  const resolved = await resolveActiveFriendAccount({
+    uid: peerUid,
+    email: peerLookup?.email,
+    phone: peerLookup?.phone,
+    displayName: peerLookup?.displayName,
+  });
+  const resolvedPeerUid = sanitizeSafeId(resolved.matched ? resolved.uid : peerUid);
+  if (!resolvedPeerUid || myUid === resolvedPeerUid) return null;
+
+  const participants = [myUid, resolvedPeerUid].sort();
+  const chatId = buildSharedChatId(myUid, resolvedPeerUid);
+  const path = `chats/${chatId}`;
+  const chatRef = doc(db, 'chats', chatId);
 
   try {
-    const existing = await getDoc(threadRef);
+    const existing = await getDoc(chatRef);
     if (!existing.exists()) {
-      await setDoc(threadRef, {
-        uidA,
-        uidB,
-        participantUids: [uidA, uidB],
-        lastMessageText: '',
+      await setDoc(chatRef, {
+        participants,
+        lastMessage: '',
         lastMessageAt: '',
+        unreadCount: 0,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     }
-    return threadId;
+    return chatId;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -2374,13 +3111,20 @@ export async function sendCloudPrivateMessage(
   senderProfile: UserProfile,
   clientMessageId?: string
 ): Promise<string | null> {
-  const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified) return null;
+  let user = auth.currentUser;
+  if (!isFirebaseConfigured) return null;
+  if (!user) {
+    const anonRes = await ensureAnonymousFirebaseAuth();
+    user = anonRes.user;
+    if (!user) return null;
+  }
   const myUid = sanitizeSafeId(user.uid);
-  const safeThreadId = sanitizeSafeId(threadId);
-  const messagesPath = `privateThreads/${safeThreadId}/messages`;
+  const safeChatId = normalizeToCanonicalChatId(threadId, myUid);
+  if (!safeChatId) return null;
+  const messagesPath = `chats/${safeChatId}/messages`;
   const nowMs = Date.now();
-  const peerUid = safeThreadId.split('__').find((part) => part && part !== myUid);
+  const peerUid = extractPeerUidFromChatId(safeChatId, myUid);
+  const participants = peerUid ? [myUid, peerUid].sort() : [myUid];
 
   const payload: Record<string, unknown> = {
     senderUid: myUid,
@@ -2449,10 +3193,7 @@ export async function sendCloudPrivateMessage(
   }
 
   try {
-    const safeMsgRef = clientMessageId
-      ? doc(db, 'privateThreads', safeThreadId, 'messages', sanitizeSafeId(clientMessageId))
-      : doc(collection(db, 'privateThreads', safeThreadId, 'messages'));
-    await setDoc(safeMsgRef, payload);
+    const chatRef = doc(db, 'chats', safeChatId);
     const preview =
       msg.kind === 'location'
         ? `Location: ${msg.location?.placeName || 'Shared pin'}`
@@ -2465,17 +3206,36 @@ export async function sendCloudPrivateMessage(
         : msg.kind === 'video'
         ? 'Video'
         : clampStr(msg.text || '', 500);
-    await updateDoc(doc(db, 'privateThreads', safeThreadId), {
-      lastMessageText: clampStr(preview, 500),
-      lastMessageAt: clampStr(String(payload.timestampLabel), 64),
-      updatedAt: serverTimestamp(),
-    });
+    const safeMsgRef = clientMessageId
+      ? doc(db, 'chats', safeChatId, 'messages', sanitizeSafeId(clientMessageId))
+      : doc(collection(db, 'chats', safeChatId, 'messages'));
+
+    const existingChat = await getDoc(chatRef);
+    if (!existingChat.exists() && participants.length === 2) {
+      await setDoc(chatRef, {
+        participants,
+        lastMessage: clampStr(preview, 500),
+        lastMessageAt: clampStr(String(payload.timestampLabel), 64),
+        unreadCount: 1,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await setDoc(safeMsgRef, payload);
+    if (existingChat.exists()) {
+      await updateDoc(chatRef, {
+        lastMessage: clampStr(preview, 500),
+        lastMessageAt: clampStr(String(payload.timestampLabel), 64),
+        unreadCount: increment(1),
+        updatedAt: serverTimestamp(),
+      });
+    }
     if (peerUid) {
       void sendPushNotification(
         peerUid,
         clampStr(senderProfile.name || user.displayName || 'SchoolStage Message', 80),
         clampStr(preview || 'New message on SchoolStage', 200),
-        safeThreadId,
+        safeChatId,
         'message'
       );
     }
@@ -2490,11 +3250,12 @@ export async function updateCloudTypingStatus(
   status: TypingActivityStatus
 ): Promise<void> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified || !threadId) return;
+  if (!isFirebaseConfigured || !user || !threadId) return;
   const myUid = sanitizeSafeId(user.uid);
-  const safeThreadId = sanitizeSafeId(threadId);
+  const safeChatId = normalizeToCanonicalChatId(threadId, myUid);
+  if (!safeChatId) return;
   try {
-    await updateDoc(doc(db, 'privateThreads', safeThreadId), {
+    await updateDoc(doc(db, 'chats', safeChatId), {
       [`typingStatus.${myUid}`]: status,
       [`typingUpdatedAt.${myUid}`]: status ? Date.now() : null,
       updatedAt: serverTimestamp(),
@@ -2509,13 +3270,13 @@ export async function deleteCloudMessageForMe(
   messageId: string
 ): Promise<void> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified || !threadId || !messageId) return;
+  if (!isFirebaseConfigured || !user || !threadId || !messageId) return;
   const myUid = sanitizeSafeId(user.uid);
-  const safeThreadId = sanitizeSafeId(threadId);
+  const safeChatId = normalizeToCanonicalChatId(threadId, myUid);
   const safeMessageId = sanitizeSafeId(messageId);
-  const path = `privateThreads/${safeThreadId}/messages/${safeMessageId}`;
+  const path = `chats/${safeChatId}/messages/${safeMessageId}`;
   try {
-    await updateDoc(doc(db, 'privateThreads', safeThreadId, 'messages', safeMessageId), {
+    await updateDoc(doc(db, 'chats', safeChatId, 'messages', safeMessageId), {
       deletedForUids: arrayUnion(myUid),
       updatedAt: serverTimestamp(),
     });
@@ -2529,12 +3290,12 @@ export async function deleteCloudMessageForEveryone(
   messageId: string
 ): Promise<void> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified || !threadId || !messageId) return;
-  const safeThreadId = sanitizeSafeId(threadId);
+  if (!isFirebaseConfigured || !user || !threadId || !messageId) return;
+  const safeChatId = normalizeToCanonicalChatId(threadId, sanitizeSafeId(user.uid));
   const safeMessageId = sanitizeSafeId(messageId);
-  const path = `privateThreads/${safeThreadId}/messages/${safeMessageId}`;
+  const path = `chats/${safeChatId}/messages/${safeMessageId}`;
   try {
-    await updateDoc(doc(db, 'privateThreads', safeThreadId, 'messages', safeMessageId), {
+    await updateDoc(doc(db, 'chats', safeChatId, 'messages', safeMessageId), {
       kind: 'text',
       text: 'This message was deleted',
       mediaUrl: '',
@@ -2553,12 +3314,12 @@ export async function deleteCloudMessageForEveryone(
 
 export async function clearCloudPrivateThreadForMe(threadId: string): Promise<void> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified || !threadId) return;
+  if (!isFirebaseConfigured || !user || !threadId) return;
   const myUid = sanitizeSafeId(user.uid);
-  const safeThreadId = sanitizeSafeId(threadId);
-  const path = `privateThreads/${safeThreadId}`;
+  const safeChatId = normalizeToCanonicalChatId(threadId, myUid);
+  const path = `chats/${safeChatId}`;
   try {
-    await updateDoc(doc(db, 'privateThreads', safeThreadId), {
+    await updateDoc(doc(db, 'chats', safeChatId), {
       [`clearedAtByUid.${myUid}`]: Date.now(),
       updatedAt: serverTimestamp(),
     });
@@ -2571,12 +3332,12 @@ export function subscribeCloudPrivateThreads(
   onThreads: (threads: PrivateChatThread[]) => void
 ): Unsubscribe {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified) return () => {};
+  if (!isFirebaseConfigured || !user) return () => {};
   const myUid = user.uid;
-  const path = 'privateThreads';
+  const path = 'chats';
   const q = query(
     collection(db, path),
-    where('participantUids', 'array-contains', myUid),
+    where('participants', 'array-contains', myUid),
     limit(100)
   );
   return onSnapshot(
@@ -2585,8 +3346,11 @@ export function subscribeCloudPrivateThreads(
       const threads: PrivateChatThread[] = snapshot.docs
         .map((d) => {
           const data = d.data();
-          const uidA = String(data.uidA || '');
-          const uidB = String(data.uidB || '');
+          const participants = Array.isArray(data.participants)
+            ? data.participants.filter((id): id is string => typeof id === 'string')
+            : [];
+          const uidA = participants[0] || String(data.uidA || '');
+          const uidB = participants[1] || String(data.uidB || '');
           const rawTyping =
             data.typingStatus && typeof data.typingStatus === 'object'
               ? (data.typingStatus as Record<string, TypingActivityStatus>)
@@ -2605,12 +3369,21 @@ export function subscribeCloudPrivateThreads(
               : data.createdAt instanceof Timestamp
               ? data.createdAt.toMillis()
               : 0;
+          const unreadCount =
+            typeof data.unreadCount === 'number' && Number.isFinite(data.unreadCount)
+              ? Math.max(0, Math.floor(data.unreadCount))
+              : 0;
           return {
             id: d.id,
             participantIds: [uidA, uidB] as [string, string],
             messages: [],
-            unreadCount: 0,
-            lastMessageText: typeof data.lastMessageText === 'string' ? data.lastMessageText : '',
+            unreadCount,
+            lastMessageText:
+              typeof data.lastMessage === 'string'
+                ? data.lastMessage
+                : typeof data.lastMessageText === 'string'
+                ? data.lastMessageText
+                : '',
             lastMessageAt: typeof data.lastMessageAt === 'string' ? data.lastMessageAt : '',
             updatedAtMs,
             typingStatus: rawTyping,
@@ -2686,18 +3459,17 @@ export function subscribeCloudThreadMessages(
   onMessages: (messages: ChatMessage[]) => void
 ): Unsubscribe {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified || !threadId) return () => {};
-  const safeThreadId = sanitizeSafeId(threadId);
-  const path = `privateThreads/${safeThreadId}/messages`;
-  // Permanent chat history: query newest 500 messages in desc order and reverse for chronological display
-  const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(500));
+  if (!isFirebaseConfigured || !user || !threadId) return () => {};
+  const safeChatId = normalizeToCanonicalChatId(threadId, sanitizeSafeId(user.uid));
+  if (!safeChatId) return () => {};
+  const path = `chats/${safeChatId}/messages`;
+  // Ordered chronologically by createdAt (newest 500 messages kept in sync in real time)
+  const q = query(collection(db, path), orderBy('createdAt', 'asc'), limitToLast(500));
   return onSnapshot(
     q,
     { includeMetadataChanges: true },
     (snapshot) => {
-      const msgs: ChatMessage[] = snapshot.docs
-        .map((d) => mapCloudMessageDoc(d, user.uid))
-        .reverse();
+      const msgs: ChatMessage[] = snapshot.docs.map((d) => mapCloudMessageDoc(d, user.uid));
       onMessages(msgs);
     },
     (error) => {
@@ -2711,14 +3483,14 @@ export async function markCloudMessagesDelivered(
   messages: ChatMessage[]
 ): Promise<void> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified || !threadId) return;
-  const safeThreadId = sanitizeSafeId(threadId);
+  if (!isFirebaseConfigured || !user || !threadId) return;
+  const safeChatId = normalizeToCanonicalChatId(threadId, sanitizeSafeId(user.uid));
   const candidates = messages.filter(
     (m) => m.senderId !== user.uid && (!m.status || m.status === 'sent') && !m.readBy?.includes(user.uid)
   );
   for (const m of candidates.slice(-15)) {
     try {
-      await updateDoc(doc(db, 'privateThreads', safeThreadId, 'messages', sanitizeSafeId(m.id)), {
+      await updateDoc(doc(db, 'chats', safeChatId, 'messages', sanitizeSafeId(m.id)), {
         status: 'delivered',
         updatedAt: serverTimestamp(),
       });
@@ -2741,9 +3513,9 @@ export async function markCloudThreadLatestDelivered(
   clearedAtMs = 0
 ): Promise<CloudThreadSummarySync | null> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified || !threadId) return null;
-  const safeThreadId = sanitizeSafeId(threadId);
-  const path = `privateThreads/${safeThreadId}/messages`;
+  if (!isFirebaseConfigured || !user || !threadId) return null;
+  const safeChatId = normalizeToCanonicalChatId(threadId, sanitizeSafeId(user.uid));
+  const path = `chats/${safeChatId}/messages`;
   try {
     const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(25));
     const snap = await getDocs(q);
@@ -2765,7 +3537,7 @@ export async function markCloudThreadLatestDelivered(
         unreadCount += 1;
         if (!data.status || data.status === 'sent') {
           try {
-            await updateDoc(doc(db, 'privateThreads', safeThreadId, 'messages', d.id), {
+            await updateDoc(doc(db, 'chats', safeChatId, 'messages', d.id), {
               status: 'delivered',
               updatedAt: serverTimestamp(),
             });
@@ -2811,12 +3583,12 @@ export async function markCloudMessagesRead(
   messages: ChatMessage[]
 ): Promise<void> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified || !threadId) return;
+  if (!isFirebaseConfigured || !user || !threadId) return;
   // Strictly refuse to send blue-tick Read receipts unless the screen/tab is actively visible
   if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
     return;
   }
-  const safeThreadId = sanitizeSafeId(threadId);
+  const safeChatId = normalizeToCanonicalChatId(threadId, sanitizeSafeId(user.uid));
   const candidates = messages
     .filter(
       (m) =>
@@ -2832,18 +3604,22 @@ export async function markCloudMessagesRead(
   try {
     const batch = writeBatch(db);
     for (const m of candidates) {
-      batch.update(doc(db, 'privateThreads', safeThreadId, 'messages', sanitizeSafeId(m.id)), {
+      batch.update(doc(db, 'chats', safeChatId, 'messages', sanitizeSafeId(m.id)), {
         status: 'read',
         readByPeer: true,
         readAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     }
+    batch.update(doc(db, 'chats', safeChatId), {
+      unreadCount: 0,
+      updatedAt: serverTimestamp(),
+    });
     await batch.commit();
   } catch {
     for (const m of candidates) {
       try {
-        await updateDoc(doc(db, 'privateThreads', safeThreadId, 'messages', sanitizeSafeId(m.id)), {
+        await updateDoc(doc(db, 'chats', safeChatId, 'messages', sanitizeSafeId(m.id)), {
           status: 'read',
           readByPeer: true,
           readAt: serverTimestamp(),
@@ -2852,6 +3628,14 @@ export async function markCloudMessagesRead(
       } catch {
         // ignore if already marked read
       }
+    }
+    try {
+      await updateDoc(doc(db, 'chats', safeChatId), {
+        unreadCount: 0,
+        updatedAt: serverTimestamp(),
+      });
+    } catch {
+      // ignore parent reset error
     }
   }
 }
@@ -4628,7 +5412,9 @@ export async function saveCloudUserFcmTokenDetailed(
   try {
     const snap = await getDoc(privateRef);
     if (!snap.exists()) {
-      await setDoc(privateRef, buildValidTokenOwnerDoc(uid, cleanToken, localProfile));
+      await setDoc(privateRef, buildValidTokenOwnerDoc(uid, cleanToken, localProfile), {
+        merge: true,
+      });
     } else {
       const existingData = snap.data();
       const currentTokens = Array.isArray(existingData?.fcmTokens)
@@ -4886,7 +5672,7 @@ export interface CloudFriendRequestDoc {
 export function buildFriendRequestDocId(senderId: string, receiverId: string): string {
   const safeSender = clampStr(senderId.replace(/[^a-zA-Z0-9_-]/g, ''), 56);
   const safeReceiver = clampStr(receiverId.replace(/[^a-zA-Z0-9_-]/g, ''), 56);
-  return `${safeSender}__${safeReceiver}`;
+  return `${safeSender}_${safeReceiver}`;
 }
 
 export function mapCloudFriendRequestToContactRequest(req: CloudFriendRequestDoc): ContactRequest {
@@ -4908,8 +5694,18 @@ function parseCloudFriendRequestSnap(
   docId: string,
   data: Record<string, unknown>
 ): CloudFriendRequestDoc | null {
-  const senderId = typeof data.senderId === 'string' ? data.senderId : '';
-  const receiverId = typeof data.receiverId === 'string' ? data.receiverId : '';
+  const senderId =
+    typeof data.senderId === 'string' && data.senderId
+      ? data.senderId
+      : typeof data.fromUid === 'string'
+      ? data.fromUid
+      : '';
+  const receiverId =
+    typeof data.receiverId === 'string' && data.receiverId
+      ? data.receiverId
+      : typeof data.toUid === 'string'
+      ? data.toUid
+      : '';
   const status = data.status;
   if (
     !senderId ||
@@ -4937,6 +5733,8 @@ function parseCloudFriendRequestSnap(
   };
 }
 
+const FRIEND_REQUESTS_COLLECTION = 'friend_requests';
+
 export async function sendCloudFriendRequest(input: {
   receiverId: string;
   senderName: string;
@@ -4960,8 +5758,8 @@ export async function sendCloudFriendRequest(input: {
   const senderName = clampStr(input.senderName || 'SchoolStage Member', 100) || 'SchoolStage Member';
   const senderSchool = clampStr(input.senderSchool || '', 140);
   const requestId = buildFriendRequestDocId(senderId, receiverId);
-  const path = `friendRequests/${requestId}`;
-  const reqRef = doc(db, 'friendRequests', requestId);
+  const path = `${FRIEND_REQUESTS_COLLECTION}/${requestId}`;
+  const reqRef = doc(db, FRIEND_REQUESTS_COLLECTION, requestId);
 
   try {
     const existing = await getDoc(reqRef).catch(() => null);
@@ -5048,9 +5846,55 @@ export async function respondCloudFriendRequest(
   if (!safeId || !SAFE_ID_REGEX.test(safeId)) {
     return { ok: false, error: 'Invalid request ID.' };
   }
-  const path = `friendRequests/${safeId}`;
+  const path = `${FRIEND_REQUESTS_COLLECTION}/${safeId}`;
+  const reqRef = doc(db, FRIEND_REQUESTS_COLLECTION, safeId);
   try {
-    await updateDoc(doc(db, 'friendRequests', safeId), {
+    if (status === 'accepted') {
+      const reqSnap = await getDoc(reqRef);
+      if (!reqSnap.exists()) {
+        return { ok: false, error: 'Friend request not found.' };
+      }
+      const reqData = reqSnap.data() as Record<string, unknown>;
+      const senderId =
+        typeof reqData.senderId === 'string' && reqData.senderId
+          ? reqData.senderId
+          : typeof reqData.fromUid === 'string'
+          ? reqData.fromUid
+          : '';
+      const receiverId =
+        typeof reqData.receiverId === 'string' && reqData.receiverId
+          ? reqData.receiverId
+          : typeof reqData.toUid === 'string'
+          ? reqData.toUid
+          : fbUser.uid;
+
+      const [receiverSnap, senderSnap] = await Promise.all([
+        getDoc(doc(db, 'users', receiverId)).catch(() => null),
+        senderId ? getDoc(doc(db, 'users', senderId)).catch(() => null) : Promise.resolve(null),
+      ]);
+
+      const batch = writeBatch(db);
+      batch.update(reqRef, {
+        status: 'accepted',
+        updatedAt: serverTimestamp(),
+      });
+      if (receiverSnap?.exists() && senderId) {
+        batch.update(doc(db, 'users', receiverId), {
+          friends: arrayUnion(senderId),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (senderSnap?.exists() && senderId && senderId !== receiverId) {
+        batch.update(doc(db, 'users', senderId), {
+          friends: arrayUnion(receiverId),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      return { ok: true };
+    }
+
+    await updateDoc(reqRef, {
       status,
       updatedAt: serverTimestamp(),
     });
@@ -5078,13 +5922,13 @@ export function subscribeCloudFriendRequests(
   }
 
   const incomingQuery = query(
-    collection(db, 'friendRequests'),
+    collection(db, FRIEND_REQUESTS_COLLECTION),
     where('receiverId', '==', userUid),
     where('status', '==', 'pending'),
     limit(100)
   );
   const outgoingQuery = query(
-    collection(db, 'friendRequests'),
+    collection(db, FRIEND_REQUESTS_COLLECTION),
     where('senderId', '==', userUid),
     where('status', '==', 'pending'),
     limit(100)
@@ -5101,7 +5945,7 @@ export function subscribeCloudFriendRequests(
     },
     (err) => {
       try {
-        handleFirestoreError(err, OperationType.LIST, 'friendRequests');
+        handleFirestoreError(err, OperationType.LIST, FRIEND_REQUESTS_COLLECTION);
       } catch {
         // swallow after structured logging
       }
@@ -5120,7 +5964,7 @@ export function subscribeCloudFriendRequests(
     },
     (err) => {
       try {
-        handleFirestoreError(err, OperationType.LIST, 'friendRequests');
+        handleFirestoreError(err, OperationType.LIST, FRIEND_REQUESTS_COLLECTION);
       } catch {
         // swallow after structured logging
       }
@@ -5143,7 +5987,7 @@ export interface AcceptedFriendSummary {
 
 /**
  * Listens in real time to all accepted friend relationships in Firestore's
- * `friendRequests` collection (both directions: sent or received) so every
+ * `friend_requests` collection (both directions: sent or received) so every
  * accepted friend immediately appears on the main Chats screen even before
  * the first message is sent.
  */
@@ -5176,13 +6020,13 @@ export function subscribeCloudAcceptedFriends(
   };
 
   const receivedAcceptedQuery = query(
-    collection(db, 'friendRequests'),
+    collection(db, FRIEND_REQUESTS_COLLECTION),
     where('receiverId', '==', userUid),
     where('status', '==', 'accepted'),
     limit(200)
   );
   const sentAcceptedQuery = query(
-    collection(db, 'friendRequests'),
+    collection(db, FRIEND_REQUESTS_COLLECTION),
     where('senderId', '==', userUid),
     where('status', '==', 'accepted'),
     limit(200)
@@ -5204,7 +6048,7 @@ export function subscribeCloudAcceptedFriends(
     },
     (err) => {
       try {
-        handleFirestoreError(err, OperationType.LIST, 'friendRequests');
+        handleFirestoreError(err, OperationType.LIST, FRIEND_REQUESTS_COLLECTION);
       } catch {
         // swallow after structured logging
       }
@@ -5225,7 +6069,7 @@ export function subscribeCloudAcceptedFriends(
     },
     (err) => {
       try {
-        handleFirestoreError(err, OperationType.LIST, 'friendRequests');
+        handleFirestoreError(err, OperationType.LIST, FRIEND_REQUESTS_COLLECTION);
       } catch {
         // swallow after structured logging
       }
@@ -5236,6 +6080,40 @@ export function subscribeCloudAcceptedFriends(
     unsubReceived();
     unsubSent();
   };
+}
+
+/**
+ * Listens in real time to `users/{userUid}.friends` array so mutual friend UIDs
+ * written with `arrayUnion` immediately surface in the Chats list.
+ */
+export function subscribeCloudUserFriendsArray(
+  userUid: string,
+  onFriendUids: (friendUids: string[]) => void
+): Unsubscribe {
+  if (!isFirebaseConfigured || !userUid || !SAFE_ID_REGEX.test(userUid)) {
+    return () => {};
+  }
+  const safeUid = sanitizeSafeId(userUid);
+  return onSnapshot(
+    doc(db, 'users', safeUid),
+    (snap) => {
+      if (!snap.exists()) return;
+      const raw = snap.data()?.friends;
+      if (!Array.isArray(raw)) return;
+      const uids = Array.from(
+        new Set(
+          raw
+            .filter((v): v is string => typeof v === 'string' && Boolean(v.trim()))
+            .map((v) => v.trim())
+            .filter((v) => v !== safeUid)
+        )
+      );
+      onFriendUids(uids);
+    },
+    () => {
+      // ignore transient listener error
+    }
+  );
 }
 
 export async function saveCloudSavedFriend(
@@ -5259,7 +6137,7 @@ export async function saveCloudSavedFriend(
     const ownerRef = doc(db, 'users', uid);
     const ownerSnap = await getDoc(ownerRef);
     if (!ownerSnap.exists()) {
-      await setDoc(ownerRef, buildValidTokenOwnerDoc(uid, '', localProfile));
+      await setDoc(ownerRef, buildValidTokenOwnerDoc(uid, '', localProfile), { merge: true });
     }
     const cleanName = clampStr((friend.name || '').trim() || 'SchoolStage Friend', 80);
     const cleanSchool = clampStr((friend.school || '').trim(), 120);

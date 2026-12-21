@@ -239,6 +239,8 @@ service cloud.firestore {
           'normalizedPhone',
           'phoneNumber',
           'phoneVerified',
+          'verified',
+          'friends',
           'email',
           'authEmail',
           'recoveryEmail',
@@ -295,6 +297,8 @@ service cloud.firestore {
           ))
         ))
         && (!('phoneVerified' in data) || data.phoneVerified is bool)
+        && (!('verified' in data) || data.verified is bool)
+        && (!('friends' in data) || (data.friends is list && data.friends.size() <= 500))
         && data.email is string && data.email.size() <= 120
         && (!('authEmail' in data) || (data.authEmail is string && data.authEmail.size() <= 160))
         && (!('recoveryEmail' in data) || (data.recoveryEmail is string && data.recoveryEmail.size() <= 160))
@@ -473,6 +477,45 @@ service cloud.firestore {
         && (!('clearedAtByUid' in data) || isValidThreadEpochMap(data.clearedAtByUid, data.uidA, data.uidB))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidSharedChatRoom(data) {
+      return data.keys().hasAll([
+          'participants',
+          'lastMessage',
+          'unreadCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'participants',
+          'lastMessage',
+          'lastMessageAt',
+          'unreadCount',
+          'typingStatus',
+          'typingUpdatedAt',
+          'clearedAtByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.participants is list
+        && data.participants.size() == 2
+        && isValidId(data.participants[0])
+        && isValidId(data.participants[1])
+        && data.participants[0] != data.participants[1]
+        && data.lastMessage is string && data.lastMessage.size() <= 500
+        && (!('lastMessageAt' in data) || (data.lastMessageAt is string && data.lastMessageAt.size() <= 64))
+        && data.unreadCount is number && data.unreadCount >= 0
+        && (!('typingStatus' in data) || isValidTypingStatusMap(data.typingStatus, data.participants[0], data.participants[1]))
+        && (!('typingUpdatedAt' in data) || isValidThreadEpochMap(data.typingUpdatedAt, data.participants[0], data.participants[1]))
+        && (!('clearedAtByUid' in data) || isValidThreadEpochMap(data.clearedAtByUid, data.participants[0], data.participants[1]))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isSharedChatParticipant(chatId) {
+      let chatData = get(/databases/$(database)/documents/chats/$(chatId)).data;
+      return chatData.participants is list && request.auth.uid in chatData.participants;
     }
 
     function isValidLocationMap(loc) {
@@ -1223,7 +1266,6 @@ service cloud.firestore {
       return data.keys().hasAll([
           'senderId',
           'senderName',
-          'senderSchool',
           'receiverId',
           'status',
           'createdAt'
@@ -1233,6 +1275,8 @@ service cloud.firestore {
           'senderName',
           'senderSchool',
           'receiverId',
+          'fromUid',
+          'toUid',
           'status',
           'createdAt',
           'updatedAt'
@@ -1240,8 +1284,10 @@ service cloud.firestore {
         && isValidId(data.senderId)
         && isValidId(data.receiverId)
         && data.senderId != data.receiverId
+        && (!('fromUid' in data) || (isValidId(data.fromUid) && data.fromUid == data.senderId))
+        && (!('toUid' in data) || (isValidId(data.toUid) && data.toUid == data.receiverId))
         && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 100
-        && data.senderSchool is string && data.senderSchool.size() <= 140
+        && (!('senderSchool' in data) || (data.senderSchool is string && data.senderSchool.size() <= 140))
         && data.status in ['pending', 'accepted', 'declined']
         && data.createdAt is timestamp
         && (!('updatedAt' in data) || data.updatedAt is timestamp);
@@ -1356,7 +1402,8 @@ service cloud.firestore {
           )
         );
 
-      allow update: if request.auth != null
+      allow update: if (
+        request.auth != null
         && request.auth.uid == userId
         && isValidId(userId)
         && isValidPrivateUser(incoming())
@@ -1398,6 +1445,8 @@ service cloud.firestore {
             'normalizedPhone',
             'phoneNumber',
             'phoneVerified',
+            'verified',
+            'friends',
             'email',
             'authEmail',
             'recoveryEmail',
@@ -1413,6 +1462,32 @@ service cloud.firestore {
           ||
           // Action: Register or Refresh FCM Web Push Device Tokens
           incoming().diff(existing()).affectedKeys().hasOnly(['fcmToken', 'fcmTokens', 'updatedAt'])
+        )
+      )
+        || (
+          // Action: Receiver accepting a friend_requests doc appends ONLY their own UID to sender's friends array
+          request.auth != null
+          && request.auth.uid != userId
+          && isValidId(userId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['friends', 'updatedAt'])
+          && incoming().updatedAt == request.time
+          && incoming().friends is list
+          && incoming().friends.size() <= 500
+          && (!('friends' in existing()) || incoming().friends.hasAll(existing().friends))
+          && incoming().friends.hasAny([request.auth.uid])
+          && (
+            (!('friends' in existing()) && incoming().friends.size() == 1)
+            || (
+              'friends' in existing()
+              && incoming().friends.size() <= existing().friends.size() + 1
+              && incoming().friends.toSet().difference(existing().friends.toSet()).hasOnly([request.auth.uid])
+            )
+          )
+          && exists(/databases/$(database)/documents/friend_requests/$(userId + '_' + request.auth.uid))
+          && get(/databases/$(database)/documents/friend_requests/$(userId + '_' + request.auth.uid)).data.senderId == userId
+          && get(/databases/$(database)/documents/friend_requests/$(userId + '_' + request.auth.uid)).data.receiverId == request.auth.uid
+          && get(/databases/$(database)/documents/friend_requests/$(userId + '_' + request.auth.uid)).data.status == 'pending'
+          && getAfter(/databases/$(database)/documents/friend_requests/$(userId + '_' + request.auth.uid)).data.status == 'accepted'
         );
 
       allow delete: if request.auth != null && request.auth.uid == userId && isValidId(userId);
@@ -1572,6 +1647,147 @@ service cloud.firestore {
     // -------------------------------------------------------------------------
     // Private Chat Threads & Permanent Messages (Master Gate Enforced)
     // -------------------------------------------------------------------------
+    // -------------------------------------------------------------------------
+    // Canonical Shared Chat Rooms (chats/{chatId} keyed by [uidA, uidB].sort().join('_'))
+    // -------------------------------------------------------------------------
+    match /chats/{chatId} {
+      allow get: if isSignedIn()
+        && isValidId(chatId)
+        && (existing().participants is list && request.auth.uid in existing().participants);
+
+      allow list: if isSignedIn()
+        && (resource.data.participants is list && request.auth.uid in resource.data.participants);
+
+      allow create: if isSignedIn()
+        && isValidId(chatId)
+        && isValidSharedChatRoom(incoming())
+        && request.auth.uid in incoming().participants
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidId(chatId)
+        && isValidSharedChatRoom(incoming())
+        && (existing().participants is list && request.auth.uid in existing().participants)
+        && incoming().participants == existing().participants
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['lastMessage', 'lastMessageAt', 'unreadCount', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['unreadCount', 'updatedAt'])
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['typingStatus', 'typingUpdatedAt', 'updatedAt'])
+            && (
+              (!('typingStatus' in existing()) && incoming().typingStatus.keys().hasOnly([request.auth.uid]))
+              || ('typingStatus' in existing() && incoming().typingStatus.diff(existing().typingStatus).affectedKeys().hasOnly([request.auth.uid]))
+            )
+            && (
+              !('typingUpdatedAt' in incoming())
+              || (!('typingUpdatedAt' in existing()) && incoming().typingUpdatedAt.keys().hasOnly([request.auth.uid]))
+              || ('typingUpdatedAt' in existing() && incoming().typingUpdatedAt.diff(existing().typingUpdatedAt).affectedKeys().hasOnly([request.auth.uid]))
+            )
+          )
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['clearedAtByUid', 'updatedAt'])
+            && (
+              (!('clearedAtByUid' in existing()) && incoming().clearedAtByUid.keys().hasOnly([request.auth.uid]))
+              || ('clearedAtByUid' in existing() && incoming().clearedAtByUid.diff(existing().clearedAtByUid).affectedKeys().hasOnly([request.auth.uid]))
+            )
+          )
+        );
+
+      allow delete: if isSignedIn()
+        && isValidId(chatId)
+        && (existing().participants is list && request.auth.uid in existing().participants);
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn()
+          && isValidId(chatId)
+          && isValidId(messageId)
+          && isSharedChatParticipant(chatId);
+
+        allow list: if isSignedIn()
+          && isValidId(chatId)
+          && isSharedChatParticipant(chatId);
+
+        allow create: if isSignedIn()
+          && isValidId(chatId)
+          && isValidId(messageId)
+          && isValidChatMessage(incoming())
+          && incoming().senderUid == request.auth.uid
+          && incoming().readByPeer == false
+          && (!('deletedForEveryone' in incoming()) || incoming().deletedForEveryone == false)
+          && (!('deletedForUids' in incoming()) || incoming().deletedForUids.size() == 0)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/chats/$(chatId))
+          && isSharedChatParticipant(chatId);
+
+        allow update: if isSignedIn()
+          && isValidId(chatId)
+          && isValidId(messageId)
+          && isValidChatMessage(incoming())
+          && isSharedChatParticipant(chatId)
+          && incoming().senderUid == existing().senderUid
+          && incoming().senderName == existing().senderName
+          && incoming().senderAvatarKey == existing().senderAvatarKey
+          && incoming().timestampLabel == existing().timestampLabel
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (
+              request.auth.uid != existing().senderUid
+              && incoming().kind == existing().kind
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+              && (!('status' in existing()) || existing().status == 'sent')
+              && incoming().status == 'delivered'
+              && incoming().readByPeer == existing().readByPeer
+            )
+            || (
+              request.auth.uid != existing().senderUid
+              && incoming().kind == existing().kind
+              && incoming().diff(existing()).affectedKeys().hasOnly(['readByPeer', 'status', 'readAt', 'updatedAt'])
+              && existing().readByPeer == false
+              && incoming().readByPeer == true
+              && incoming().status == 'read'
+              && (!('readAt' in incoming()) || incoming().readAt == request.time)
+            )
+            || (
+              request.auth.uid != existing().senderUid
+              && incoming().kind == existing().kind
+              && incoming().diff(existing()).affectedKeys().hasOnly(['readByPeer', 'updatedAt'])
+              && existing().readByPeer == false
+              && incoming().readByPeer == true
+            )
+            || (
+              incoming().kind == existing().kind
+              && incoming().diff(existing()).affectedKeys().hasOnly(['deletedForUids', 'updatedAt'])
+              && request.auth.uid in incoming().deletedForUids
+              && (
+                (!('deletedForUids' in existing()) && incoming().deletedForUids.size() == 1)
+                || ('deletedForUids' in existing()
+                  && incoming().deletedForUids.size() == existing().deletedForUids.size() + 1
+                  && incoming().deletedForUids.hasAll(existing().deletedForUids))
+              )
+            )
+            || (
+              request.auth.uid == existing().senderUid
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'kind', 'text', 'mediaUrl', 'mediaCaption', 'fileName', 'location', 'voiceNote', 'deletedForEveryone', 'deletedAt', 'updatedAt'
+              ])
+              && incoming().deletedForEveryone == true
+              && incoming().kind == 'text'
+              && incoming().text == 'This message was deleted'
+            )
+          );
+
+        allow delete: if isSignedIn()
+          && isValidId(chatId)
+          && isValidId(messageId)
+          && isSharedChatParticipant(chatId);
+      }
+    }
+
     match /privateThreads/{threadId} {
       allow get: if isVerifiedSignedIn()
         && isValidId(threadId)
@@ -1634,7 +1850,13 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if false;
+      allow delete: if isSignedIn()
+        && isValidId(threadId)
+        && (
+          existing().uidA == request.auth.uid
+          || existing().uidB == request.auth.uid
+          || (existing().participantUids is list && request.auth.uid in existing().participantUids)
+        );
 
       match /messages/{messageId} {
         allow get: if isVerifiedSignedIn()
@@ -2390,6 +2612,48 @@ service cloud.firestore {
         && isValidId(requestId)
         && isValidFriendRequest(incoming())
         && incoming().senderId == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidId(requestId)
+        && isValidFriendRequest(incoming())
+        && incoming().senderId == existing().senderId
+        && incoming().receiverId == existing().receiverId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (existing().receiverId == request.auth.uid
+            && existing().status == 'pending'
+            && incoming().status in ['accepted', 'declined']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+          || (existing().senderId == request.auth.uid
+            && existing().status == 'declined'
+            && incoming().status == 'pending'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'senderName', 'senderSchool', 'updatedAt']))
+        );
+
+      allow delete: if isSignedIn()
+        && isValidId(requestId)
+        && (existing().senderId == request.auth.uid || existing().receiverId == request.auth.uid);
+    }
+
+    // -------------------------------------------------------------------------
+    // Top-Level Friend Requests (`friend_requests/{senderId}_{receiverId}`)
+    // -------------------------------------------------------------------------
+    match /friend_requests/{requestId} {
+      allow get: if isSignedIn()
+        && isValidId(requestId)
+        && (existing().senderId == request.auth.uid || existing().receiverId == request.auth.uid);
+
+      allow list: if isSignedIn()
+        && (resource.data.senderId == request.auth.uid || resource.data.receiverId == request.auth.uid);
+
+      allow create: if isSignedIn()
+        && isValidId(requestId)
+        && isValidFriendRequest(incoming())
+        && incoming().senderId == request.auth.uid
+        && requestId == incoming().senderId + '_' + incoming().receiverId
         && incoming().status == 'pending'
         && incoming().createdAt == request.time;
 

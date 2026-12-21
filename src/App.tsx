@@ -139,6 +139,12 @@ import {
   unlockNotificationAudio,
 } from './utils/soundAndVibration';
 import {
+  startOutgoingRingback,
+  stopAllCallTones,
+  unlockAudioManager,
+} from './utils/audioManager.js';
+import {
+  clearAllSchoolStageNotifications,
   closeSchoolStageNotification,
   dispatchPushAlertViaBackend,
   dispatchSchoolStageNotification,
@@ -175,6 +181,7 @@ import {
   type CloudPublicProfile,
   addCloudCallIceCandidate,
   answerCloudCallSession,
+  buildSharedChatId,
   checkCloudPhoneAvailability,
   clearCloudPrivateThreadForMe,
   createCloudCallSession,
@@ -184,13 +191,18 @@ import {
   deleteCloudMessageForMe,
   deleteCloudStatus,
   ensureCloudPrivateThread,
+  extractPeerUidFromChatId,
   fetchCloudCallSessionById,
   fetchCloudMissedCalls,
   fetchCloudOwnAccountProfile,
   fetchCloudPublicProfileByUid,
+  isSharedCloudChatId,
   markCloudMessagesDelivered,
   markCloudMessagesRead,
   markCloudThreadLatestDelivered,
+  removeStaleChatRowFromFirestore,
+  repairCloudChatLink,
+  resolveActiveFriendAccount,
   saveCloudSavedFriend,
   sendCloudCallSignal,
   sendCloudPrivateMessage,
@@ -217,6 +229,7 @@ import {
   subscribeCloudSavedFriends,
   subscribeCloudStatuses,
   subscribeCloudThreadMessages,
+  subscribeCloudUserFriendsArray,
   subscribeCloudYoungStarPages,
   subscribeIncomingCloudCalls,
   syncCloudContactEdge,
@@ -280,7 +293,7 @@ function readLocationState() {
     orgParam: params.get('org'),
     inviteParam: params.get('invite'),
     pageParam: params.get('page') || params.get('school'),
-    chatParam: params.get('chat'),
+    chatParam: params.get('chat') || params.get('chatId'),
     callParam: params.get('call'),
     emailParam: params.get('email'),
     magicEmailParam: params.get('magicEmail'),
@@ -467,6 +480,12 @@ export default function App() {
   const [extrasMenuOpen, setExtrasMenuOpen] = useState(false);
   const [aboutSchoolStageOpen, setAboutSchoolStageOpen] = useState(false);
   const [proposalInquiryOpen, setProposalInquiryOpen] = useState(false);
+  const [staleAccountPrompt, setStaleAccountPrompt] = useState<{
+    peerId: string;
+    chatId?: string;
+    displayName: string;
+  } | null>(null);
+  const [removingStaleAccount, setRemovingStaleAccount] = useState(false);
 
   // Core live data state
   const [directoryUsers, setDirectoryUsers] = useState<UserProfile[]>(() => {
@@ -718,6 +737,16 @@ export default function App() {
   directoryUsersRef.current = directoryUsers;
   const handleAcceptCallRef = useRef<((asType: CallType) => Promise<void>) | null>(null);
   const handleDeclineCallRef = useRef<(() => void) | null>(null);
+  const logCallOutcomeInThreadRef = useRef<
+    ((
+      callId: string,
+      threadId: string | undefined,
+      callType: CallType,
+      outcome: 'completed' | 'declined' | 'missed',
+      durationSec?: number
+    ) => Promise<void>) | null
+  >(null);
+  const subscribedIncomingCallIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     authSessionTokenRef.current = authSessionToken;
@@ -894,6 +923,7 @@ export default function App() {
   }, [callSession]);
 
   const cleanupCallMedia = () => {
+    stopAllCallTones();
     if (outgoingRingTimeoutRef.current) {
       window.clearTimeout(outgoingRingTimeoutRef.current);
       outgoingRingTimeoutRef.current = null;
@@ -906,6 +936,7 @@ export default function App() {
       }
     });
     cloudCallUnsubsRef.current = [];
+    subscribedIncomingCallIdsRef.current.clear();
     activeCloudCallIdRef.current = null;
     activeCloudCallRoleRef.current = null;
     callConnectedAtRef.current = null;
@@ -1080,7 +1111,7 @@ export default function App() {
               if (pending.length > 0) {
                 pendingByThread.set(existingThread.id, pending);
               }
-              if (existingThread.id.includes('__')) {
+              if (isSharedCloudChatId(existingThread.id)) {
                 byId.set(existingThread.id, existingThread);
               }
             }
@@ -1974,6 +2005,7 @@ export default function App() {
         if (data.type === 'call:reject' || data.type === 'call:hangup') {
           const active = callSessionRef.current;
           if (!active || active.callId !== data.callId) return;
+          stopAllCallTones();
           stopIncomingCallRingtone();
           cleanupCallMedia();
           setCallSession(null);
@@ -2249,10 +2281,11 @@ export default function App() {
         return;
       }
       let targetThreadId = evt.threadId || '';
-      if (!targetThreadId && evt.url && evt.url.includes('chat=')) {
+      if (!targetThreadId && evt.url && (evt.url.includes('chat=') || evt.url.includes('chatId='))) {
         try {
           const parsedUrl = new URL(evt.url, window.location.origin);
-          targetThreadId = parsedUrl.searchParams.get('chat') || '';
+          targetThreadId =
+            parsedUrl.searchParams.get('chat') || parsedUrl.searchParams.get('chatId') || '';
         } catch {
           // ignore malformed url
         }
@@ -3208,10 +3241,100 @@ export default function App() {
       setSavedFriends(merged);
     });
 
+    const unsubFriendsArray = subscribeCloudUserFriendsArray(myFbUid, (friendUids) => {
+      if (friendUids.length === 0) return;
+      const myLocalId = currentUser.id;
+      const cleanPeerUids = friendUids.filter(
+        (uid) => uid && uid !== myLocalId && uid !== myFbUid
+      );
+      if (cleanPeerUids.length === 0) return;
+      setDirectoryUsers((prev) => {
+        const existingMap = new Map(prev.map((u) => [u.id, u]));
+        let changed = false;
+        let next = prev.map((u) => {
+          if (u.id !== myLocalId) return u;
+          const blockedSet = new Set(u.blockedUserIds);
+          const mergedAccepted = Array.from(
+            new Set([...u.acceptedContactIds, ...cleanPeerUids])
+          ).filter((id) => id && id !== myLocalId && !blockedSet.has(id));
+          const mergedFriends = Array.from(
+            new Set([...(u.friends || []), ...cleanPeerUids])
+          ).filter((id) => id && id !== myLocalId && !blockedSet.has(id));
+          if (
+            mergedAccepted.length === u.acceptedContactIds.length &&
+            mergedFriends.length === (u.friends || []).length
+          ) {
+            return u;
+          }
+          changed = true;
+          return {
+            ...u,
+            acceptedContactIds: mergedAccepted,
+            friends: mergedFriends,
+          };
+        });
+        const additions: UserProfile[] = [];
+        for (const peerUid of cleanPeerUids) {
+          if (!existingMap.has(peerUid)) {
+            additions.push({
+              id: peerUid,
+              name: 'SchoolStage Friend',
+              fullName: 'SchoolStage Friend',
+              role: 'Public / Parent / Elder',
+              phone: '',
+              schoolName: '',
+              avatarKey: 'avatar-parent',
+              isOnline: false,
+              lastSeen: 'Friend on SchoolStage',
+              hideOnlineStatus: false,
+              followedSchoolIds: [],
+              followedPartnerIds: [],
+              acceptedContactIds: [],
+              blockedUserIds: [],
+              inviteCode: '',
+            });
+          }
+        }
+        if (additions.length > 0) {
+          changed = true;
+          next = [...additions, ...next];
+        }
+        return changed ? next : prev;
+      });
+      for (const peerUid of cleanPeerUids) {
+        recordSavedFriendRef.current?.({
+          id: peerUid,
+          name: 'SchoolStage Friend',
+          school: '',
+        });
+        if (!requestedCloudPeerUidsRef.current.has(peerUid)) {
+          requestedCloudPeerUidsRef.current.add(peerUid);
+          void fetchCloudPublicProfileByUid(peerUid).then((peerProfile) => {
+            if (!peerProfile) return;
+            cloudDirectoryIdsRef.current.add(peerProfile.firebaseUid);
+            setDirectoryUsers((prev) => {
+              const existing = prev.find((u) => u.id === peerProfile.firebaseUid);
+              const mapped = discoveryToUserProfile(peerProfile, existing, myLocalId);
+              return existing
+                ? prev.map((u) => (u.id === peerProfile.firebaseUid ? mapped : u))
+                : [mapped, ...prev];
+            });
+            recordSavedFriendRef.current?.({
+              id: peerProfile.firebaseUid,
+              name: peerProfile.fullName || peerProfile.name,
+              school: peerProfile.schoolName || '',
+              avatar: peerProfile.avatarKey || 'avatar-parent',
+            });
+          });
+        }
+      }
+    });
+
     return () => {
       unsubFriendReqs();
       unsubAcceptedFriends();
       unsubSavedFriends();
+      unsubFriendsArray();
     };
   }, [cloudAuthState.authReady, cloudAuthState.firebaseUser, isAuthenticated, currentUser.id]);
 
@@ -3616,6 +3739,7 @@ export default function App() {
       } else if (sig.signalType === 'reject' || sig.signalType === 'hangup') {
         const active = callSessionRef.current;
         if (!active || active.callId !== sig.callId) return;
+        stopAllCallTones();
         stopIncomingCallRingtone();
         cleanupCallMedia();
         setCallSession(null);
@@ -3655,6 +3779,7 @@ export default function App() {
         requireInteraction: true,
       });
 
+      subscribedIncomingCallIdsRef.current.add(session.callId);
       const unsubSession = subscribeCloudCallSession(session.callId, (updated) => {
         const active = callSessionRef.current;
         if (!active || active.callId !== updated.callId) return;
@@ -3666,7 +3791,10 @@ export default function App() {
           const wasRingingUnanswered =
             updated.status === 'missed' ||
             (updated.status === 'ended' && active.status === 'ringing');
+          stopAllCallTones();
           stopIncomingCallRingtone();
+          void closeSchoolStageNotification(active.callId);
+          void closeSchoolStageNotification('incoming-call');
           cleanupCallMedia();
           setCallSession(null);
           if (wasRingingUnanswered) {
@@ -3683,7 +3811,6 @@ export default function App() {
               createdAtMs: Date.now(),
             });
           } else {
-            void closeSchoolStageNotification(active.callId);
             showToast(updated.status === 'declined' ? 'Call declined.' : 'Call ended.');
           }
         }
@@ -3910,7 +4037,7 @@ export default function App() {
   // Live messages listener for the currently opened cloud private thread + read receipt sync
   useEffect(() => {
     const fbUser = cloudAuthState.firebaseUser;
-    if (!cloudAuthState.authReady || !fbUser?.emailVerified || !openCloudThreadId || !currentUser.id) {
+    if (!cloudAuthState.authReady || !fbUser || !openCloudThreadId || !currentUser.id) {
       return;
     }
     const myFbUid = fbUser.uid;
@@ -4113,9 +4240,10 @@ export default function App() {
       if (document.visibilityState !== 'visible') return;
       const openId = openPrivateChatIdRef.current;
       if (!openId || activeTabRef.current !== 'chats') return;
+      clearAllSchoolStageNotifications();
       void closeSchoolStageNotification(`msg-${openId}`);
       void closeSchoolStageNotification(openId);
-      if (openId.includes('__')) {
+      if (isSharedCloudChatId(openId)) {
         const latest = latestCloudThreadMsgsRef.current;
         if (latest && latest.threadId === openId) {
           void markCloudMessagesRead(openId, latest.msgs);
@@ -4127,6 +4255,7 @@ export default function App() {
         }).catch(() => {});
       }
     };
+    handleFocusOrVisible();
     document.addEventListener('visibilitychange', handleFocusOrVisible);
     window.addEventListener('focus', handleFocusOrVisible);
     return () => {
@@ -4138,68 +4267,139 @@ export default function App() {
   // Mark incoming cloud thread messages delivered in background
   useEffect(() => {
     const fbUser = cloudAuthState.firebaseUser;
-    if (!cloudAuthState.authReady || !fbUser?.emailVerified || !isAuthenticated) return;
+    if (!cloudAuthState.authReady || !fbUser || !isAuthenticated) return;
     for (const chat of privateChats) {
-      if (!chat.id.includes('__') || chat.id === openCloudThreadId) continue;
+      if (!isSharedCloudChatId(chat.id) || chat.id === openCloudThreadId) continue;
       if (chat.messages.some((m) => m.senderId !== currentUser.id && (!m.status || m.status === 'sent'))) {
         void markCloudMessagesDelivered(chat.id, chat.messages);
       }
     }
   }, [cloudAuthState.authReady, cloudAuthState.firebaseUser, isAuthenticated, privateChats, openCloudThreadId, currentUser.id]);
 
-  // Incoming call continuous ringing + 30-second missed call tracking
+  // Call audio tones & 35-second unanswered caller timeout:
+  // - Receiver: loops incoming ringtone ONLY while status === 'ringing', listens to Firestore
+  //   call status if not already subscribed, and clears tones/notifications on missed/ended/declined.
+  // - Caller: loops outgoing ringback ONLY while status === 'ringing' and runs the single
+  //   35-second (35000ms) unanswered call timeout, cleared immediately on Accept/Decline/cleanup.
   useEffect(() => {
     if (callSession?.direction === 'incoming' && callSession.status === 'ringing') {
-      void startIncomingCallRingtone();
-      void dispatchSchoolStageNotification({
-        title: `Incoming SchoolStage Call from ${callSession.peerName}`,
-        body: `${callSession.callType === 'video' ? 'Video' : 'Voice'} call · Tap to Answer or Decline`,
-        kind: 'call',
-        callId: callSession.callId,
-        callType: callSession.callType,
-        threadId: callSession.targetId,
-        tag: callSession.callId,
-        url: `/?call=${encodeURIComponent(callSession.callId)}${
-          callSession.targetId ? `&chat=${encodeURIComponent(callSession.targetId)}` : ''
-        }`,
-        requireInteraction: true,
-      });
-
       const activeCallId = callSession.callId;
       const peerUserId = callSession.peerUserId;
       const peerName = callSession.peerName;
       const callType = callSession.callType;
       const threadId = callSession.targetType === 'private' ? callSession.targetId : undefined;
 
-      const missedTimer = window.setTimeout(() => {
-        const current = callSessionRef.current;
-        if (!current || current.callId !== activeCallId || current.status !== 'ringing') return;
-        stopIncomingCallRingtone();
-        if (activeCloudCallIdRef.current === activeCallId) {
-          void updateCloudCallSessionStatus(activeCallId, 'missed');
-        }
-        if (threadId) {
-          void logCallOutcomeInThread(activeCallId, threadId, callType, 'missed');
-        }
-        cleanupCallMedia();
-        setCallSession(null);
+      void startIncomingCallRingtone();
+      void dispatchSchoolStageNotification({
+        title: `Incoming SchoolStage Call from ${peerName}`,
+        body: `${callType === 'video' ? 'Video' : 'Voice'} call · Tap to Answer or Decline`,
+        kind: 'call',
+        callId: activeCallId,
+        callType,
+        threadId,
+        tag: activeCallId,
+        url: `/?call=${encodeURIComponent(activeCallId)}${
+          threadId ? `&chat=${encodeURIComponent(threadId)}` : ''
+        }`,
+        requireInteraction: true,
+      });
 
-        recordMissedCallAndNotify({
-          id: activeCallId,
-          peerUserId,
-          peerName,
-          callType,
-          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          threadId,
-          createdAtMs: Date.now(),
+      let fallbackUnsub: (() => void) | null = null;
+      if (
+        !subscribedIncomingCallIdsRef.current.has(activeCallId) &&
+        firebaseUidRef.current &&
+        !activeCallId.startsWith('push-call-')
+      ) {
+        subscribedIncomingCallIdsRef.current.add(activeCallId);
+        fallbackUnsub = subscribeCloudCallSession(activeCallId, (updated) => {
+          const active = callSessionRef.current;
+          if (!active || active.callId !== updated.callId) return;
+          if (
+            updated.status === 'ended' ||
+            updated.status === 'declined' ||
+            updated.status === 'missed'
+          ) {
+            const wasRingingUnanswered =
+              updated.status === 'missed' ||
+              (updated.status === 'ended' && active.status === 'ringing');
+            stopAllCallTones();
+            stopIncomingCallRingtone();
+            void closeSchoolStageNotification(active.callId);
+            void closeSchoolStageNotification('incoming-call');
+            cleanupCallMedia();
+            setCallSession(null);
+            if (wasRingingUnanswered) {
+              recordMissedCallAndNotify({
+                id: active.callId,
+                peerUserId: active.peerUserId,
+                peerName: active.peerName,
+                callType: active.callType,
+                timestamp: new Date().toLocaleTimeString([], {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                }),
+                threadId: active.targetType === 'private' ? active.targetId : undefined,
+                createdAtMs: Date.now(),
+              });
+            } else {
+              showToast(updated.status === 'declined' ? 'Call declined.' : 'Call ended.');
+            }
+          }
         });
-      }, 30000);
+        cloudCallUnsubsRef.current.push(fallbackUnsub);
+      }
 
       return () => {
-        window.clearTimeout(missedTimer);
+        stopAllCallTones();
+        stopIncomingCallRingtone();
       };
     }
 
+    if (callSession?.direction === 'outgoing' && callSession.status === 'ringing') {
+      const activeCallId = callSession.callId;
+      const peerName = callSession.peerName;
+      if (readSoundPrefs().soundEnabled) {
+        startOutgoingRingback();
+      }
+
+      if (outgoingRingTimeoutRef.current) {
+        window.clearTimeout(outgoingRingTimeoutRef.current);
+      }
+      const timerId = window.setTimeout(() => {
+        outgoingRingTimeoutRef.current = null;
+        const active = callSessionRef.current;
+        if (!active || active.callId !== activeCallId || active.status !== 'ringing') return;
+        stopAllCallTones();
+        void updateCloudCallSessionStatus(activeCallId, 'missed');
+        if (active.targetType === 'private') {
+          void logCallOutcomeInThreadRef.current?.(
+            activeCallId,
+            active.targetId,
+            active.callType,
+            'missed',
+            0
+          );
+        }
+        cleanupCallMedia();
+        setCallSession(null);
+        showToast(`No answer from ${peerName} — missed call recorded.`);
+      }, 35000);
+      outgoingRingTimeoutRef.current = timerId;
+
+      return () => {
+        window.clearTimeout(timerId);
+        if (outgoingRingTimeoutRef.current === timerId) {
+          outgoingRingTimeoutRef.current = null;
+        }
+        stopAllCallTones();
+      };
+    }
+
+    if (outgoingRingTimeoutRef.current) {
+      window.clearTimeout(outgoingRingTimeoutRef.current);
+      outgoingRingTimeoutRef.current = null;
+    }
+    stopAllCallTones();
     stopIncomingCallRingtone();
     return undefined;
   }, [
@@ -4276,6 +4476,7 @@ export default function App() {
       normalizedPhone,
       phoneNumber: payload.user.phoneNumber || normalizedPhone,
       phoneVerified: Boolean(payload.user.phoneVerified),
+      ...(typeof payload.user.verified === 'boolean' ? { verified: payload.user.verified } : {}),
       email: payload.user.email,
       authEmail: payload.user.authEmail,
       recoveryEmail: payload.user.recoveryEmail,
@@ -4371,9 +4572,18 @@ export default function App() {
     if (cachedGroups.length > 0) {
       setGroups(cachedGroups);
     }
+    const enteringFreshSession = !isAuthenticated || currentUserId !== resolvedId;
     setCurrentUserId(resolvedId);
     setIsAuthenticated(true);
     setActiveTab('chats');
+    if (enteringFreshSession) {
+      setProfileOpen(false);
+      setExtrasMenuOpen(false);
+      setAboutSchoolStageOpen(false);
+      setRequestedChatId(null);
+      setRequestedGroupId(null);
+      setChatResetSignal((n) => n + 1);
+    }
     navigate('/chats', true);
     void loadLiveSocialData(payload.token, resolvedId);
   };
@@ -4500,13 +4710,23 @@ export default function App() {
       headers: { Authorization: `Bearer ${payload.token}` },
     }).catch(() => {});
 
+    const enteringFreshSession = !isAuthenticated || currentUserId !== resolvedId;
     setIsAuthenticated(true);
     setActiveTab('chats');
+    if (enteringFreshSession) {
+      setProfileOpen(false);
+      setExtrasMenuOpen(false);
+      setAboutSchoolStageOpen(false);
+      setRequestedChatId(null);
+      setRequestedGroupId(null);
+      setChatResetSignal((n) => n + 1);
+    }
     navigate('/chats', true);
     void loadLiveSocialData(payload.token, resolvedId);
   };
 
   const handleSignOut = () => {
+    stopAllCallTones();
     stopIncomingCallRingtone();
     const token = authSessionTokenRef.current;
     fetch('/api/auth/logout', {
@@ -4539,6 +4759,12 @@ export default function App() {
     setIsAuthenticated(false);
     setRedirectedFromProtected(false);
     setProfileOpen(false);
+    setExtrasMenuOpen(false);
+    setAboutSchoolStageOpen(false);
+    setRequestedChatId(null);
+    setRequestedGroupId(null);
+    setActiveTab('chats');
+    setChatResetSignal((n) => n + 1);
     setCurrentUserId('');
     setDirectoryUsers([]);
     setSuggestedFriends([]);
@@ -4822,7 +5048,13 @@ export default function App() {
     currentUserIdRef.current = resolvedId;
     setCurrentUserId(resolvedId);
     setIsAuthenticated(true);
+    setProfileOpen(false);
+    setExtrasMenuOpen(false);
+    setAboutSchoolStageOpen(false);
+    setRequestedChatId(null);
+    setRequestedGroupId(null);
     setActiveTab('chats');
+    setChatResetSignal((n) => n + 1);
     navigate('/chats', true);
     return true;
   };
@@ -5448,7 +5680,7 @@ export default function App() {
           if (typeof navigator !== 'undefined' && !navigator.onLine) break;
 
           if (item.scope === 'private') {
-            if (cloudConnected && item.targetId.includes('__')) {
+            if (cloudConnected && isSharedCloudChatId(item.targetId)) {
               try {
                 const { pendingOffline: _po, ...cleanMsg } = item.message;
                 await sendCloudPrivateMessage(
@@ -5476,9 +5708,10 @@ export default function App() {
                       : c
                   )
                 );
-                const peerFbUid = item.targetId
-                  .split('__')
-                  .find((part) => part && part !== firebaseUidRef.current && part !== currentUser.id);
+                const peerFbUid = extractPeerUidFromChatId(
+                  item.targetId,
+                  firebaseUidRef.current || currentUser.id
+                );
                 const token = authSessionTokenRef.current;
                 if (peerFbUid && token) {
                   const previewBody =
@@ -5708,10 +5941,8 @@ export default function App() {
       targetThread?.participantIds.find(
         (id) => id !== currentUser.id && id !== firebaseUidRef.current
       ) ||
-      (chatId.includes('__')
-        ? chatId
-            .split('__')
-            .find((part) => part && part !== firebaseUidRef.current && part !== currentUser.id)
+      (isSharedCloudChatId(chatId)
+        ? extractPeerUidFromChatId(chatId, firebaseUidRef.current || currentUser.id)
         : '');
     if (peerIdForSave) {
       recordSavedFriend({
@@ -5734,7 +5965,7 @@ export default function App() {
       return;
     }
 
-    if (cloudConnected && chatId.includes('__')) {
+    if (cloudConnected && isSharedCloudChatId(chatId)) {
       try {
         await sendCloudPrivateMessage(chatId, msg, currentUser, clientMsgId);
         setPrivateChats((prev) =>
@@ -5751,9 +5982,10 @@ export default function App() {
               : c
           )
         );
-        const peerFbUid = chatId
-          .split('__')
-          .find((part) => part && part !== firebaseUidRef.current && part !== currentUser.id);
+        const peerFbUid = extractPeerUidFromChatId(
+          chatId,
+          firebaseUidRef.current || currentUser.id
+        );
         if (peerFbUid && authSessionToken) {
           void dispatchPushAlertViaBackend({
             authSessionToken,
@@ -5896,7 +6128,7 @@ export default function App() {
           // ignore transient socket error
         }
       }
-      if (cloudConnected && chatId.includes('__')) {
+      if (cloudConnected && isSharedCloudChatId(chatId)) {
         void updateCloudTypingStatus(chatId, status);
       }
     },
@@ -5940,7 +6172,7 @@ export default function App() {
       })
     );
 
-    if (cloudConnected && chatId.includes('__')) {
+    if (cloudConnected && isSharedCloudChatId(chatId)) {
       try {
         if (mode === 'me') {
           await deleteCloudMessageForMe(chatId, messageId);
@@ -5993,7 +6225,7 @@ export default function App() {
       )
     );
 
-    if (cloudConnected && chatId.includes('__')) {
+    if (cloudConnected && isSharedCloudChatId(chatId)) {
       try {
         await clearCloudPrivateThreadForMe(chatId);
       } catch {
@@ -6015,8 +6247,9 @@ export default function App() {
 
   const handleOpenChatThread = useCallback((chatId: string | null) => {
     openPrivateChatIdRef.current = chatId;
-    setOpenCloudThreadId(chatId && chatId.includes('__') ? chatId : null);
+    setOpenCloudThreadId(chatId && isSharedCloudChatId(chatId) ? chatId : null);
     if (!chatId) return;
+    clearAllSchoolStageNotifications();
     void closeSchoolStageNotification(`msg-${chatId}`);
     void closeSchoolStageNotification(chatId);
     setPrivateChats((prev) => {
@@ -6027,7 +6260,7 @@ export default function App() {
     const token = authSessionTokenRef.current;
     if (
       token &&
-      !chatId.includes('__') &&
+      !isSharedCloudChatId(chatId) &&
       (typeof document === 'undefined' || document.visibilityState === 'visible')
     ) {
       fetch(`/api/chats/${encodeURIComponent(chatId)}/read`, {
@@ -6039,6 +6272,8 @@ export default function App() {
 
   const handleOpenGroupThread = useCallback((groupId: string | null) => {
     openGroupChatIdRef.current = groupId;
+    if (!groupId) return;
+    clearAllSchoolStageNotifications();
   }, []);
 
   useEffect(() => {
@@ -6206,12 +6441,19 @@ export default function App() {
         }
 
         if (!resolvedChatId && cloudConnected && cloudDirectoryIdsRef.current.has(target.userId)) {
-          const cloudThreadId = await ensureCloudPrivateThread(target.userId);
+          const peerDir = directoryUsersRef.current.find((u) => u.id === target.userId);
+          const cloudThreadId = await ensureCloudPrivateThread(target.userId, {
+            email: peerDir?.email,
+            phone: peerDir?.phone,
+          });
           if (cloudThreadId) {
             resolvedChatId = cloudThreadId;
+            const resolvedPeerId =
+              extractPeerUidFromChatId(cloudThreadId, firebaseUidRef.current || currentUser.id) ||
+              target.userId;
             const cloudThread: PrivateChatThread = {
               id: cloudThreadId,
-              participantIds: [currentUser.id, target.userId],
+              participantIds: [currentUser.id, resolvedPeerId],
               messages: [],
               unreadCount: 0,
               updatedAtMs: Date.now(),
@@ -6348,6 +6590,7 @@ export default function App() {
       text: summaryText,
     });
   };
+  logCallOutcomeInThreadRef.current = logCallOutcomeInThread;
 
   const handleToggleAutoSaveMedia = (enabled: boolean) => {
     setAutoSaveMedia(enabled);
@@ -6368,6 +6611,7 @@ export default function App() {
     peerAvatarKey: string
   ) => {
     unlockNotificationAudio();
+    unlockAudioManager();
     cleanupCallMedia();
     const callId = `call_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const isCloudPeer = Boolean(
@@ -6472,6 +6716,7 @@ export default function App() {
                 if (!callConnectedAtRef.current) {
                   callConnectedAtRef.current = Date.now();
                 }
+                stopAllCallTones();
                 setCallSession((prev) =>
                   prev ? { ...prev, callType: updated.callType, status: 'connected' } : null
                 );
@@ -6526,19 +6771,6 @@ export default function App() {
           });
 
           cloudCallUnsubsRef.current.push(unsubSession, unsubCalleeCands);
-
-          // Caller-side 32-second unanswered timeout so missed calls are recorded in Firestore even when the callee phone is offline
-          outgoingRingTimeoutRef.current = window.setTimeout(() => {
-            const active = callSessionRef.current;
-            if (!active || active.callId !== callId || active.status !== 'ringing') return;
-            void updateCloudCallSessionStatus(callId, 'missed');
-            if (active.targetType === 'private') {
-              void logCallOutcomeInThread(callId, active.targetId, active.callType, 'missed', 0);
-            }
-            cleanupCallMedia();
-            setCallSession(null);
-            showToast(`No answer from ${peerName} — missed call recorded.`);
-          }, 32000);
         }
       }
     } catch {
@@ -6548,10 +6780,16 @@ export default function App() {
 
   const handleAcceptCall = async (asType: CallType) => {
     unlockNotificationAudio();
+    if (outgoingRingTimeoutRef.current) {
+      window.clearTimeout(outgoingRingTimeoutRef.current);
+      outgoingRingTimeoutRef.current = null;
+    }
+    stopAllCallTones();
     stopIncomingCallRingtone();
     const active = callSessionRef.current;
     if (!active) return;
     void closeSchoolStageNotification(active.callId);
+    void closeSchoolStageNotification('incoming-call');
 
     setCameraFacingMode('user');
     setIsSpeakerOn(asType === 'video');
@@ -6608,10 +6846,16 @@ export default function App() {
   };
 
   const handleDeclineCall = () => {
+    if (outgoingRingTimeoutRef.current) {
+      window.clearTimeout(outgoingRingTimeoutRef.current);
+      outgoingRingTimeoutRef.current = null;
+    }
+    stopAllCallTones();
     stopIncomingCallRingtone();
     const active = callSessionRef.current;
     if (active) {
       void closeSchoolStageNotification(active.callId);
+      void closeSchoolStageNotification('incoming-call');
       sendWsPayload({
         type: 'call:reject',
         eventId: `rej-${active.callId}`,
@@ -6645,10 +6889,16 @@ export default function App() {
   handleDeclineCallRef.current = handleDeclineCall;
 
   const handleHangupCall = () => {
+    if (outgoingRingTimeoutRef.current) {
+      window.clearTimeout(outgoingRingTimeoutRef.current);
+      outgoingRingTimeoutRef.current = null;
+    }
+    stopAllCallTones();
     stopIncomingCallRingtone();
     const active = callSessionRef.current;
     if (active) {
       void closeSchoolStageNotification(active.callId);
+      void closeSchoolStageNotification('incoming-call');
       const durationSec = callConnectedAtRef.current
         ? Math.max(1, Math.round((Date.now() - callConnectedAtRef.current) / 1000))
         : 0;
@@ -7063,72 +7313,169 @@ export default function App() {
     const popiaBlocked = oneIsMinor && !isStaff && !sameMinorGroup;
 
     if (openChat && !popiaBlocked) {
-      if (
-        cloudConnected &&
-        (user.isCloudUser || cloudDirectoryIdsRef.current.has(user.id) || !authSessionToken)
-      ) {
-        const cloudThreadId = await ensureCloudPrivateThread(user.id);
-        if (!cloudThreadId) {
-          showToast('Could not open Firebase cloud chat thread.');
+      const peerDir = directoryUsersRef.current.find((d) => d.id === user.id);
+      const displayName = user.fullName || user.displayName || user.name;
+      const lookupEmail = peerDir?.email;
+      const lookupPhone = user.phone || peerDir?.phone;
+
+      // 1. Smart Firestore lookup: ID -> email -> phone -> display name
+      const resolved = await resolveActiveFriendAccount({
+        uid: user.id,
+        email: lookupEmail,
+        phone: lookupPhone,
+        displayName,
+      });
+
+      if (resolved.matched && resolved.uid) {
+        const activePeerUid = resolved.uid;
+        const activeProfile = resolved.profile;
+        const cloudThreadId = await repairCloudChatLink({
+          oldPeerId: user.id,
+          activePeerUid,
+          activeProfile,
+          localProfile: {
+            id: currentUser.id,
+            name: currentUser.name,
+            fullName: currentUser.fullName,
+            displayName: currentUser.displayName,
+            firstName: currentUser.firstName,
+            surname: currentUser.surname,
+            email: currentUser.email,
+            schoolName: currentUser.schoolName,
+            phone: currentUser.phone,
+          },
+        });
+
+        if (cloudThreadId) {
+          const resolvedName =
+            activeProfile?.fullName || activeProfile?.displayName || activeProfile?.name || displayName;
+          const repairedPeerProfile = discoveryToUserProfile(
+            {
+              ...user,
+              id: activePeerUid,
+              uid: activePeerUid,
+              name: resolvedName,
+              fullName: resolvedName,
+              displayName: resolvedName,
+              schoolName: activeProfile?.schoolName || user.schoolName,
+              avatarKey: activeProfile?.photoUrl || activeProfile?.avatarKey || user.avatarKey,
+              phone: activeProfile?.phone || user.phone,
+              isCloudUser: true,
+            },
+            directoryUsersRef.current.find((d) => d.id === activePeerUid) || peerDir,
+            currentUser.id
+          );
+
+          setDirectoryUsers((prev) => {
+            const withoutOld =
+              activePeerUid !== user.id ? prev.filter((u) => u.id !== user.id) : prev;
+            return withoutOld.some((u) => u.id === activePeerUid)
+              ? withoutOld.map((u) => (u.id === activePeerUid ? repairedPeerProfile : u))
+              : [repairedPeerProfile, ...withoutOld];
+          });
+
+          if (activePeerUid !== user.id) {
+            setSavedFriends((prev) => {
+              const filtered = prev.filter((f) => f.id !== user.id && f.id !== activePeerUid);
+              const existingOld = prev.find((f) => f.id === user.id || f.id === activePeerUid);
+              const nextList = [
+                {
+                  id: activePeerUid,
+                  name: resolvedName,
+                  school: activeProfile?.schoolName || existingOld?.school || '',
+                  avatar:
+                    activeProfile?.photoUrl ||
+                    activeProfile?.avatarKey ||
+                    existingOld?.avatar ||
+                    'avatar-parent',
+                  lastMessage: existingOld?.lastMessage || '',
+                  lastTimestamp: existingOld?.lastTimestamp || Date.now(),
+                },
+                ...filtered,
+              ];
+              writeSavedFriends(currentUser.id, nextList);
+              return nextList;
+            });
+          }
+
+          const cloudThread: PrivateChatThread = {
+            id: cloudThreadId,
+            participantIds: [currentUser.id, activePeerUid],
+            messages: [],
+            unreadCount: 0,
+            updatedAtMs: Date.now(),
+          };
+          updateCurrentUser((u) => ({
+            ...u,
+            acceptedContactIds: Array.from(
+              new Set([
+                ...u.acceptedContactIds.filter((id) => id !== user.id || id === activePeerUid),
+                activePeerUid,
+              ])
+            ),
+          }));
+          syncCloudContactEdge(activePeerUid, 'accepted').catch(() => {});
+          setPrivateChats((prev) => {
+            const updated = prev.some((c) => c.id === cloudThreadId)
+              ? prev
+              : sortPrivateThreadsNewestFirst([cloudThread, ...prev]);
+            return updated;
+          });
+          setActiveTab('chats');
+          setRequestedChatId(cloudThreadId);
+          setOpenCloudThreadId(cloudThreadId);
+          navigate('/chats', true);
           return;
         }
-        const cloudThread: PrivateChatThread = {
-          id: cloudThreadId,
-          participantIds: [currentUser.id, user.id],
-          messages: [],
-          unreadCount: 0,
-          updatedAtMs: Date.now(),
-        };
-        updateCurrentUser((u) => ({
-          ...u,
-          acceptedContactIds: Array.from(new Set([...u.acceptedContactIds, user.id])),
-        }));
-        syncCloudContactEdge(user.id, 'accepted').catch(() => {});
-        setPrivateChats((prev) =>
-          prev.some((c) => c.id === cloudThreadId)
-            ? prev
-            : sortPrivateThreadsNewestFirst([cloudThread, ...prev])
-        );
-        setActiveTab('chats');
-        setRequestedChatId(cloudThreadId);
-        setOpenCloudThreadId(cloudThreadId);
-        navigate('/chats', true);
-        showToast(`Connected with ${user.name}! Cloud chat ready.`);
-        return;
       }
 
-      if (!authSessionToken) {
-        showToast('Please sign in first to start a chat.');
-        return;
-      }
-      const res = await fetch('/api/chats/thread', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authSessionToken}`,
-        },
-        body: JSON.stringify({ peerUserId: user.id }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        error?: string;
-        thread?: PrivateChatThread;
-      };
-      if (!res.ok || !data.thread) {
-        showToast(data.error || 'Could not open chat.');
-        return;
+      // 2. Fallback to legacy server thread API only if an active session token exists
+      if (authSessionToken) {
+        try {
+          const res = await fetch('/api/chats/thread', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${authSessionToken}`,
+            },
+            body: JSON.stringify({ peerUserId: user.id }),
+          });
+          const data = (await res.json().catch(() => ({}))) as {
+            error?: string;
+            thread?: PrivateChatThread;
+          };
+          if (res.ok && data.thread) {
+            updateCurrentUser((u) => ({
+              ...u,
+              acceptedContactIds: Array.from(new Set([...u.acceptedContactIds, user.id])),
+            }));
+            setPrivateChats((prev) =>
+              prev.some((c) => c.id === data.thread!.id) ? prev : [data.thread!, ...prev]
+            );
+            setActiveTab('chats');
+            setRequestedChatId(data.thread.id);
+            navigate('/chats', true);
+            return;
+          }
+          if (res.status !== 404 && !String(data.error || '').toLowerCase().includes('not found')) {
+            showToast(data.error || 'Could not open chat.');
+            return;
+          }
+        } catch {
+          showToast('Could not reach server. Please check your connection.');
+          return;
+        }
       }
 
-      updateCurrentUser((u) => ({
-        ...u,
-        acceptedContactIds: Array.from(new Set([...u.acceptedContactIds, user.id])),
-      }));
-      setPrivateChats((prev) =>
-        prev.some((c) => c.id === data.thread!.id) ? prev : [data.thread!, ...prev]
+      // 3. No active account matched by ID, email, phone, or display name
+      const staleThread = privateChats.find(
+        (c) => c.participantIds.includes(user.id) && c.participantIds.includes(currentUser.id)
       );
-      setActiveTab('chats');
-      setRequestedChatId(data.thread.id);
-      navigate('/chats', true);
-      showToast(`Connected with ${user.name}! Direct chat ready.`);
+      setStaleAccountPrompt({
+        peerId: user.id,
+        chatId: staleThread?.id,
+        displayName,
+      });
       return;
     }
 
@@ -8058,8 +8405,28 @@ export default function App() {
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 text-[#0E1F3D] text-[11px] font-bold">
                 <ShieldCheck className="w-3.5 h-3.5 text-[#D4AF37] shrink-0" />
                 <span>
-                  Signed in as Member
-                  {currentUser.schoolName ? ` · ${currentUser.schoolName}` : ''}
+                  {(() => {
+                    const combined = `${currentUser.firstName || ''} ${currentUser.surname || ''}`.trim();
+                    const candidates = [
+                      currentUser.fullName,
+                      currentUser.displayName,
+                      combined,
+                      currentUser.name,
+                    ];
+                    const realName =
+                      candidates
+                        .map((v) => (typeof v === 'string' ? v.trim() : ''))
+                        .find(
+                          (v) =>
+                            v &&
+                            !v.includes('@') &&
+                            v.toLowerCase() !== 'member' &&
+                            v.toLowerCase() !== 'schoolstage member'
+                        ) || 'Member';
+                    return `Signed in as ${realName}${
+                      currentUser.schoolName ? ` • ${currentUser.schoolName}` : ''
+                    }`;
+                  })()}
                 </span>
               </span>
             )}
@@ -8555,7 +8922,7 @@ export default function App() {
                   }
                   navigate(TAB_TO_PATH[id]);
                 }}
-                className={`h-full min-h-[48px] flex flex-col items-center justify-center px-1 transition-colors ${
+                className={`h-full min-h-[48px] flex flex-col items-center justify-center px-1 transition-transform duration-100 active:scale-95 ${
                   active ? 'text-[#0E1F3D]' : 'text-slate-500 hover:text-[#0E1F3D]'
                 }`}
               >
@@ -8864,6 +9231,79 @@ export default function App() {
         onClose={() => setInstallGuideOpen(false)}
         isIOS={pwaInstall.isIOS}
       />
+
+      {staleAccountPrompt && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="stale-account-dialog-title"
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-white border border-slate-200 shadow-2xl p-5 space-y-4">
+            <div className="space-y-1.5">
+              <h2
+                id="stale-account-dialog-title"
+                className="text-base font-bold text-[#0E1F3D]"
+              >
+                This old test account no longer exists. Remove from list?
+              </h2>
+              <p className="text-xs text-slate-500">
+                {staleAccountPrompt.displayName} could not be matched to an active SchoolStage
+                account by ID, email, phone, or display name.
+              </p>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                disabled={removingStaleAccount}
+                onClick={() => setStaleAccountPrompt(null)}
+                className="min-h-[44px] rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-bold transition-colors disabled:opacity-60"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={removingStaleAccount}
+                onClick={async () => {
+                  const target = staleAccountPrompt;
+                  if (!target) return;
+                  setRemovingStaleAccount(true);
+                  try {
+                    await removeStaleChatRowFromFirestore({
+                      peerId: target.peerId,
+                      chatId: target.chatId,
+                    });
+                    setSavedFriends((prev) => {
+                      const next = prev.filter((f) => f.id !== target.peerId);
+                      writeSavedFriends(currentUser.id, next);
+                      return next;
+                    });
+                    setPrivateChats((prev) => {
+                      const next = prev.filter(
+                        (c) =>
+                          c.id !== target.chatId && !c.participantIds.includes(target.peerId)
+                      );
+                      saveCachedPrivateChats(currentUser.id, next);
+                      return next;
+                    });
+                    updateCurrentUser((u) => ({
+                      ...u,
+                      acceptedContactIds: u.acceptedContactIds.filter((id) => id !== target.peerId),
+                    }));
+                    setStaleAccountPrompt(null);
+                    showToast('Removed stale account from your list.');
+                  } finally {
+                    setRemovingStaleAccount(false);
+                  }
+                }}
+                className="min-h-[44px] rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition-colors disabled:opacity-60"
+              >
+                {removingStaleAccount ? 'Removing…' : 'Remove'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Toast Notification */}
       {toastMsg && (

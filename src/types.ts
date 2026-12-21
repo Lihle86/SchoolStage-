@@ -218,6 +218,7 @@ export interface UserProfile {
   normalizedPhone?: string;
   phoneNumber?: string;
   phoneVerified?: boolean;
+  verified?: boolean;
   email?: string;
   authEmail?: string;
   recoveryEmail?: string;
@@ -247,6 +248,7 @@ export interface UserProfile {
   followedSchoolIds: string[];
   followedPartnerIds: string[];
   acceptedContactIds: string[];
+  friends?: string[];
   blockedUserIds: string[];
   parentOfLearnerIds?: string[];
   inviteCode: string;
@@ -300,6 +302,9 @@ export interface DiscoveryUser {
   isVerifiedAdult?: boolean;
   isOnline: boolean;
   lastSeen: string;
+  email?: string;
+  lastSeenMs?: number;
+  updatedAtMs?: number;
 }
 
 export interface MatchedSchoolStageContact {

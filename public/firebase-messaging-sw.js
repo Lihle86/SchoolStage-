@@ -216,6 +216,15 @@ self.addEventListener('message', (event) => {
   const msg = event.data;
   if (!msg) return;
 
+  if (msg.type === 'SCHOOLSTAGE_CLOSE_ALL_NOTIFICATIONS') {
+    event.waitUntil(
+      self.registration.getNotifications().then((notifications) => {
+        notifications.forEach((n) => n.close());
+      })
+    );
+    return;
+  }
+
   if (msg.type === 'SCHOOLSTAGE_CLOSE_NOTIFICATION' && msg.tag) {
     event.waitUntil(
       self.registration.getNotifications({ tag: msg.tag }).then((list) => {
@@ -251,10 +260,21 @@ self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const action = event.action || 'open';
   const data = (event.notification && event.notification.data) || {};
-  const targetUrl = resolveNotificationTargetUrl(data);
+  const chatId = data.chatId || data.threadId || '';
+  const targetUrl =
+    data.kind === 'call' || data.kind === 'page' || data.kind === 'friend_request'
+      ? resolveNotificationTargetUrl(data)
+      : `/?chatId=${encodeURIComponent(chatId)}`;
 
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientsList) => {
+      const schoolStageTab = clientsList.find((c) => {
+        try {
+          return c.url.startsWith('https://schoolstages.org');
+        } catch {
+          return false;
+        }
+      });
       const sameOrigin = clientsList.filter((c) => {
         try {
           return new URL(c.url).origin === self.location.origin;
@@ -263,42 +283,50 @@ self.addEventListener('notificationclick', (event) => {
         }
       });
       const preferred =
-        sameOrigin.find((c) => c.visibilityState === 'visible') || sameOrigin[0] || clientsList[0];
+        schoolStageTab ||
+        sameOrigin.find((c) => c.visibilityState === 'visible') ||
+        sameOrigin[0] ||
+        clientsList[0];
 
       if (preferred) {
-        const messagePayload = {
+        const openChatPayload = {
+          type: 'OPEN_CHAT',
+          chatId,
+        };
+        const legacyPayload = {
           type: 'SCHOOLSTAGE_NOTIFICATION_CLICK',
           action,
           url: targetUrl,
-          threadId: data.threadId || '',
+          threadId: chatId,
+          chatId,
           pageId: data.pageId || '',
           callId: data.callId || '',
           callType: data.callType || 'audio',
           kind: data.kind || '',
         };
+        const sendMessages = () => {
+          preferred.postMessage(openChatPayload);
+          preferred.postMessage(legacyPayload);
+        };
         if (action !== 'decline' && 'focus' in preferred) {
-          return preferred.focus().then(
-            () => {
-              preferred.postMessage(messagePayload);
-            },
-            () => {
-              preferred.postMessage(messagePayload);
-            }
-          );
+          return preferred.focus().then(sendMessages, sendMessages);
         }
-        preferred.postMessage(messagePayload);
+        sendMessages();
         return undefined;
       }
 
       if (action === 'decline') return undefined;
       if (self.clients.openWindow) {
-        let openUrl = targetUrl;
         if (data.kind === 'call' && action === 'answer') {
-          openUrl = targetUrl.includes('?')
-            ? `${targetUrl}&action=answer`
-            : `${targetUrl}?action=answer`;
+          const callUrl = resolveNotificationTargetUrl(data);
+          return self.clients.openWindow(
+            callUrl.includes('?') ? `${callUrl}&action=answer` : `${callUrl}?action=answer`
+          );
         }
-        return self.clients.openWindow(openUrl);
+        if (data.kind === 'call' || data.kind === 'page' || data.kind === 'friend_request') {
+          return self.clients.openWindow(resolveNotificationTargetUrl(data));
+        }
+        return self.clients.openWindow(`/?chatId=${encodeURIComponent(chatId)}`);
       }
       return undefined;
     })

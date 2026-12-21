@@ -1,3 +1,15 @@
+import {
+  playMessageTone,
+  registerExternalCallToneStopper,
+  startIncomingCallRingtone as startDefaultIncomingCallRingtone,
+  startOutgoingRingback,
+  stopAllCallTones,
+  stopMessageTone,
+  unlockAudioManager,
+} from './audioManager.js';
+
+export { startOutgoingRingback, stopAllCallTones };
+
 export type BuiltInMessageToneId = 'chime' | 'spark' | 'soft' | 'pulse' | 'bell' | 'custom';
 export type BuiltInRingtoneId = 'classic' | 'marimba' | 'soft' | 'pulse' | 'custom';
 
@@ -59,6 +71,7 @@ let activeCustomRingtoneUrl: string | null = null;
 let activeMessageAudioUrl: string | null = null;
 let activeMessageStopTimer: number | null = null;
 let activeRingtoneRequested = false;
+let isStoppingCallTonesInternally = false;
 
 // Persistent singleton HTMLAudioElements so Android Chrome & iOS Safari keep custom real audio unlocked across async listeners
 let persistentMessageAudioEl: HTMLAudioElement | null = null;
@@ -155,6 +168,7 @@ export function subscribeAudioUnlockChange(cb: (unlocked: boolean) => void): () 
  * incoming call or chat arrives. Never plays any synthetic oscillator beep.
  */
 export function unlockNotificationAudio(): void {
+  unlockAudioManager();
   if (elementsPrimed) return;
   elementsPrimed = true;
   const msgAudio = getPersistentMessageAudio();
@@ -180,6 +194,7 @@ export function silentUnlockAlertsAudio(): void {
 }
 
 export async function unlockAlertsAudioSession(): Promise<boolean> {
+  unlockAudioManager();
   elementsPrimed = true;
   const msgAudio = getPersistentMessageAudio();
   const ringAudio = getPersistentRingtoneAudio();
@@ -437,6 +452,7 @@ export function triggerVibration(pattern: number | number[] = [200, 100, 200]): 
 }
 
 export function stopMessageAlertPreview(): void {
+  stopMessageTone();
   if (activeMessageStopTimer !== null && typeof window !== 'undefined') {
     window.clearTimeout(activeMessageStopTimer);
     activeMessageStopTimer = null;
@@ -460,14 +476,12 @@ export function stopMessageAlertPreview(): void {
   }
 }
 
-// Synthetic Web Audio oscillator beeps have been intentionally removed.
-// Kept as safe no-op exports for backwards compatibility.
 export function playBuiltInMessageTone(_toneId: BuiltInMessageToneId = 'chime'): void {
-  // Real phone notification tone is played natively via showNotification({ silent: false }).
+  playMessageTone();
 }
 
 export function playBuiltInRingtoneCycle(_ringtoneId: BuiltInRingtoneId = 'classic'): void {
-  // Real phone ringtone is played natively via showNotification({ silent: false }) or user's chosen audio file.
+  startDefaultIncomingCallRingtone();
 }
 
 /**
@@ -487,14 +501,19 @@ export async function playMessageAlert(options?: {
 
   const toneId = options?.forceToneId || prefs.messageToneId;
   if (toneId !== 'custom') {
+    playMessageTone();
     return;
   }
 
   const blob = await loadCustomAudioToneBlob('message');
   const msgAudio = getPersistentMessageAudio();
-  if (!blob || !msgAudio) return;
+  if (!blob || !msgAudio) {
+    playMessageTone();
+    return;
+  }
 
   try {
+    stopMessageTone();
     if (activeMessageStopTimer !== null) {
       window.clearTimeout(activeMessageStopTimer);
       activeMessageStopTimer = null;
@@ -523,11 +542,11 @@ export async function playMessageAlert(options?: {
       }
     }, 6000);
   } catch {
-    // Do not fall back to synthetic oscillator beeps
+    playMessageTone();
   }
 }
 
-export function stopIncomingCallRingtone(): void {
+function stopLocalIncomingRingtoneResources(): void {
   activeRingtoneRequested = false;
   if (activeRingtoneVibrateLoop !== null && typeof window !== 'undefined') {
     window.clearInterval(activeRingtoneVibrateLoop);
@@ -559,14 +578,32 @@ export function stopIncomingCallRingtone(): void {
   }
 }
 
+registerExternalCallToneStopper(() => {
+  if (isStoppingCallTonesInternally) return;
+  stopLocalIncomingRingtoneResources();
+});
+
+export function stopIncomingCallRingtone(): void {
+  isStoppingCallTonesInternally = true;
+  try {
+    stopLocalIncomingRingtoneResources();
+    stopAllCallTones();
+  } finally {
+    isStoppingCallTonesInternally = false;
+  }
+}
+
 /**
- * Loops the user's chosen real phone call ringtone file at crystal-clear full volume (1.0)
- * and vibrates with the real call pattern ([500, 200, 500, 200, 500]). When no custom file
- * is selected, no synthetic oscillator beep is played so the phone's own ringtone plays cleanly.
+ * Loops the classic incoming call ringtone (or user's chosen custom audio file
+ * at full volume) and vibrates with the call pattern ([500, 200, 500, 200, 500])
+ * until answered, declined, or timed out.
  */
 export async function startIncomingCallRingtone(
   overrideRingtoneId?: BuiltInRingtoneId
 ): Promise<void> {
+  if (activeRingtoneRequested && !overrideRingtoneId) {
+    return;
+  }
   stopIncomingCallRingtone();
   activeRingtoneRequested = true;
   const prefs = readSoundPrefs();
@@ -580,13 +617,22 @@ export async function startIncomingCallRingtone(
     }, 2000);
   }
 
-  if (!prefs.soundEnabled || ringId !== 'custom') {
+  if (!prefs.soundEnabled) {
+    return;
+  }
+
+  if (ringId !== 'custom') {
+    startDefaultIncomingCallRingtone();
     return;
   }
 
   const ringAudio = getPersistentRingtoneAudio();
   const blob = await loadCustomAudioToneBlob('ringtone');
-  if (!activeRingtoneRequested || !blob || !ringAudio) return;
+  if (!activeRingtoneRequested) return;
+  if (!blob || !ringAudio) {
+    startDefaultIncomingCallRingtone();
+    return;
+  }
 
   try {
     const url = URL.createObjectURL(blob);
@@ -598,6 +644,8 @@ export async function startIncomingCallRingtone(
     configureFullVolumeAudio(ringAudio);
     await ringAudio.play();
   } catch {
-    // Do not fall back to synthetic oscillator beeps
+    if (activeRingtoneRequested) {
+      startDefaultIncomingCallRingtone();
+    }
   }
 }

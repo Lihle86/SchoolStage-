@@ -273,6 +273,15 @@
           "type": "boolean",
           "description": "Legacy flag indicating whether phone number was previously verified."
         },
+        "verified": {
+          "type": "boolean",
+          "description": "Whether the user's email address has been verified via Firebase Auth."
+        },
+        "friends": {
+          "type": "array",
+          "description": "Array of accepted friend Firebase UIDs maintained atomically via arrayUnion on friend_requests acceptance.",
+          "maxItems": 500
+        },
         "email": {
           "type": "string",
           "minLength": 0,
@@ -595,6 +604,54 @@
         }
       },
       "required": ["uidA", "uidB", "participantUids", "lastMessageText", "lastMessageAt", "createdAt", "updatedAt"]
+    },
+    "SharedChatRoom": {
+      "title": "SharedChatRoom",
+      "description": "Canonical 1-on-1 shared chat room keyed by [uidA, uidB].sort().join('_') with live message preview and unread counter.",
+      "type": "object",
+      "properties": {
+        "participants": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[a-zA-Z0-9_\\-]+$"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "lastMessage": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "lastMessageAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "unreadCount": {
+          "type": "number",
+          "minimum": 0
+        },
+        "typingStatus": {
+          "type": "object"
+        },
+        "typingUpdatedAt": {
+          "type": "object"
+        },
+        "clearedAtByUid": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["participants", "lastMessage", "unreadCount", "createdAt", "updatedAt"]
     },
     "ChatMessageDoc": {
       "title": "ChatMessageDoc",
@@ -1921,6 +1978,20 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
+        "fromUid": {
+          "type": "string",
+          "description": "Canonical alias matching senderId (Firebase UID of requester).",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "toUid": {
+          "type": "string",
+          "description": "Canonical alias matching receiverId (Firebase UID of recipient).",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "status": {
           "type": "string",
           "enum": ["pending", "accepted", "declined"]
@@ -1934,7 +2005,7 @@
           "format": "date-time"
         }
       },
-      "required": ["senderId", "senderName", "senderSchool", "receiverId", "status", "createdAt"]
+      "required": ["senderId", "senderName", "receiverId", "status", "createdAt"]
     }
   },
   "firestore": {
@@ -1973,6 +2044,14 @@
     "/phoneRegistry/{phoneId}": {
       "schema": { "$ref": "#/entities/PhoneRegistryRecord" },
       "description": "Lightweight lookup document keyed by normalized phone (+27XXXXXXXXX) storing { uid, createdAt } for instant duplicate phone checks."
+    },
+    "/chats/{chatId}": {
+      "schema": { "$ref": "#/entities/SharedChatRoom" },
+      "description": "Canonical shared 1-on-1 chat room keyed by [uidA, uidB].sort().join('_')."
+    },
+    "/chats/{chatId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessageDoc" },
+      "description": "Shared chat room messages ordered by createdAt and gated by parent participants membership."
     },
     "/privateThreads/{threadId}": {
       "schema": { "$ref": "#/entities/PrivateThread" },
@@ -2048,7 +2127,11 @@
     },
     "/friendRequests/{requestId}": {
       "schema": { "$ref": "#/entities/FriendRequestDoc" },
-      "description": "Shared real-time friend requests scoped strictly to sender and receiver."
+      "description": "Legacy shared real-time friend requests scoped strictly to sender and receiver."
+    },
+    "/friend_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/FriendRequestDoc" },
+      "description": "Top-level real-time friend requests collection keyed by {senderId}_{receiverId} with atomic mutual friends array updates on acceptance."
     }
   }
 }

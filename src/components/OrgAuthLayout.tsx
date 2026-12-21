@@ -39,10 +39,12 @@ export interface PublicAuthSessionPayload {
     firstName: string;
     surname: string;
     name: string;
+    fullName?: string;
     username?: string;
     phone: string;
     phoneNumber?: string;
     phoneVerified?: boolean;
+    verified?: boolean;
     email?: string;
     authEmail?: string;
     recoveryEmail?: string;
