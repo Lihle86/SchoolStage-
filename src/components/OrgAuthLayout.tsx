@@ -52,6 +52,10 @@ export interface PublicAuthSessionPayload {
     educationLevel?: EducationLevel;
     graduationYear?: string;
     educationHistory?: EducationEntry[];
+    avatarKey?: string;
+    photoUrl?: string;
+    coverPhotoUrl?: string;
+    bio?: string;
     biometricEnabled: boolean;
     hasHardwareCredential?: boolean;
     fingerprintRawId?: string;

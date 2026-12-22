@@ -773,6 +773,29 @@ export async function uploadMediaToFirebaseStorage(
   return await getDownloadURL(objectRef);
 }
 
+export async function uploadCloudProfilePhoto(
+  dataUrl: string,
+  photoType: 'profile' | 'cover'
+): Promise<string> {
+  const user = auth.currentUser;
+  if (!isFirebaseConfigured || !user) {
+    throw new Error('Sign in to save profile photos to the cloud.');
+  }
+  const match = /^data:(image\/(?:jpeg|png|webp|gif));base64,/.exec(dataUrl);
+  if (!match) throw new Error('Choose a supported image file.');
+  const blob = await (await fetch(dataUrl)).blob();
+  if (!blob.size || blob.size > 10 * 1024 * 1024) {
+    throw new Error('Profile photos must be smaller than 10 MB.');
+  }
+  const extension = match[1].split('/')[1].replace('jpeg', 'jpg');
+  const objectRef = ref(
+    storage,
+    `schoolstage_media/${user.uid}/profile_${photoType}_${Date.now()}.${extension}`
+  );
+  await uploadBytes(objectRef, blob, { contentType: match[1] });
+  return getDownloadURL(objectRef);
+}
+
 export interface CloudPhoneAvailabilityResult {
   checked: boolean;
   available: boolean;
@@ -1107,6 +1130,7 @@ async function checkDuplicateAccountInUsers(
 export async function registerCloudAccountWithPhoneAndPassword(input: {
   firstName: string;
   surname: string;
+  username?: string;
   phone?: string;
   recoveryEmail?: string;
   password: string;
@@ -1273,6 +1297,7 @@ export async function registerCloudAccountWithPhoneAndPassword(input: {
     try {
       const batch = writeBatch(db);
       const userDocRef = doc(db, 'users', uid);
+      const username = clampStr(input.username || '', 60);
       batch.set(
         userDocRef,
         {
@@ -1288,6 +1313,8 @@ export async function registerCloudAccountWithPhoneAndPassword(input: {
           searchFirstName: trimmedFirst.toLowerCase(),
           searchSurname: trimmedSurname.toLowerCase(),
           fullNameLowercase: fullName.toLowerCase().slice(0, 120),
+          username,
+          handle: username,
           phone: hasValidPhone ? normalizedPhone : '',
           normalizedPhone: hasValidPhone ? normalizedPhone : '',
           phoneNumber: hasValidPhone ? normalizedPhone : '',
@@ -1302,6 +1329,9 @@ export async function registerCloudAccountWithPhoneAndPassword(input: {
           educationHistory,
           schoolsAttended,
           avatarKey: 'avatar-parent',
+          bio: '',
+          photoUrl: '',
+          coverPhotoUrl: '',
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         },
@@ -1322,6 +1352,7 @@ export async function registerCloudAccountWithPhoneAndPassword(input: {
       }
       await batch.commit();
     } catch (error) {
+      await deleteUser(fbUser).catch(() => {});
       handleFirestoreError(error, OperationType.WRITE, `users/${uid}`);
     }
 
@@ -1697,6 +1728,9 @@ export async function syncMemberProfileToCloud(
     profile.username || name.toLowerCase().replace(/[^a-z0-9_]/g, '') || uid.slice(0, 12),
     60
   );
+  const bio = clampStr(profile.bio || '', 1500);
+  const photoUrl = clampStr(profile.photoUrl || profile.avatarKey || '', 2048);
+  const coverPhotoUrl = clampStr(profile.coverPhotoUrl || '', 2048);
   const educationHistory = sanitizeEducationHistory(profile.educationHistory);
   const primaryEdu = educationHistory[0];
   const schoolName = clampStr(
@@ -1808,6 +1842,9 @@ export async function syncMemberProfileToCloud(
       educationHistory,
       schoolsAttended,
       avatarKey,
+      photoUrl,
+      coverPhotoUrl,
+      bio,
       role: cloudRole,
       accountKind,
       ...(accountKind === 'org'
@@ -1836,6 +1873,9 @@ export async function syncMemberProfileToCloud(
       searchFirstName: nameMeta.searchFirstName,
       searchSurname: nameMeta.searchSurname,
       username,
+      bio,
+      photoUrl,
+      coverPhotoUrl,
       schoolName,
       schoolLower,
       institutionLowers,
@@ -1974,6 +2014,11 @@ export async function syncMemberProfileToCloud(
             educationHistory,
             schoolsAttended,
             avatarKey,
+            username,
+            handle: username,
+            photoUrl,
+            coverPhotoUrl,
+            bio,
             ...(initialFcmTokens.length > 0
               ? { fcmToken: initialFcmTokens[0], fcmTokens: initialFcmTokens }
               : {}),
@@ -2010,6 +2055,11 @@ export async function syncMemberProfileToCloud(
             educationHistory,
             schoolsAttended,
             avatarKey,
+            username,
+            handle: username,
+            photoUrl,
+            coverPhotoUrl,
+            bio,
             updatedAt: serverTimestamp(),
           },
           { merge: true }
@@ -2126,6 +2176,11 @@ export async function syncMemberProfileToCloud(
           educationHistory,
           schoolsAttended,
           avatarKey,
+          username,
+          handle: username,
+          photoUrl,
+          coverPhotoUrl,
+          bio,
           ...(typeof window !== 'undefined'
             ? (() => {
                 try {
@@ -2167,6 +2222,11 @@ export async function syncMemberProfileToCloud(
           educationHistory,
           schoolsAttended,
           avatarKey,
+          username,
+          handle: username,
+          photoUrl,
+          coverPhotoUrl,
+          bio,
           updatedAt: serverTimestamp(),
         },
         { merge: true }
@@ -2409,6 +2469,9 @@ export interface CloudOwnAccountProfile {
   educationHistory?: EducationEntry[];
   schoolsAttended?: SchoolAttendedEntry[];
   avatarKey?: string;
+  photoUrl?: string;
+  coverPhotoUrl?: string;
+  bio?: string;
   role?: UserProfile['role'];
   accountKind?: 'public' | 'org';
 }
@@ -2541,7 +2604,11 @@ export async function fetchCloudOwnAccountProfile(
       searchName: resolvedName.searchName,
       searchFirstName: resolvedName.searchFirstName,
       searchSurname: resolvedName.searchSurname,
-      username: pub?.username ? String(pub.username) : undefined,
+      username: priv?.username
+        ? String(priv.username)
+        : pub?.username
+        ? String(pub.username)
+        : undefined,
       phone: normalizedPhone,
       normalizedPhone,
       phoneNumber: normalizedPhone,
@@ -2552,7 +2619,29 @@ export async function fetchCloudOwnAccountProfile(
       graduationYear: resolvedGradYear,
       educationHistory: resolvedHistory,
       schoolsAttended: resolvedSchoolsAttended,
-      avatarKey: pub?.avatarKey ? String(pub.avatarKey) : 'avatar-parent',
+      avatarKey: priv?.avatarKey
+        ? String(priv.avatarKey)
+        : pub?.avatarKey
+        ? String(pub.avatarKey)
+        : 'avatar-parent',
+      photoUrl:
+        typeof priv?.photoUrl === 'string'
+          ? priv.photoUrl
+          : typeof pub?.photoUrl === 'string'
+          ? pub.photoUrl
+          : undefined,
+      coverPhotoUrl:
+        typeof priv?.coverPhotoUrl === 'string'
+          ? priv.coverPhotoUrl
+          : typeof pub?.coverPhotoUrl === 'string'
+          ? pub.coverPhotoUrl
+          : undefined,
+      bio:
+        typeof priv?.bio === 'string'
+          ? priv.bio
+          : typeof pub?.bio === 'string'
+          ? pub.bio
+          : undefined,
       role: (pub?.role as UserProfile['role']) || 'Public / Parent / Elder',
       accountKind: pub?.accountKind === 'org' ? 'org' : 'public',
     };
@@ -4746,7 +4835,7 @@ export async function createCloudOfficialPage(input: {
 
 export async function toggleCloudFollowOfficialPage(
   page: OfficialPage,
-  currentlyFollowing: boolean
+  shouldFollow: boolean
 ): Promise<void> {
   const user = auth.currentUser;
   if (!isFirebaseConfigured || !user) return;
@@ -4754,34 +4843,64 @@ export async function toggleCloudFollowOfficialPage(
   const safePageId = sanitizeSafeId(page.id);
   const edgeRef = doc(db, 'users', uid, 'followedPages', safePageId);
   const pageRef = doc(db, 'officialPages', safePageId);
+  const followerRef = doc(db, 'officialPages', safePageId, 'followers', uid);
+  const userRef = doc(db, 'users', uid);
 
   try {
-    const pageSnap = await getDoc(pageRef);
-    if (!pageSnap.exists()) return;
-    const currentCount = Number(pageSnap.data().followersCount) || 0;
-    const batch = writeBatch(db);
-    if (currentlyFollowing) {
-      batch.delete(edgeRef);
-      batch.update(pageRef, {
-        followersCount: Math.max(0, currentCount - 1),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      batch.set(edgeRef, {
-        ownerUid: uid,
-        pageId: safePageId,
-        pageName: clampStr(page.name, 120) || 'Official Page',
-        pageType: page.pageType || 'school',
-        createdAt: serverTimestamp(),
-      });
-      batch.update(pageRef, {
-        followersCount: currentCount + 1,
-        updatedAt: serverTimestamp(),
-      });
-    }
-    await batch.commit();
+    await runTransaction(db, async (transaction) => {
+      const [pageSnap, edgeSnap, followerSnap, userSnap] = await Promise.all([
+        transaction.get(pageRef),
+        transaction.get(edgeRef),
+        transaction.get(followerRef),
+        transaction.get(userRef),
+      ]);
+      if (!pageSnap.exists()) throw new Error('Official page not found.');
+      const following = edgeSnap.exists();
+      const followersCount = Math.max(0, Number(pageSnap.data().followersCount) || 0);
+
+      if (following && !shouldFollow) {
+        transaction.delete(edgeRef);
+        if (followerSnap.exists()) transaction.delete(followerRef);
+        transaction.update(pageRef, {
+          followersCount: Math.max(0, followersCount - 1),
+          updatedAt: serverTimestamp(),
+        });
+        return;
+      }
+
+      const userData = userSnap.exists() ? userSnap.data() : {};
+      if (!following) {
+        transaction.set(edgeRef, {
+          ownerUid: uid,
+          pageId: safePageId,
+          pageName: clampStr(page.name, 120) || 'Official Page',
+          pageType: page.pageType || 'school',
+          createdAt: serverTimestamp(),
+        });
+      }
+      if (!followerSnap.exists()) {
+        transaction.set(followerRef, {
+          ownerUid: uid,
+          pageId: safePageId,
+          displayName: clampStr(
+            String(userData.fullName || userData.name || user.displayName || 'SchoolStage Member'),
+            80
+          ),
+          handle: clampStr(String(userData.handle || userData.username || ''), 80),
+          photoUrl: clampStr(String(userData.photoUrl || userData.avatarKey || ''), 2048),
+          createdAt: serverTimestamp(),
+        });
+      }
+      if (!following) {
+        transaction.update(pageRef, {
+          followersCount: followersCount + 1,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `officialPages/${safePageId}`);
+    throw error;
   }
 }
 
@@ -6364,6 +6483,33 @@ export async function respondCloudFriendRequest(
       // swallow after structured logging
     }
     return { ok: false, error: 'Could not update friend request status.' };
+  }
+}
+
+export async function cancelCloudFriendRequest(
+  requestId: string
+): Promise<{ ok: boolean; error?: string }> {
+  const user = auth.currentUser;
+  if (!isFirebaseConfigured || !user) {
+    return { ok: false, error: 'Sign in to cancel friend requests.' };
+  }
+  if (!requestId || !SAFE_ID_REGEX.test(requestId)) {
+    return { ok: false, error: 'Invalid friend request ID.' };
+  }
+  const path = `${FRIEND_REQUESTS_COLLECTION}/${requestId}`;
+  try {
+    const requestRef = doc(db, FRIEND_REQUESTS_COLLECTION, requestId);
+    const requestSnap = await getDoc(requestRef);
+    if (!requestSnap.exists()) return { ok: true };
+    const requestData = requestSnap.data();
+    if (requestData.senderId !== user.uid || requestData.status !== 'pending') {
+      return { ok: false, error: 'Only the sender can cancel a pending request.' };
+    }
+    await deleteDoc(requestRef);
+    return { ok: true };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+    return { ok: false, error: 'Could not cancel friend request.' };
   }
 }
 

@@ -244,6 +244,8 @@ export interface UserProfile {
   organizationName?: string;
   organizationType?: OrganizationType;
   avatarKey: string; // 'custom:...' data URL or preset artwork key
+  photoUrl?: string;
+  coverPhotoUrl?: string;
   schoolId?: string;
   schoolName?: string;
   community?: string;

@@ -197,6 +197,7 @@ interface ChatsTabProps {
     decision: 'accepted' | 'declined' | 'blocked'
   ) => Promise<void> | void;
   onSendContactRequest: (toUserId: string) => Promise<void> | void;
+  onCancelFriendRequest: (userId: string) => Promise<void> | void;
   onConnectDiscoveryUser: (user: DiscoveryUser, openChat?: boolean) => Promise<void> | void;
   onBlockUser: (userId: string) => void;
   onUnblockUser: (userId: string) => void;
@@ -660,6 +661,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   onCreateGroup,
   onRespondContactRequest,
   onSendContactRequest,
+  onCancelFriendRequest,
   onConnectDiscoveryUser,
   onBlockUser,
   onUnblockUser,
@@ -5907,11 +5909,11 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                 ) : sent ? (
                   <button
                     type="button"
-                    disabled
+                    onClick={() => void onCancelFriendRequest(person.id)}
                     className="min-h-[44px] px-3.5 rounded-xl bg-slate-100 border border-slate-200 text-slate-600 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-default"
                   >
-                    <Check className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                    <span>Request Sent ✓</span>
+                    <X className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                    <span>Cancel Request</span>
                   </button>
                 ) : (
                   <button
