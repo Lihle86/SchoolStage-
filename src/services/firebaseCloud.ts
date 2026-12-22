@@ -27,6 +27,7 @@ import {
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
@@ -622,6 +623,47 @@ export function subscribeCloudAuth(cb: (state: CloudAuthState) => void): Unsubsc
   return onAuthStateChanged(auth, (firebaseUser) => {
     cb({ authReady: true, firebaseUser });
   });
+}
+
+export async function saveCloudUserBiometricCredential(input: {
+  userId: string;
+  credentialId: string;
+  publicKeySpkiBase64: string;
+  algorithm: number;
+  rpId: string;
+  transports: string[];
+}): Promise<boolean> {
+  const user = auth.currentUser;
+  if (
+    !isFirebaseConfigured ||
+    !user ||
+    !input.credentialId ||
+    !input.publicKeySpkiBase64
+  ) {
+    return false;
+  }
+
+  const credentialDocId = sanitizeSafeId(input.credentialId, '');
+  if (!credentialDocId) return false;
+  const credentialPath = `users/${user.uid}/biometricCredentials/${credentialDocId}`;
+  try {
+    await setDoc(doc(db, 'users', user.uid, 'biometricCredentials', credentialDocId), {
+      ownerUid: user.uid,
+      accountUserId: input.userId,
+      credentialId: input.credentialId,
+      publicKeySpkiBase64: input.publicKeySpkiBase64,
+      algorithm: input.algorithm,
+      rpId: clampStr(input.rpId, 253),
+      transports: input.transports.filter((transport) =>
+        ['internal', 'usb', 'nfc', 'ble', 'hybrid'].includes(transport)
+      ),
+      createdAt: serverTimestamp(),
+    });
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, credentialPath);
+    return false;
+  }
 }
 
 export async function signInGoogleCloudSync(): Promise<{
@@ -1570,7 +1612,7 @@ export async function sendCloudFreePasswordReset(
     return {
       ok: true,
       recoveryEmail: targetEmail,
-      message: `Password reset link sent to ${masked}. Check your inbox (and spam folder).`,
+      message: `Password reset link sent to ${masked}. Step 1: check that inbox and its spam/junk folder. Step 2: open the Firebase email and follow its reset link. Step 3: return here and sign in with your new password. This resets the password on your existing account; your friends and chats stay saved.`,
     };
   } catch (err) {
     return { ok: false, message: formatFirebaseEmailAuthError(err) };
@@ -4029,17 +4071,29 @@ export async function answerCloudCallSession(
 export async function updateCloudCallSessionStatus(
   callId: string,
   status: 'declined' | 'ended' | 'missed'
-): Promise<void> {
+): Promise<boolean> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified || !callId) return;
+  if (!isFirebaseConfigured || !user?.emailVerified || !callId) return false;
   const safeCallId = sanitizeSafeId(callId);
   try {
-    await updateDoc(doc(db, 'calls', safeCallId), {
-      status,
-      updatedAt: serverTimestamp(),
+    return await runTransaction(db, async (transaction) => {
+      const callRef = doc(db, 'calls', safeCallId);
+      const callSnap = await transaction.get(callRef);
+      if (!callSnap.exists()) return false;
+      const currentStatus = callSnap.data().status;
+      if (status === 'missed' && currentStatus !== 'ringing') return false;
+      if (currentStatus === 'missed' || currentStatus === 'declined' || currentStatus === 'ended') {
+        return false;
+      }
+      transaction.update(callRef, {
+        status,
+        updatedAt: serverTimestamp(),
+      });
+      return true;
     });
   } catch {
     // ignore if call already reached a terminal state
+    return false;
   }
 }
 
