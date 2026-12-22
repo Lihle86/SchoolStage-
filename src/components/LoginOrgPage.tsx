@@ -410,6 +410,9 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
       const reg = await registerCloudAccountWithPhoneAndPassword({
         firstName: trimmedFirst,
         surname: trimmedSurname,
+        username:
+          pubUsername.trim() ||
+          `${trimmedFirst}${trimmedSurname}`.replace(/[^a-zA-Z0-9]/g, '').toLowerCase(),
         phone: normalizedPhone || undefined,
         recoveryEmail: realRecoveryEmail || undefined,
         password: passwordValue,
@@ -833,6 +836,10 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
             educationHistory: Array.isArray(pd.educationHistory)
               ? (pd.educationHistory as EducationEntry[])
               : undefined,
+            avatarKey: String(pd.photoUrl || pd.avatarKey || 'avatar-parent'),
+            photoUrl: typeof pd.photoUrl === 'string' ? pd.photoUrl : undefined,
+            coverPhotoUrl: typeof pd.coverPhotoUrl === 'string' ? pd.coverPhotoUrl : undefined,
+            bio: typeof pd.bio === 'string' ? pd.bio : undefined,
             biometricEnabled: false,
             role: 'Public / Parent / Elder',
           },

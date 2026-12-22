@@ -184,6 +184,7 @@ import {
   buildSharedChatId,
   checkCloudPhoneAvailability,
   clearCloudPrivateThreadForMe,
+  cancelCloudFriendRequest,
   createCloudCallSession,
   createCloudStatus,
   deleteCloudCallSignal,
@@ -238,6 +239,7 @@ import {
   updateCloudMemberPhoneNumber,
   updateCloudPresence,
   updateCloudTypingStatus,
+  uploadCloudProfilePhoto,
 } from './services/firebaseCloud';
 
 const TAB_TO_PATH: Record<MainTab, string> = {
@@ -2960,7 +2962,10 @@ useEffect(() => {
             educationLevel: cloudProfile.educationLevel,
             graduationYear: cloudProfile.graduationYear,
             educationHistory: cloudProfile.educationHistory,
-            avatarKey: cloudProfile.avatarKey,
+            avatarKey: cloudProfile.photoUrl || cloudProfile.avatarKey,
+            photoUrl: cloudProfile.photoUrl,
+            coverPhotoUrl: cloudProfile.coverPhotoUrl,
+            bio: cloudProfile.bio,
             accountKind: cloudProfile.accountKind || 'public',
             role: cloudProfile.role || 'Public / Parent / Elder',
             appLockEnabled: false,
@@ -3012,12 +3017,18 @@ useEffect(() => {
         educationLevel: cloudProfile.educationLevel,
         graduationYear: cloudProfile.graduationYear,
         educationHistory: cloudProfile.educationHistory,
-        avatarKey: cloudProfile.avatarKey || 'avatar-parent',
+        avatarKey: cloudProfile.photoUrl || cloudProfile.avatarKey || 'avatar-parent',
         hasFingerprint: false,
         pinEnabled: true,
         appLockEnabled: false,
       };
-      const localProfile = buildProfileFromRememberedDevice(fallbackDevice);
+      const localProfile: UserProfile = {
+        ...buildProfileFromRememberedDevice(fallbackDevice),
+        avatarKey: cloudProfile.photoUrl || cloudProfile.avatarKey || 'avatar-parent',
+        photoUrl: cloudProfile.photoUrl,
+        coverPhotoUrl: cloudProfile.coverPhotoUrl,
+        bio: cloudProfile.bio,
+      };
       saveRememberedDevice(fallbackDevice);
       saveProfileSnapshot(localProfile);
       setRememberedDevice(fallbackDevice);
@@ -3056,7 +3067,9 @@ useEffect(() => {
           showToast(DUPLICATE_PHONE_SIGNUP_ERROR);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        showToast('Could not save your profile details to Cloud Firestore. Please try again.');
+      });
   }, [
     cloudAuthState.authReady,
     cloudAuthState.firebaseUser,
@@ -3070,6 +3083,10 @@ useEffect(() => {
     currentUser.graduationYear,
     currentEducationSignature,
     currentUser.avatarKey,
+    currentUser.photoUrl,
+    currentUser.coverPhotoUrl,
+    currentUser.bio,
+    currentUser.username,
   ]);
 
   // Live Firestore global users subscription (runs for any authenticated Firebase user)
@@ -4627,7 +4644,9 @@ useEffect(() => {
         payload.user.educationLevel,
         payload.user.graduationYear
       ),
-      avatarKey: 'avatar-parent',
+      avatarKey: payload.user.photoUrl || payload.user.avatarKey || 'avatar-parent',
+      photoUrl: payload.user.photoUrl,
+      coverPhotoUrl: payload.user.coverPhotoUrl,
       isUnder18: false,
       isVerifiedAdult: true,
       biometricEnabled: payload.user.biometricEnabled,
@@ -4641,7 +4660,7 @@ useEffect(() => {
       acceptedContactIds: [],
       blockedUserIds: [],
       inviteCode: `SS-${payload.user.firstName.toUpperCase().slice(0, 5)}`,
-      bio: 'SchoolStage Member · Chats, Calls & 24h Status.',
+      bio: payload.user.bio ?? 'SchoolStage Member · Chats, Calls & 24h Status.',
     };
 
     setDirectoryUsers((prev) => {
@@ -7340,6 +7359,25 @@ useEffect(() => {
     }
   };
 
+  const handleCancelFriendRequest = async (peerUid: string) => {
+    const request = contactRequests.find(
+      (item) =>
+        item.source === 'firestore' &&
+        item.status === 'pending' &&
+        item.toUserId === peerUid &&
+        (item.fromUserId === currentUser.id ||
+          item.fromUserId === cloudAuthState.firebaseUser?.uid)
+    );
+    if (!request) return;
+    const result = await cancelCloudFriendRequest(request.id);
+    if (!result.ok) {
+      showToast(result.error || 'Could not cancel friend request.');
+      return;
+    }
+    setContactRequests((prev) => prev.filter((item) => item.id !== request.id));
+    showToast('Friend request cancelled.');
+  };
+
   const createLocalOrCloudPendingFriendRequest = (targetUser: {
     id: string;
     name: string;
@@ -8865,6 +8903,7 @@ useEffect(() => {
             onCreateGroup={handleCreateGroup}
             onRespondContactRequest={handleRespondContactRequest}
             onSendContactRequest={handleSendContactRequest}
+            onCancelFriendRequest={handleCancelFriendRequest}
             onConnectDiscoveryUser={handleConnectDiscoveryUser}
             onBlockUser={handleBlockUser}
             onUnblockUser={handleUnblockUser}
@@ -8914,9 +8953,18 @@ useEffect(() => {
             languageCode={languageCode}
             t={t}
             onOpenLanguagePicker={() => setLanguagePickerOpen(true)}
-            onUpdateAvatar={(newKey) => {
+            onUpdateAvatar={async (newKey) => {
+              let photoUrl = newKey;
+              if (cloudAuthState.firebaseUser) {
+                try {
+                  photoUrl = await uploadCloudProfilePhoto(newKey, 'profile');
+                } catch (error) {
+                  showToast(error instanceof Error ? error.message : 'Could not save profile photo.');
+                  return;
+                }
+              }
               updateCurrentUser((u) => {
-                const updated = { ...u, avatarKey: newKey };
+                const updated = { ...u, avatarKey: photoUrl, photoUrl };
                 saveProfileSnapshot(updated);
                 return updated;
               });
@@ -8927,10 +8975,26 @@ useEffect(() => {
                     'Content-Type': 'application/json',
                     Authorization: `Bearer ${authSessionToken}`,
                   },
-                  body: JSON.stringify({ avatarKey: newKey }),
+                  body: JSON.stringify({ avatarKey: photoUrl, photoUrl }),
                 }).catch(() => {});
               }
               showToast('Profile picture updated across chats & status!');
+            }}
+            onUpdateCoverPhoto={async (newKey) => {
+              if (!cloudAuthState.firebaseUser) {
+                showToast('Sign in to Cloud Sync to save a cover photo across devices.');
+                return;
+              }
+              try {
+                const coverPhotoUrl = await uploadCloudProfilePhoto(newKey, 'cover');
+                updateCurrentUser((u) => {
+                  const updated = { ...u, coverPhotoUrl };
+                  saveProfileSnapshot(updated);
+                  return updated;
+                });
+              } catch (error) {
+                showToast(error instanceof Error ? error.message : 'Could not save cover photo.');
+              }
             }}
             onUpdateSchoolName={handleUpdateSchoolName}
             onUpdateEducation={handleUpdateEducation}
@@ -9159,9 +9223,18 @@ useEffect(() => {
         languageCode={languageCode}
         t={t}
         onOpenLanguagePicker={() => setLanguagePickerOpen(true)}
-        onUpdateAvatar={(newKey) => {
+        onUpdateAvatar={async (newKey) => {
+          let photoUrl = newKey;
+          if (cloudAuthState.firebaseUser) {
+            try {
+              photoUrl = await uploadCloudProfilePhoto(newKey, 'profile');
+            } catch (error) {
+              showToast(error instanceof Error ? error.message : 'Could not save profile photo.');
+              return;
+            }
+          }
           updateCurrentUser((u) => {
-            const updated = { ...u, avatarKey: newKey };
+            const updated = { ...u, avatarKey: photoUrl, photoUrl };
             saveProfileSnapshot(updated);
             return updated;
           });
@@ -9172,10 +9245,26 @@ useEffect(() => {
                 'Content-Type': 'application/json',
                 Authorization: `Bearer ${authSessionToken}`,
               },
-              body: JSON.stringify({ avatarKey: newKey }),
+              body: JSON.stringify({ avatarKey: photoUrl, photoUrl }),
             }).catch(() => {});
           }
           showToast('Profile picture updated across chats & status!');
+        }}
+        onUpdateCoverPhoto={async (newKey) => {
+          if (!cloudAuthState.firebaseUser) {
+            showToast('Sign in to Cloud Sync to save a cover photo across devices.');
+            return;
+          }
+          try {
+            const coverPhotoUrl = await uploadCloudProfilePhoto(newKey, 'cover');
+            updateCurrentUser((u) => {
+              const updated = { ...u, coverPhotoUrl };
+              saveProfileSnapshot(updated);
+              return updated;
+            });
+          } catch (error) {
+            showToast(error instanceof Error ? error.message : 'Could not save cover photo.');
+          }
         }}
         onUpdateProfileName={handleUpdateProfileName}
         onUpdateSchoolName={handleUpdateSchoolName}

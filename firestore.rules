@@ -171,6 +171,9 @@ service cloud.firestore {
           'educationHistory',
           'schoolsAttended',
           'avatarKey',
+          'photoUrl',
+          'coverPhotoUrl',
+          'bio',
           'role',
           'accountKind',
           'isOnline',
@@ -200,6 +203,9 @@ service cloud.firestore {
         && (!('educationHistory' in data) || isValidEducationHistory(data.educationHistory))
         && (!('schoolsAttended' in data) || isValidSchoolsAttended(data.schoolsAttended))
         && data.avatarKey is string && data.avatarKey.size() >= 1 && data.avatarKey.size() <= 2048
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 2048))
+        && (!('coverPhotoUrl' in data) || (data.coverPhotoUrl is string && data.coverPhotoUrl.size() <= 2048))
+        && (!('bio' in data) || (data.bio is string && data.bio.size() <= 1500))
         && data.role is string && data.role.size() <= 40
         && data.role in ['Public / Parent / Elder', 'Verified Learner']
         && data.accountKind is string && data.accountKind.size() <= 16
@@ -250,7 +256,11 @@ service cloud.firestore {
           'educationHistory',
           'schoolsAttended',
           'avatarKey',
+          'username',
+          'handle',
           'photoUrl',
+          'coverPhotoUrl',
+          'bio',
           'fcmToken',
           'fcmTokens',
           'createdAt',
@@ -308,7 +318,11 @@ service cloud.firestore {
         && (!('educationHistory' in data) || isValidEducationHistory(data.educationHistory))
         && (!('schoolsAttended' in data) || isValidSchoolsAttended(data.schoolsAttended))
         && (!('avatarKey' in data) || (data.avatarKey is string && data.avatarKey.size() <= 2048))
+        && (!('username' in data) || (data.username is string && data.username.size() <= 60))
+        && (!('handle' in data) || (data.handle is string && data.handle.size() <= 80))
         && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 2048))
+        && (!('coverPhotoUrl' in data) || (data.coverPhotoUrl is string && data.coverPhotoUrl.size() <= 2048))
+        && (!('bio' in data) || (data.bio is string && data.bio.size() <= 1500))
         && (!('fcmToken' in data) || (data.fcmToken is string && data.fcmToken.size() >= 20 && data.fcmToken.size() <= 512))
         && (!('fcmTokens' in data) || isValidFcmTokensList(data.fcmTokens))
         && data.createdAt is timestamp
@@ -1378,6 +1392,9 @@ service cloud.firestore {
             'educationHistory',
             'schoolsAttended',
             'avatarKey',
+            'photoUrl',
+            'coverPhotoUrl',
+            'bio',
             'updatedAt'
           ])
         );
@@ -1462,7 +1479,11 @@ service cloud.firestore {
             'educationHistory',
             'schoolsAttended',
             'avatarKey',
+            'username',
+            'handle',
             'photoUrl',
+            'coverPhotoUrl',
+            'bio',
             'updatedAt'
           ])
           ||
@@ -2361,6 +2382,35 @@ service cloud.firestore {
       allow delete: if isVerifiedSignedIn()
         && isValidId(pageId)
         && existing().createdByUid == request.auth.uid;
+
+      match /followers/{followerUid} {
+        allow get, list: if isVerifiedOrPhoneSignedIn()
+          && isValidId(pageId)
+          && isValidId(followerUid);
+
+        allow create: if isVerifiedOrPhoneOwner(followerUid)
+          && isValidId(pageId)
+          && isValidId(followerUid)
+          && incoming().keys().hasAll(['ownerUid', 'pageId', 'displayName', 'handle', 'photoUrl', 'createdAt'])
+          && incoming().keys().hasOnly(['ownerUid', 'pageId', 'displayName', 'handle', 'photoUrl', 'createdAt'])
+          && incoming().ownerUid == request.auth.uid
+          && incoming().pageId == pageId
+          && incoming().displayName is string
+          && incoming().displayName.size() <= 80
+          && incoming().handle is string
+          && incoming().handle.size() <= 80
+          && incoming().photoUrl is string
+          && incoming().photoUrl.size() <= 2048
+          && incoming().createdAt == request.time
+          && existsAfter(/databases/$(database)/documents/users/$(request.auth.uid)/followedPages/$(pageId));
+
+        allow update: if false;
+
+        allow delete: if isVerifiedOrPhoneOwner(followerUid)
+          && isValidId(pageId)
+          && isValidId(followerUid)
+          && !existsAfter(/databases/$(database)/documents/users/$(request.auth.uid)/followedPages/$(pageId));
+      }
     }
 
     // -------------------------------------------------------------------------

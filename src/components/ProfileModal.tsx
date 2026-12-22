@@ -109,7 +109,8 @@ interface ProfileModalProps {
   languageCode: string;
   t: UiStrings;
   onOpenLanguagePicker: () => void;
-  onUpdateAvatar: (newAvatarKey: string) => void;
+  onUpdateAvatar: (newAvatarKey: string) => Promise<void> | void;
+  onUpdateCoverPhoto?: (newCoverPhoto: string) => Promise<void> | void;
   onUpdateProfileName?: (payload: {
     firstName: string;
     surname: string;
@@ -165,6 +166,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   t,
   onOpenLanguagePicker,
   onUpdateAvatar,
+  onUpdateCoverPhoto,
   onUpdateProfileName,
   onUpdateSchoolName,
   onUpdateEducation,
@@ -386,7 +388,19 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') {
-        onUpdateAvatar(reader.result);
+        void onUpdateAvatar(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleCoverPhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !onUpdateCoverPhoto) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        void onUpdateCoverPhoto(reader.result);
       }
     };
     reader.readAsDataURL(file);
@@ -693,6 +707,32 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
 
       {/* Body */}
       <div className={inline ? 'p-4 sm:p-6 space-y-5' : 'p-5 space-y-5 overflow-y-auto'}>
+          <div className="relative h-28 rounded-2xl overflow-hidden bg-gradient-to-r from-[#0E1F3D] to-[#27527d]">
+            {currentUser.coverPhotoUrl && (
+              <img
+                src={currentUser.coverPhotoUrl}
+                alt="Profile cover"
+                className="absolute inset-0 w-full h-full object-cover"
+              />
+            )}
+            {onUpdateCoverPhoto && (
+              <label
+                htmlFor="profile-cover-upload"
+                className="absolute bottom-2 right-2 min-h-[36px] px-3 rounded-xl bg-white/90 text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Camera className="w-3.5 h-3.5" />
+                <span>{currentUser.coverPhotoUrl ? 'Change cover' : 'Add cover photo'}</span>
+                <input
+                  id="profile-cover-upload"
+                  type="file"
+                  accept="image/*"
+                  onChange={handleCoverPhotoUpload}
+                  className="hidden"
+                />
+              </label>
+            )}
+          </div>
+
           {/* Identity & Upload Picture */}
           <div className="flex items-center gap-4">
             <div className="relative">

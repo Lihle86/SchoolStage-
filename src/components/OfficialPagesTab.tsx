@@ -972,7 +972,7 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
     setFollowingPageId(page.id);
     try {
       if (page.source === 'cloud') {
-        await toggleCloudFollowOfficialPage(page, isCurrentlyFollowed);
+        await toggleCloudFollowOfficialPage(page, !isCurrentlyFollowed);
         onToast(
           isCurrentlyFollowed
             ? `Unfollowed ${page.name}.`
@@ -1032,7 +1032,7 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
         if (matchingCloud) {
           void toggleCloudFollowOfficialPage(
             matchingCloud,
-            cloudFollowedPageIds.includes(matchingCloud.id)
+            isNowFollowed
           ).catch(() => {});
         }
       }
