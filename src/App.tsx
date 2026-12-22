@@ -1,6 +1,4 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { initAutoCloudSyncListener } from "./services/firebaseCloud";
-
 import {
   Bell,
   BellRing,
@@ -200,6 +198,7 @@ import {
   fetchCloudPublicProfileByUid,
   isSharedCloudChatId,
   initAutoCloudSyncListener,
+  initCloudFriendsSyncListener,
   markCloudMessagesDelivered,
   markCloudMessagesRead,
   markCloudThreadLatestDelivered,
@@ -592,12 +591,34 @@ export default function App() {
   const lastNotifiedCloudMsgByThreadRef = useRef<Record<string, string>>({});
   const initialCloudThreadSyncDoneRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-  const unsubscribe = initAutoCloudSyncListener(() => {
-    const raw = localStorage.getItem("schoolstage_user");
-    return raw ? JSON.parse(raw) : undefined;
-  });
-  return () => unsubscribe();
-}, []);
+    const unsubscribe = initAutoCloudSyncListener(() => {
+      try {
+        const raw = localStorage.getItem('schoolstage_user');
+        if (raw) {
+          const parsed = JSON.parse(raw) as {
+            id?: string;
+            name?: string;
+            handle?: string;
+            role?: string;
+          };
+          if (parsed && typeof parsed === 'object') return parsed;
+        }
+      } catch {
+        // ignore corrupt localStorage entry
+      }
+      const activeId = currentUserIdRef.current;
+      if (!activeId) return undefined;
+      const activeProfile = directoryUsersRef.current.find((u) => u.id === activeId);
+      if (!activeProfile) return undefined;
+      return {
+        id: activeProfile.id,
+        name: activeProfile.fullName || activeProfile.name,
+        handle: activeProfile.username || '',
+        role: activeProfile.role,
+      };
+    });
+    return () => unsubscribe();
+  }, []);
 
   const recentNotifiedKeysRef = useRef<Map<string, number>>(new Map());
   const shouldProcessAlertKey = useCallback((key: string, ttlMs = 4500) => {
@@ -1102,15 +1123,20 @@ useEffect(() => {
 
   setPageNotifications((prev) => {
     const existingIds = new Set(prev.map((n) => n.id));
-    const additions = incomingPending
+    const additions: OfficialPageNotification[] = incomingPending
       .filter((r) => !existingIds.has(`freq_${r.id}`))
       .map((r) => ({
         id: `freq_${r.id}`,
+        pageId: 'friend-requests',
+        postId: r.id,
+        organizationCode: '',
+        organizationName: r.senderName || 'SchoolStage Member',
+        organizationType: 'School',
         title: 'New Friend Request',
-        message: `${r.name || 'Someone'} sent you a friend request`,
+        previewText: `${r.senderName || 'Someone'} sent you a friend request`,
+        mediaType: 'none',
         createdAt: r.createdAt || new Date().toISOString(),
         read: false,
-        type: 'friend_request',
       }));
     return additions.length > 0 ? [...additions, ...prev] : prev;
   });
@@ -3270,7 +3296,7 @@ useEffect(() => {
       }
     });
 
-    const unsubAutoCloudFriends = initAutoCloudSyncListener(myFbUid, {
+    const unsubAutoCloudFriends = initCloudFriendsSyncListener(myFbUid, {
       onFriendsLoaded: (cloudList) => {
         const activeLocalId = currentUser.id;
         if (!activeLocalId) return;
@@ -4878,6 +4904,7 @@ useEffect(() => {
     setChatResetSignal((n) => n + 1);
     setCurrentUserId('');
     setDirectoryUsers([]);
+    setSavedFriends([]);
     setSuggestedFriends([]);
     setMatchedPhoneContacts([]);
     setMissedCalls([]);
@@ -7164,6 +7191,7 @@ useEffect(() => {
             return {
               ...u,
               acceptedContactIds: Array.from(new Set([...u.acceptedContactIds, req.fromUserId])),
+              friends: Array.from(new Set([...(u.friends || []), req.fromUserId])),
             };
           });
           if (exists) return updated;
@@ -7198,12 +7226,22 @@ useEffect(() => {
               ? prev.map((u) => (u.id === peerProfile.firebaseUid ? mapped : u))
               : [mapped, ...prev];
           });
+          recordSavedFriend({
+            id: peerProfile.firebaseUid,
+            friendId: peerProfile.firebaseUid,
+            name: peerProfile.fullName || peerProfile.name,
+            handle: peerProfile.username || '',
+            school: peerProfile.schoolName || '',
+            avatar: peerProfile.photoUrl || peerProfile.avatarKey || 'avatar-parent',
+            lastTimestamp: Date.now(),
+          });
         });
         if (cloudConnected) {
           syncCloudContactEdge(req.fromUserId, 'accepted').catch(() => {});
         }
         recordSavedFriend({
           id: req.fromUserId,
+          friendId: req.fromUserId,
           name: req.senderName || 'SchoolStage Friend',
           school: req.senderSchool || '',
           lastTimestamp: Date.now(),

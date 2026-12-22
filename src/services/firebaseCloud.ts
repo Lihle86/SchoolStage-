@@ -10,91 +10,8 @@ import {
   signInWithPopup,
   signOut,
   User,
-} from 'firebase/auth';import { getFirestore, doc, setDoc, serverTimestamp } from "firebase/firestore";
-import { getMessaging, getToken, isSupported } from "firebase/messaging";
-
-const VAPID_KEY = "PASTE_YOUR_COPIED_KEY_HERE";
-
-export async function autoConnectUserCloudSync(localProfile?: {
-  id?: string;
-  name?: string;
-  handle?: string;
-  role?: string;
-}) {
-  const auth = getAuth();
-  const db = getFirestore();
-
-  let firebaseUser: User | null = auth.currentUser;
-  if (!firebaseUser) {
-    const credential = await signInAnonymously(auth);
-    firebaseUser = credential.user;
-  }
-
-  const uid = firebaseUser.uid;
-
-  const userRef = doc(db, "users", uid);
-  await setDoc(
-    userRef,
-    {
-      uid,
-      ...(localProfile?.name ? { name: localProfile.name } : {}),
-      ...(localProfile?.handle ? { handle: localProfile.handle } : {}),
-      ...(localProfile?.role ? { role: localProfile.role } : {}),
-      online: true,
-      cloudSyncConnected: true,
-      lastSeen: serverTimestamp(),
-    },
-    { merge: true }
-  );
-
-  try {
-    const supported = await isSupported();
-    if (supported && "Notification" in window && "serviceWorker" in navigator) {
-      let permission = Notification.permission;
-      if (permission === "default") {
-        permission = await Notification.requestPermission();
-      }
-
-      if (permission === "granted") {
-        const registration = await navigator.serviceWorker.ready;
-        const messaging = getMessaging();
-        const fcmToken = await getToken(messaging, {
-          vapidKey: VAPID_KEY,
-          serviceWorkerRegistration: registration,
-        });
-
-        if (fcmToken) {
-          await setDoc(
-            userRef,
-            {
-              fcmToken,
-              pushEnabled: true,
-              updatedAt: serverTimestamp(),
-            },
-            { merge: true }
-          );
-        }
-      }
-    }
-  } catch (err) {
-    console.warn("Push token sync skipped or blocked by browser:", err);
-  }
-
-  return uid;
-}
-
-export function initAutoCloudSyncListener(getLocalProfile?: () => any) {
-  const auth = getAuth();
-  return onAuthStateChanged(auth, async (user) => {
-    const savedProfile = getLocalProfile ? getLocalProfile() : undefined;
-    if (!user) {
-      await autoConnectUserCloudSync(savedProfile);
-    } else if (savedProfile) {
-      await autoConnectUserCloudSync(savedProfile);
-    }
-  });
-}
-
+} from 'firebase/auth';
+import { getMessaging, getToken, isSupported } from 'firebase/messaging';
 import {
   addDoc,
   arrayUnion,
@@ -123,6 +40,7 @@ import {
   auth,
   db,
   ensureAnonymousFirebaseAuth,
+  firebaseWebPushVapidKey,
   googleProvider,
   handleFirestoreError,
   isFirebaseConfigured,
@@ -134,6 +52,92 @@ import {
   type SavedFriendRecord,
   sortSavedFriendsNewestFirst,
 } from '../utils/savedFriends';
+
+export async function autoConnectUserCloudSync(localProfile?: {
+  id?: string;
+  name?: string;
+  handle?: string;
+  role?: string;
+}) {
+  if (!isFirebaseConfigured) return null;
+
+  let firebaseUser: User | null = auth.currentUser;
+  if (!firebaseUser) {
+    const anonRes = await ensureAnonymousFirebaseAuth();
+    firebaseUser = anonRes.user;
+    if (!firebaseUser) return null;
+  }
+
+  const uid = firebaseUser.uid;
+
+  try {
+    const userRef = doc(db, 'users', uid);
+    const snap = await getDoc(userRef);
+    if (snap.exists()) {
+      await updateDoc(userRef, {
+        ...(localProfile?.name ? { name: localProfile.name } : {}),
+        ...(localProfile?.handle ? { handle: localProfile.handle } : {}),
+        ...(localProfile?.role ? { role: localProfile.role } : {}),
+        online: true,
+        cloudSyncConnected: true,
+        lastSeen: serverTimestamp(),
+      });
+    }
+  } catch {
+    // Skip profile auto-update when doc is missing or rules require verified fields
+  }
+
+  try {
+    const supported = await isSupported();
+    if (
+      supported &&
+      firebaseWebPushVapidKey &&
+      'Notification' in window &&
+      'serviceWorker' in navigator
+    ) {
+      const permission = Notification.permission;
+      if (permission === 'granted') {
+        const registration = await navigator.serviceWorker.ready;
+        const messaging = getMessaging();
+        const fcmToken = await getToken(messaging, {
+          vapidKey: firebaseWebPushVapidKey,
+          serviceWorkerRegistration: registration,
+        });
+
+        if (fcmToken) {
+          await setDoc(
+            doc(db, 'users', uid),
+            {
+              fcmToken,
+              pushEnabled: true,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Push token sync skipped or blocked by browser:', err);
+  }
+
+  return uid;
+}
+
+export function initAutoCloudSyncListener(
+  getLocalProfile?: () =>
+    | { id?: string; name?: string; handle?: string; role?: string }
+    | undefined
+) {
+  if (!isFirebaseConfigured) return () => {};
+  return onAuthStateChanged(auth, async (user) => {
+    if (!user) return;
+    const savedProfile = getLocalProfile ? getLocalProfile() : undefined;
+    if (savedProfile) {
+      await autoConnectUserCloudSync(savedProfile);
+    }
+  });
+}
 import type {
   CallType,
   ChatMessage,
@@ -6418,7 +6422,7 @@ export function subscribeCloudSavedFriends(
  * and users/{currentUserId} (friends array) so saved friends auto-restore on
  * login, session restore, or any new device.
  */
-export function initAutoCloudSyncListener(
+export function initCloudFriendsSyncListener(
   currentUserId: string,
   callbacks: {
     onFriendsLoaded: (cloudFriends: SavedFriendRecord[]) => void;
