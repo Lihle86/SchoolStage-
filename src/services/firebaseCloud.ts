@@ -30,12 +30,15 @@ import {
   serverTimestamp,
   setDoc,
   Timestamp,
+  type DocumentData,
+  type QuerySnapshot,
   Unsubscribe,
   updateDoc,
   where,
   writeBatch,
 } from 'firebase/firestore';
 import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
+import { findOrganizationByCode } from '../config/organizations';
 import {
   auth,
   db,
@@ -149,6 +152,7 @@ import type {
   MessageDeliveryStatus,
   OfficialPage,
   OfficialPageCategory,
+  OfficialPageKind,
   OfficialPagePost,
   OpportunityPostTag,
   OrganizationType,
@@ -1764,6 +1768,14 @@ export async function syncMemberProfileToCloud(
       avatarKey,
       role: cloudRole,
       accountKind,
+      ...(accountKind === 'org'
+        ? {
+            organizationCode: clampStr(profile.organizationCode || '', 40).toUpperCase(),
+            organizationType: profile.organizationType || '',
+            organizationName: clampStr(profile.organizationName || '', 120),
+            verifiedDomain: (firebaseUser.email?.split('@')[1] || '').toLowerCase(),
+          }
+        : {}),
       isOnline: Boolean(profile.isOnline),
       lastSeen,
       hideOnlineStatus: Boolean(profile.hideOnlineStatus),
@@ -1790,6 +1802,14 @@ export async function syncMemberProfileToCloud(
       educationHistory,
       schoolsAttended,
       avatarKey,
+      ...(accountKind === 'org'
+        ? {
+            organizationCode: clampStr(profile.organizationCode || '', 40).toUpperCase(),
+            organizationType: profile.organizationType || '',
+            organizationName: clampStr(profile.organizationName || '', 120),
+            verifiedDomain: (firebaseUser.email?.split('@')[1] || '').toLowerCase(),
+          }
+        : {}),
       updatedAt: serverTimestamp(),
     });
   }
@@ -4267,9 +4287,23 @@ function normalizeSchoolInstitutionCategory(
   return pageType === 'university_department' ? 'University' : 'High School';
 }
 
+function normalizeOfficialPageKind(raw: unknown, legacyType?: unknown): OfficialPageKind {
+  if (raw === 'Company' || raw === 'Department' || raw === 'School') return raw;
+  if (legacyType === 'company') return 'Company';
+  if (legacyType === 'university_department') return 'Department';
+  return 'School';
+}
+
 function pageTypeToOrgType(pageType: OfficialPageCategory): OrganizationType {
   if (pageType === 'university_department') return 'University / College';
+  if (pageType === 'company') return 'Company';
   return 'School';
+}
+
+function pageKindToPageType(pageKind: OfficialPageKind): OfficialPageCategory {
+  if (pageKind === 'Company') return 'company';
+  if (pageKind === 'Department') return 'university_department';
+  return 'school';
 }
 
 function formatCloudPostTime(ts?: Timestamp | null): { label: string; iso: string } {
@@ -4295,11 +4329,10 @@ export function subscribeCloudOfficialPages(
     q,
     (snapshot) => {
       const list: OfficialPage[] = snapshot.docs
-        .filter((d) => d.data().pageType !== 'company')
         .map((d) => {
           const data = d.data();
-          const pageType: OfficialPageCategory =
-            data.pageType === 'university_department' ? 'university_department' : 'school';
+          const category = normalizeOfficialPageKind(data.category, data.pageType);
+          const pageType = pageKindToPageType(category);
           const location = String(data.location || 'South Africa');
           const provinceCity = data.provinceCity ? String(data.provinceCity) : location;
           const country = data.country ? String(data.country) : 'South Africa';
@@ -4309,18 +4342,24 @@ export function subscribeCloudOfficialPages(
           );
           return {
             id: d.id,
-            organizationCode: d.id.toUpperCase().slice(0, 14),
-            name: String(data.name || 'Official School Page'),
+            organizationCode: String(data.organizationCode || d.id.toUpperCase().slice(0, 14)),
+            name: String(data.officialName || data.name || 'Official Page'),
+            officialName: String(data.officialName || data.name || 'Official Page'),
             type: pageTypeToOrgType(pageType),
             pageType,
+            category,
             institutionCategory,
             country,
             provinceCity,
             institutionName: data.institutionName ? String(data.institutionName) : undefined,
             departmentName: data.departmentName ? String(data.departmentName) : undefined,
             location,
-            registrationId: 'CLOUD-VERIFIED',
-            allowedDomains: [],
+            registrationId: String(data.registrationOrEmisNumber || 'CLOUD-VERIFIED'),
+            registrationOrEmisNumber: String(data.registrationOrEmisNumber || ''),
+            verifiedDomain: String(data.verifiedDomain || ''),
+            logoUrl: data.logoUrl ? String(data.logoUrl) : undefined,
+            coverUrl: data.coverUrl ? String(data.coverUrl) : undefined,
+            allowedDomains: data.verifiedDomain ? [String(data.verifiedDomain)] : [],
             tagline: String(data.tagline || 'Official SchoolStage Page'),
             description: String(data.description || ''),
             followersCount: Number(data.followersCount) || 0,
@@ -4363,76 +4402,173 @@ export function subscribeCloudOfficialPagePosts(
 ): Unsubscribe {
   const user = auth.currentUser;
   if (!isFirebaseConfigured || !user) return () => {};
-  const path = 'officialPagePosts';
-  const q = query(
-    collection(db, path),
+  const mapDoc = (d: { id: string; data: () => Record<string, unknown> }): OfficialPagePost => {
+    const data = d.data();
+    const pageType: OfficialPageCategory =
+      data.category === 'Company' || data.pageType === 'company'
+        ? 'company'
+        : data.category === 'Department' || data.pageType === 'university_department'
+        ? 'university_department'
+        : 'school';
+    const formatted = formatCloudPostTime(data.createdAt as Timestamp | null);
+    return {
+      id: d.id,
+      pageId: String(data.pageId || ''),
+      organizationCode: String(data.pageId || '').toUpperCase().slice(0, 14),
+      organizationName: String(data.pageName || 'Official Page'),
+      organizationType: pageTypeToOrgType(pageType),
+      pageType,
+      departmentName: data.departmentName ? String(data.departmentName) : undefined,
+      categoryTag: data.categoryTag as OpportunityPostTag | undefined,
+      title: data.title ? String(data.title) : undefined,
+      authorName: String(data.authorName || 'Official Admin'),
+      authorEmail: '',
+      text: String(data.body || ''),
+      eventDateTime: data.eventDateTime ? String(data.eventDateTime) : undefined,
+      location: data.location ? String(data.location) : undefined,
+      targetDepartment: data.targetDepartment ? String(data.targetDepartment) : undefined,
+      applicationUrl: data.applicationUrl ? String(data.applicationUrl) : undefined,
+      mediaType:
+        data.mediaType === 'image' || data.mediaType === 'video' ? data.mediaType : 'none',
+      mediaUrl: data.mediaUrl ? String(data.mediaUrl) : undefined,
+      verifiedLocation:
+        data.verifiedLocation &&
+        typeof data.verifiedLocation === 'object' &&
+        typeof (data.verifiedLocation as Record<string, unknown>).latitude === 'number' &&
+        typeof (data.verifiedLocation as Record<string, unknown>).longitude === 'number' &&
+        typeof (data.verifiedLocation as Record<string, unknown>).timestamp === 'string'
+          ? {
+              latitude: (data.verifiedLocation as { latitude: number }).latitude,
+              longitude: (data.verifiedLocation as { longitude: number }).longitude,
+              timestamp: (data.verifiedLocation as { timestamp: string }).timestamp,
+            }
+          : undefined,
+      verificationStatus:
+        data.verificationStatus === 'verified' || data.verificationStatus === 'unverified'
+          ? data.verificationStatus
+          : undefined,
+      likesCount: Number(data.likesCount) || 0,
+      likedByCurrentUser: false,
+      replies: [],
+      createdAt: formatted.label,
+      createdAtIso: formatted.iso,
+      source: 'cloud',
+    };
+  };
+  const nestedPath = 'officialPages/{pageId}/posts';
+  const legacyPath = 'officialPagePosts';
+  const legacyQuery = query(
+    collection(db, legacyPath),
     where('visibility', '==', 'public'),
     limit(60)
   );
+  let legacyPosts: OfficialPagePost[] = [];
+  const nestedPostsByPage = new Map<string, OfficialPagePost[]>();
+  const nestedUnsubs = new Map<string, Unsubscribe>();
+  const pendingInitialPageIds = new Set<string>();
+  let pagesReady = false;
+  let legacyReady = false;
   let initialized = false;
-  return onSnapshot(
-    q,
-    (snapshot) => {
-      const mapDoc = (d: { id: string; data: () => Record<string, unknown> }): OfficialPagePost => {
-        const data = d.data();
-        const pageType: OfficialPageCategory =
-          data.pageType === 'university_department' ? 'university_department' : 'school';
-        const formatted = formatCloudPostTime(data.createdAt as Timestamp | null);
-        return {
-          id: d.id,
-          pageId: String(data.pageId || ''),
-          organizationCode: String(data.pageId || '').toUpperCase().slice(0, 14),
-          organizationName: String(data.pageName || 'Official School Page'),
-          organizationType: pageTypeToOrgType(pageType),
-          pageType,
-          departmentName: data.departmentName ? String(data.departmentName) : undefined,
-          categoryTag: data.categoryTag as OpportunityPostTag | undefined,
-          title: data.title ? String(data.title) : undefined,
-          authorName: String(data.authorName || 'Official Admin'),
-          authorEmail: '',
-          text: String(data.body || ''),
-          eventDateTime: data.eventDateTime ? String(data.eventDateTime) : undefined,
-          location: data.location ? String(data.location) : undefined,
-          targetDepartment: data.targetDepartment ? String(data.targetDepartment) : undefined,
-          applicationUrl: data.applicationUrl ? String(data.applicationUrl) : undefined,
-          mediaType:
-            data.mediaType === 'image' || data.mediaType === 'video' ? data.mediaType : 'none',
-          mediaUrl: data.mediaUrl ? String(data.mediaUrl) : undefined,
-          likesCount: Number(data.likesCount) || 0,
-          likedByCurrentUser: false,
-          replies: [],
-          createdAt: formatted.label,
-          createdAtIso: formatted.iso,
-          source: 'cloud',
-        };
-      };
-
-      const posts = snapshot.docs
-        .filter((d) => d.data().pageType !== 'company')
-        .map(mapDoc)
-        .sort((a, b) => (b.createdAtIso || '').localeCompare(a.createdAtIso || ''));
-      onPosts(posts);
-
-      if (initialized && onNewPostAdded) {
-        snapshot.docChanges().forEach((change) => {
-          if (change.type !== 'added') return;
-          const data = change.doc.data();
-          if (data.pageType === 'company') return;
-          if (String(data.authorUid || '') === user.uid) return;
-          onNewPostAdded(mapDoc(change.doc));
-        });
-      }
-      initialized = true;
-    },
-    (error) => {
-      handleFirestoreError(error, OperationType.LIST, path);
+  const seenPostKeys = new Set<string>();
+  const emitPosts = () => {
+    const merged = new Map<string, OfficialPagePost>();
+    for (const post of [...legacyPosts, ...Array.from(nestedPostsByPage.values()).flat()]) {
+      merged.set(`${post.pageId}:${post.id}`, post);
     }
+    onPosts(
+      Array.from(merged.values()).sort((a, b) =>
+        (b.createdAtIso || '').localeCompare(a.createdAtIso || '')
+      )
+    );
+  };
+  const readyForNotifications = () => {
+    if (pagesReady && legacyReady && pendingInitialPageIds.size === 0) {
+      initialized = true;
+    }
+  };
+  const handlePostChanges = (
+    snapshot: QuerySnapshot<DocumentData>,
+    initialSnapshot: boolean
+  ) => {
+    if (initialized && !initialSnapshot && onNewPostAdded) {
+      snapshot.docChanges().forEach((change) => {
+        if (change.type !== 'added') return;
+        const post = mapDoc(change.doc);
+        const key = `${post.pageId}:${post.id}`;
+        if (seenPostKeys.has(key)) return;
+        seenPostKeys.add(key);
+        if (String(change.doc.data().authorUid || '') !== user.uid) onNewPostAdded(post);
+      });
+    } else {
+      snapshot.docs.forEach((d) => {
+        const post = mapDoc(d);
+        seenPostKeys.add(`${post.pageId}:${post.id}`);
+      });
+    }
+  };
+  const unsubscribePageDirectory = onSnapshot(
+    query(collection(db, 'officialPages'), where('visibility', '==', 'public'), limit(60)),
+    (snapshot) => {
+      const pageIds = new Set(snapshot.docs.map((page) => page.id));
+      for (const [pageId, unsubscribe] of nestedUnsubs) {
+        if (pageIds.has(pageId)) continue;
+        unsubscribe();
+        nestedUnsubs.delete(pageId);
+        nestedPostsByPage.delete(pageId);
+        pendingInitialPageIds.delete(pageId);
+      }
+      for (const pageId of pageIds) {
+        if (nestedUnsubs.has(pageId)) continue;
+        pendingInitialPageIds.add(pageId);
+        const postsPath = `officialPages/${pageId}/posts`;
+        const unsubscribe = onSnapshot(
+          query(
+            collection(db, 'officialPages', pageId, 'posts'),
+            where('visibility', '==', 'public'),
+            limit(60)
+          ),
+          (postsSnapshot) => {
+            const initialSnapshot = pendingInitialPageIds.delete(pageId);
+            nestedPostsByPage.set(pageId, postsSnapshot.docs.map(mapDoc));
+            handlePostChanges(postsSnapshot, initialSnapshot);
+            emitPosts();
+            readyForNotifications();
+          },
+          (error) => handleFirestoreError(error, OperationType.LIST, postsPath)
+        );
+        nestedUnsubs.set(pageId, unsubscribe);
+      }
+      pagesReady = true;
+      emitPosts();
+      readyForNotifications();
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, 'officialPages')
   );
+  const unsubscribeLegacy = onSnapshot(
+    legacyQuery,
+    (snapshot) => {
+      const initialSnapshot = !legacyReady;
+      legacyReady = true;
+      legacyPosts = snapshot.docs.map(mapDoc);
+      handlePostChanges(snapshot, initialSnapshot);
+      emitPosts();
+      readyForNotifications();
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, legacyPath)
+  );
+  return () => {
+    unsubscribePageDirectory();
+    unsubscribeLegacy();
+    nestedUnsubs.forEach((unsubscribe) => unsubscribe());
+  };
 }
 
 export async function createCloudOfficialPage(input: {
   name: string;
-  pageType: OfficialPageCategory;
+  category: OfficialPageKind;
+  organizationCode: string;
+  registrationOrEmisNumber: string;
+  verifiedDomain: string;
   institutionCategory?: SchoolInstitutionCategory;
   country?: string;
   provinceCity?: string;
@@ -4441,13 +4577,57 @@ export async function createCloudOfficialPage(input: {
   location?: string;
   tagline?: string;
   description?: string;
+  logoUrl?: string;
+  coverUrl?: string;
 }): Promise<string | null> {
   const user = auth.currentUser;
   if (!isFirebaseConfigured || !user?.emailVerified) return null;
   const uid = sanitizeSafeId(user.uid);
   const path = 'officialPages';
-  const safePageType: OfficialPageCategory =
-    input.pageType === 'university_department' ? 'university_department' : 'school';
+  const publicProfile = await getDoc(doc(db, 'public_profiles', uid));
+  if (!publicProfile.exists()) return null;
+  const profileData = publicProfile.data();
+  const expectedType =
+    input.category === 'School'
+      ? 'School'
+      : input.category === 'Company'
+      ? 'Company'
+      : 'University / College';
+  if (
+    profileData.accountKind !== 'org' ||
+    profileData.organizationType !== expectedType ||
+    profileData.organizationCode !== clampStr(input.organizationCode, 40).toUpperCase() ||
+    (input.category !== 'Department' &&
+      profileData.organizationName !== clampStr(input.name, 120)) ||
+    (input.category === 'Department' &&
+      profileData.organizationName !== clampStr(input.institutionName || '', 120))
+  ) {
+    return null;
+  }
+  const verifiedDomain = clampStr(input.verifiedDomain, 255).toLowerCase();
+  const authenticatedDomain = (user.email?.split('@')[1] || '').trim().toLowerCase();
+  const registrationOrEmisNumber = clampStr(input.registrationOrEmisNumber, 120);
+  const organizationCode = clampStr(input.organizationCode, 40).toUpperCase();
+  const registeredOrganization = findOrganizationByCode(organizationCode);
+  if (
+    !verifiedDomain ||
+    verifiedDomain !== authenticatedDomain ||
+    profileData.verifiedDomain !== verifiedDomain ||
+    !registrationOrEmisNumber ||
+    !organizationCode
+  ) {
+    return null;
+  }
+  if (
+    registeredOrganization &&
+    (registeredOrganization.type !== expectedType ||
+      registeredOrganization.registrationId !== registrationOrEmisNumber ||
+      !registeredOrganization.allowedDomains.includes(verifiedDomain))
+  ) {
+    return null;
+  }
+  const safeCategory = input.category;
+  const safePageType = pageKindToPageType(safeCategory);
   const institutionCategory = normalizeSchoolInstitutionCategory(
     input.institutionCategory,
     safePageType
@@ -4455,16 +4635,27 @@ export async function createCloudOfficialPage(input: {
   const country = clampStr(input.country || 'South Africa', 80) || 'South Africa';
   const provinceCity =
     clampStr(input.provinceCity || input.location || 'South Africa', 120) || 'South Africa';
-  const schoolName = clampStr(input.name, 120) || 'SchoolStage School';
+  const officialName = clampStr(input.name, 120);
+  if (!officialName) return null;
+  if (registeredOrganization && safeCategory === 'School' && officialName !== registeredOrganization.name) {
+    return null;
+  }
 
   try {
     const docRef = await addDoc(collection(db, path), {
-      name: schoolName,
+      name: officialName,
+      officialName,
+      category: safeCategory,
+      organizationCode,
+      registrationOrEmisNumber,
+      verifiedDomain,
+      logoUrl: clampStr(input.logoUrl || '', 2048),
+      coverUrl: clampStr(input.coverUrl || '', 2048),
       pageType: safePageType,
       institutionCategory,
       country,
       provinceCity,
-      institutionName: clampStr(input.institutionName || schoolName, 120),
+      institutionName: clampStr(input.institutionName || officialName, 120),
       departmentName: clampStr(input.departmentName || '', 120),
       location: clampStr(input.location || provinceCity, 120),
       tagline: clampStr(input.tagline || 'Official Updates & Opportunities', 200),
@@ -4477,18 +4668,20 @@ export async function createCloudOfficialPage(input: {
       updatedAt: serverTimestamp(),
     });
 
-    await setDoc(doc(db, 'schools', docRef.id), {
-      name: schoolName,
-      institutionCategory,
-      country,
-      provinceCity,
-      verified: true,
-      coordinatorUids: [uid],
-      createdByUid: uid,
-      visibility: 'public',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    if (safeCategory === 'School') {
+      await setDoc(doc(db, 'schools', docRef.id), {
+        name: officialName,
+        institutionCategory,
+        country,
+        provinceCity,
+        verified: true,
+        coordinatorUids: [uid],
+        createdByUid: uid,
+        visibility: 'public',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
 
     return docRef.id;
   } catch (error) {
@@ -4549,18 +4742,43 @@ export async function publishCloudOfficialPagePost(input: {
   applicationUrl?: string;
   mediaType?: 'none' | 'image' | 'video';
   mediaUrl?: string;
+  mediaCaption?: string;
   authorName: string;
+  verifiedLocation?: { latitude: number; longitude: number; timestamp: string };
 }): Promise<string | null> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified) return null;
+  if (!isFirebaseConfigured || !user) return null;
   const uid = sanitizeSafeId(user.uid);
   const safePageId = sanitizeSafeId(input.page.id);
-  const path = 'officialPagePosts';
+  const path = `officialPages/${safePageId}/posts`;
   try {
+    const pageSnap = await getDoc(doc(db, 'officialPages', safePageId));
+    if (!pageSnap.exists()) return null;
+    const pageData = pageSnap.data();
+    const category = normalizeOfficialPageKind(pageData.category, pageData.pageType);
+    if (pageData.createdByUid !== uid || pageData.verified !== true) return null;
+    const verifiedLocation = input.verifiedLocation;
+    if (category !== 'School') {
+      const matchText = `${input.title} ${input.body} ${input.mediaCaption || ''}`.toLowerCase();
+      const identity = [
+        pageData.registrationOrEmisNumber,
+        pageData.verifiedDomain,
+      ]
+        .map((value) => (typeof value === 'string' ? value.trim().toLowerCase() : ''))
+        .filter((value) => value.length >= 4);
+      if (
+        !user.emailVerified ||
+        !verifiedLocation ||
+        !identity.some((value) => matchText.includes(value))
+      ) {
+        return null;
+      }
+    }
     const docRef = await addDoc(collection(db, path), {
       pageId: safePageId,
-      pageName: clampStr(input.page.name, 120) || 'Official Page',
-      pageType: input.page.pageType || 'school',
+      pageName: clampStr(String(pageData.officialName || pageData.name || input.page.name), 120) || 'Official Page',
+      category,
+      pageType: pageKindToPageType(category),
       departmentName: clampStr(input.page.departmentName || input.targetDepartment || '', 120),
       categoryTag: input.categoryTag,
       title: clampStr(input.title, 160) || 'Official Announcement',
@@ -4571,6 +4789,8 @@ export async function publishCloudOfficialPagePost(input: {
       applicationUrl: clampStr(input.applicationUrl || '', 500),
       mediaUrl: clampStr(input.mediaUrl || '', 2048),
       mediaType: input.mediaType === 'image' || input.mediaType === 'video' ? input.mediaType : 'none',
+      mediaCaption: clampStr(input.mediaCaption || '', 255),
+      ...(verifiedLocation ? { verifiedLocation, verificationStatus: 'verified' } : {}),
       authorUid: uid,
       authorName: clampStr(input.authorName || user.displayName || 'Official Admin', 80),
       likesCount: 0,
@@ -4585,15 +4805,22 @@ export async function publishCloudOfficialPagePost(input: {
 }
 
 export async function toggleCloudLikeOfficialPagePost(
+  pageId: string,
   postId: string,
   nextLikesCount: number
 ): Promise<void> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified || !postId) return;
+  if (!isFirebaseConfigured || !user || !postId || !pageId) return;
   const safeId = sanitizeSafeId(postId);
-  const path = `officialPagePosts/${safeId}`;
+  const safePageId = sanitizeSafeId(pageId);
+  const path = `officialPages/${safePageId}/posts/${safeId}`;
   try {
-    await updateDoc(doc(db, 'officialPagePosts', safeId), {
+    const nestedRef = doc(db, 'officialPages', safePageId, 'posts', safeId);
+    const nestedSnap = await getDoc(nestedRef);
+    const postRef = nestedSnap.exists()
+      ? nestedRef
+      : doc(db, 'officialPagePosts', safeId);
+    await updateDoc(postRef, {
       likesCount: Math.max(0, Math.trunc(nextLikesCount)),
       updatedAt: serverTimestamp(),
     });

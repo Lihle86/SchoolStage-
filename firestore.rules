@@ -29,6 +29,29 @@ service cloud.firestore {
       return isSignedIn();
     }
 
+    function isVerifiedInstitutionalPageCreator(data) {
+      return isVerifiedSignedIn()
+        && exists(/databases/$(database)/documents/public_profiles/$(request.auth.uid))
+        && get(/databases/$(database)/documents/public_profiles/$(request.auth.uid)).data.accountKind == 'org'
+        && get(/databases/$(database)/documents/public_profiles/$(request.auth.uid)).data.organizationCode == data.organizationCode
+        && get(/databases/$(database)/documents/public_profiles/$(request.auth.uid)).data.verifiedDomain == data.verifiedDomain
+        && (
+          (data.category == 'School'
+            && get(/databases/$(database)/documents/public_profiles/$(request.auth.uid)).data.organizationType == 'School'
+            && data.officialName == get(/databases/$(database)/documents/public_profiles/$(request.auth.uid)).data.organizationName)
+          || (data.category == 'Company'
+            && get(/databases/$(database)/documents/public_profiles/$(request.auth.uid)).data.organizationType == 'Company'
+            && data.officialName == get(/databases/$(database)/documents/public_profiles/$(request.auth.uid)).data.organizationName)
+          || (data.category == 'Department'
+            && get(/databases/$(database)/documents/public_profiles/$(request.auth.uid)).data.organizationType == 'University / College'
+            && data.institutionName == get(/databases/$(database)/documents/public_profiles/$(request.auth.uid)).data.organizationName)
+        )
+        && request.auth.token.email is string
+        && data.verifiedDomain is string
+        && data.verifiedDomain.matches('^[a-z0-9.-]{3,255}$')
+        && request.auth.token.email.matches('^[^@]+@' + data.verifiedDomain + '$');
+    }
+
     function isOwner(uid) {
       return isVerifiedSignedIn() && request.auth.uid == uid;
     }
@@ -173,6 +196,10 @@ service cloud.firestore {
           'avatarKey',
           'role',
           'accountKind',
+          'organizationCode',
+          'organizationType',
+          'organizationName',
+          'verifiedDomain',
           'isOnline',
           'lastSeen',
           'hideOnlineStatus',
@@ -204,6 +231,23 @@ service cloud.firestore {
         && data.role in ['Public / Parent / Elder', 'Verified Learner']
         && data.accountKind is string && data.accountKind.size() <= 16
         && data.accountKind in ['public', 'org']
+        && (
+          data.accountKind == 'public'
+          || (
+            data.organizationCode is string
+            && data.organizationCode.size() >= 3
+            && data.organizationCode.size() <= 40
+            && data.organizationType is string
+            && data.organizationType in ['School', 'Company', 'University / College']
+            && data.organizationName is string
+            && data.organizationName.size() >= 1
+            && data.organizationName.size() <= 120
+            && data.verifiedDomain is string
+            && data.verifiedDomain.matches('^[a-z0-9.-]{3,255}$')
+            && request.auth.token.email is string
+            && request.auth.token.email.matches('^[^@]+@' + data.verifiedDomain + '$')
+          )
+        )
         && data.isOnline is bool
         && data.lastSeen is string && data.lastSeen.size() >= 1 && data.lastSeen.size() <= 60
         && data.hideOnlineStatus is bool
@@ -862,6 +906,13 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'name',
+          'officialName',
+          'category',
+          'organizationCode',
+          'registrationOrEmisNumber',
+          'verifiedDomain',
+          'logoUrl',
+          'coverUrl',
           'pageType',
           'institutionCategory',
           'country',
@@ -879,6 +930,13 @@ service cloud.firestore {
           'updatedAt'
         ])
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && (!('officialName' in data) || (data.officialName is string && data.officialName.size() >= 1 && data.officialName.size() <= 120))
+        && (!('category' in data) || (data.category is string && data.category in ['School', 'Company', 'Department']))
+        && (!('organizationCode' in data) || (data.organizationCode is string && data.organizationCode.size() >= 3 && data.organizationCode.size() <= 40))
+        && (!('registrationOrEmisNumber' in data) || (data.registrationOrEmisNumber is string && data.registrationOrEmisNumber.size() >= 4 && data.registrationOrEmisNumber.size() <= 120 && data.registrationOrEmisNumber.matches('^[A-Za-z0-9][A-Za-z0-9./-]*$')))
+        && (!('verifiedDomain' in data) || (data.verifiedDomain is string && data.verifiedDomain.size() >= 3 && data.verifiedDomain.size() <= 255 && data.verifiedDomain.matches('^[a-z0-9.-]+$')))
+        && (!('logoUrl' in data) || (data.logoUrl is string && data.logoUrl.size() <= 2048))
+        && (!('coverUrl' in data) || (data.coverUrl is string && data.coverUrl.size() <= 2048))
         && data.pageType is string && data.pageType.size() <= 32
         && data.pageType in ['school', 'university_department', 'company']
         && (!('institutionCategory' in data) || (data.institutionCategory is string && data.institutionCategory.size() <= 32 && data.institutionCategory in ['Primary', 'High School', 'Special Needs', 'TVET', 'University', 'Second-Chance']))
@@ -922,6 +980,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'pageId',
           'pageName',
+          'category',
           'pageType',
           'departmentName',
           'categoryTag',
@@ -933,6 +992,9 @@ service cloud.firestore {
           'applicationUrl',
           'mediaUrl',
           'mediaType',
+          'mediaCaption',
+          'verifiedLocation',
+          'verificationStatus',
           'authorUid',
           'authorName',
           'likesCount',
@@ -942,6 +1004,7 @@ service cloud.firestore {
         ])
         && isValidId(data.pageId)
         && data.pageName is string && data.pageName.size() >= 1 && data.pageName.size() <= 120
+        && (!('category' in data) || (data.category is string && data.category in ['School', 'Company', 'Department']))
         && data.pageType is string && data.pageType.size() <= 32
         && data.pageType in ['school', 'university_department', 'company']
         && data.departmentName is string && data.departmentName.size() <= 120
@@ -951,7 +1014,15 @@ service cloud.firestore {
           'Student Achievement / Company Sponsorship',
           'Department Startup / Student-Led Venture',
           'Final-Year Graduate Hiring / Internships',
-          'Startup Equipment & Grant Support'
+          'Startup Equipment & Grant Support',
+          'Bursaries',
+          'Learnerships',
+          'Internships',
+          'Grants',
+          'Career Programs',
+          'School Events',
+          'Upcoming Developments',
+          'Approved Brand Partnerships'
         ]
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
         && data.body is string && data.body.size() >= 1 && data.body.size() <= 2000
@@ -961,6 +1032,21 @@ service cloud.firestore {
         && data.applicationUrl is string && data.applicationUrl.size() <= 500
         && data.mediaUrl is string && data.mediaUrl.size() <= 2048
         && data.mediaType is string && data.mediaType.size() <= 16 && data.mediaType in ['none', 'image', 'video']
+        && (!('mediaCaption' in data) || (data.mediaCaption is string && data.mediaCaption.size() <= 255))
+        && (!('verifiedLocation' in data) || (
+          data.verifiedLocation is map
+          && data.verifiedLocation.keys().hasOnly(['latitude', 'longitude', 'timestamp'])
+          && data.verifiedLocation.latitude is number
+          && data.verifiedLocation.latitude >= -90
+          && data.verifiedLocation.latitude <= 90
+          && data.verifiedLocation.longitude is number
+          && data.verifiedLocation.longitude >= -180
+          && data.verifiedLocation.longitude <= 180
+          && data.verifiedLocation.timestamp is string
+          && data.verifiedLocation.timestamp.size() >= 20
+          && data.verifiedLocation.timestamp.size() <= 40
+        ))
+        && (!('verificationStatus' in data) || (data.verificationStatus is string && data.verificationStatus in ['verified', 'unverified']))
         && isValidId(data.authorUid)
         && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 80
         && data.likesCount is int && data.likesCount >= 0
@@ -1354,6 +1440,10 @@ service cloud.firestore {
         && incoming().accountKind == existing().accountKind
         && incoming().role == existing().role
         && incoming().visibility == existing().visibility
+        && (!('organizationCode' in existing()) || incoming().organizationCode == existing().organizationCode)
+        && (!('organizationType' in existing()) || incoming().organizationType == existing().organizationType)
+        && (!('organizationName' in existing()) || incoming().organizationName == existing().organizationName)
+        && (!('verifiedDomain' in existing()) || incoming().verifiedDomain == existing().verifiedDomain)
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
@@ -1378,6 +1468,10 @@ service cloud.firestore {
             'educationHistory',
             'schoolsAttended',
             'avatarKey',
+            'organizationCode',
+            'organizationType',
+            'organizationName',
+            'verifiedDomain',
             'updatedAt'
           ])
         );
@@ -2306,7 +2400,22 @@ service cloud.firestore {
       allow create: if isVerifiedSignedIn()
         && isValidId(pageId)
         && isValidOfficialPage(incoming())
-        && incoming().pageType in ['school', 'university_department']
+        && incoming().keys().hasAll([
+          'officialName',
+          'category',
+          'organizationCode',
+          'registrationOrEmisNumber',
+          'verifiedDomain',
+          'logoUrl',
+          'coverUrl'
+        ])
+        && isVerifiedInstitutionalPageCreator(incoming())
+        && incoming().verified == true
+        && (
+          (incoming().category == 'School' && incoming().pageType == 'school')
+          || (incoming().category == 'Company' && incoming().pageType == 'company')
+          || (incoming().category == 'Department' && incoming().pageType == 'university_department')
+        )
         && incoming().createdByUid == request.auth.uid
         && incoming().followersCount == 0
         && incoming().createdAt == request.time
@@ -2370,16 +2479,9 @@ service cloud.firestore {
       allow get: if isVerifiedOrPhoneSignedIn() && isValidId(postId);
       allow list: if isVerifiedOrPhoneSignedIn() && resource.data.visibility == 'public';
 
-      allow create: if isVerifiedSignedIn()
-        && isValidId(postId)
-        && isValidOfficialPagePost(incoming())
-        && incoming().authorUid == request.auth.uid
-        && incoming().likesCount == 0
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/officialPages/$(incoming().pageId));
+      allow create: if false;
 
-      allow update: if isVerifiedSignedIn()
+      allow update: if isVerifiedOrPhoneSignedIn()
         && isValidId(postId)
         && isValidOfficialPagePost(incoming())
         && incoming().pageId == existing().pageId
@@ -2397,6 +2499,68 @@ service cloud.firestore {
         );
 
       allow delete: if isVerifiedSignedIn()
+        && isValidId(postId)
+        && existing().authorUid == request.auth.uid;
+    }
+
+    match /officialPages/{pageId}/posts/{postId} {
+      allow get: if isVerifiedOrPhoneSignedIn() && isValidId(pageId) && isValidId(postId);
+      allow list: if isVerifiedOrPhoneSignedIn()
+        && isValidId(pageId)
+        && resource.data.visibility == 'public';
+
+      allow create: if isVerifiedSignedIn()
+        && isValidId(pageId)
+        && isValidId(postId)
+        && isValidOfficialPagePost(incoming())
+        && incoming().pageId == pageId
+        && incoming().authorUid == request.auth.uid
+        && incoming().likesCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/officialPages/$(pageId))
+        && get(/databases/$(database)/documents/officialPages/$(pageId)).data.createdByUid == request.auth.uid
+        && isVerifiedInstitutionalPageCreator(get(/databases/$(database)/documents/officialPages/$(pageId)).data)
+        && incoming().category == get(/databases/$(database)/documents/officialPages/$(pageId)).data.category
+        && (
+          (
+            get(/databases/$(database)/documents/officialPages/$(pageId)).data.category == 'School'
+            && incoming().categoryTag in ['School Events', 'Upcoming Developments', 'Approved Brand Partnerships']
+          )
+          || (
+            get(/databases/$(database)/documents/officialPages/$(pageId)).data.category in ['Company', 'Department']
+            && incoming().categoryTag in ['Bursaries', 'Learnerships', 'Internships', 'Grants', 'Career Programs']
+            && incoming().verifiedLocation is map
+            && incoming().verificationStatus == 'verified'
+            && (
+              incoming().body.lower().matches('.*' + get(/databases/$(database)/documents/officialPages/$(pageId)).data.registrationOrEmisNumber.lower() + '.*')
+              || incoming().body.lower().matches('.*' + get(/databases/$(database)/documents/officialPages/$(pageId)).data.verifiedDomain.lower() + '.*')
+              || (
+                'mediaCaption' in incoming()
+                && (
+                  incoming().mediaCaption.lower().matches('.*' + get(/databases/$(database)/documents/officialPages/$(pageId)).data.registrationOrEmisNumber.lower() + '.*')
+                  || incoming().mediaCaption.lower().matches('.*' + get(/databases/$(database)/documents/officialPages/$(pageId)).data.verifiedDomain.lower() + '.*')
+                )
+              )
+            )
+          )
+        );
+
+      allow update: if isVerifiedOrPhoneSignedIn()
+        && isValidId(pageId)
+        && isValidId(postId)
+        && isValidOfficialPagePost(incoming())
+        && incoming().pageId == existing().pageId
+        && incoming().authorUid == existing().authorUid
+        && incoming().visibility == existing().visibility
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'updatedAt'])
+        && incoming().likesCount >= 0
+        && incoming().likesCount <= existing().likesCount + 1;
+
+      allow delete: if isVerifiedSignedIn()
+        && isValidId(pageId)
         && isValidId(postId)
         && existing().authorUid == request.auth.uid;
     }
