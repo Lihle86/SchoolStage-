@@ -199,6 +199,7 @@ import {
   fetchCloudOwnAccountProfile,
   fetchCloudPublicProfileByUid,
   isSharedCloudChatId,
+  initAutoCloudSyncListener,
   markCloudMessagesDelivered,
   markCloudMessagesRead,
   markCloudThreadLatestDelivered,
@@ -228,10 +229,8 @@ import {
   subscribeCloudOfficialPages,
   subscribeCloudPrivateThreads,
   subscribeCloudPublicDirectory,
-  subscribeCloudSavedFriends,
   subscribeCloudStatuses,
   subscribeCloudThreadMessages,
-  subscribeCloudUserFriendsArray,
   subscribeCloudYoungStarPages,
   subscribeIncomingCloudCalls,
   syncCloudContactEdge,
@@ -887,13 +886,17 @@ export default function App() {
         typeof entry.lastTimestamp === 'number' && Number.isFinite(entry.lastTimestamp)
           ? Math.max(0, Math.floor(entry.lastTimestamp))
           : Date.now();
+      const resolvedHandle = (entry.handle || existingDir?.username || '').trim();
       const nextList = upsertSavedFriend(myId, {
         id: rawPeerId,
+        friendId: rawPeerId,
         name: resolvedName,
+        ...(resolvedHandle ? { handle: resolvedHandle } : {}),
         school: resolvedSchool,
         avatar: resolvedAvatar,
         lastMessage: (entry.lastMessage || '').trim(),
         lastTimestamp: resolvedTimestamp,
+        ...(entry.addedAt ? { addedAt: entry.addedAt } : {}),
       });
       setSavedFriends(nextList);
       const persistedRecord = nextList.find((item) => item.id === rawPeerId);
@@ -3267,109 +3270,187 @@ useEffect(() => {
       }
     });
 
-    const unsubSavedFriends = subscribeCloudSavedFriends((cloudList) => {
-      const activeLocalId = currentUser.id;
-      if (!activeLocalId) return;
-      const localList = readSavedFriends(activeLocalId);
-      const merged = mergeSavedFriendsLists(localList, cloudList);
-      writeSavedFriends(activeLocalId, merged);
-      setSavedFriends(merged);
-    });
-
-    const unsubFriendsArray = subscribeCloudUserFriendsArray(myFbUid, (friendUids) => {
-      if (friendUids.length === 0) return;
-      const myLocalId = currentUser.id;
-      const cleanPeerUids = friendUids.filter(
-        (uid) => uid && uid !== myLocalId && uid !== myFbUid
-      );
-      if (cleanPeerUids.length === 0) return;
-      setDirectoryUsers((prev) => {
-        const existingMap = new Map(prev.map((u) => [u.id, u]));
-        let changed = false;
-        let next = prev.map((u) => {
-          if (u.id !== myLocalId) return u;
-          const blockedSet = new Set(u.blockedUserIds);
-          const mergedAccepted = Array.from(
-            new Set([...u.acceptedContactIds, ...cleanPeerUids])
-          ).filter((id) => id && id !== myLocalId && !blockedSet.has(id));
-          const mergedFriends = Array.from(
-            new Set([...(u.friends || []), ...cleanPeerUids])
-          ).filter((id) => id && id !== myLocalId && !blockedSet.has(id));
-          if (
-            mergedAccepted.length === u.acceptedContactIds.length &&
-            mergedFriends.length === (u.friends || []).length
-          ) {
-            return u;
-          }
-          changed = true;
-          return {
-            ...u,
-            acceptedContactIds: mergedAccepted,
-            friends: mergedFriends,
-          };
-        });
-        const additions: UserProfile[] = [];
-        for (const peerUid of cleanPeerUids) {
-          if (!existingMap.has(peerUid)) {
-            additions.push({
-              id: peerUid,
-              name: 'SchoolStage Friend',
-              fullName: 'SchoolStage Friend',
-              role: 'Public / Parent / Elder',
-              phone: '',
-              schoolName: '',
-              avatarKey: 'avatar-parent',
-              isOnline: false,
-              lastSeen: 'Friend on SchoolStage',
-              hideOnlineStatus: false,
-              followedSchoolIds: [],
-              followedPartnerIds: [],
-              acceptedContactIds: [],
-              blockedUserIds: [],
-              inviteCode: '',
+    const unsubAutoCloudFriends = initAutoCloudSyncListener(myFbUid, {
+      onFriendsLoaded: (cloudList) => {
+        const activeLocalId = currentUser.id;
+        if (!activeLocalId) return;
+        const localList = readSavedFriends(activeLocalId);
+        const merged = mergeSavedFriendsLists(localList, cloudList);
+        writeSavedFriends(activeLocalId, merged);
+        setSavedFriends(merged);
+        if (merged.length > 0) {
+          const mergedPeerIds = merged
+            .map((f) => f.id)
+            .filter((uid) => uid && uid !== activeLocalId && uid !== myFbUid);
+          setDirectoryUsers((prev) => {
+            const existingMap = new Map(prev.map((u) => [u.id, u]));
+            let changed = false;
+            let next = prev.map((u) => {
+              if (u.id !== activeLocalId) return u;
+              const blockedSet = new Set(u.blockedUserIds);
+              const mergedAccepted = Array.from(
+                new Set([...u.acceptedContactIds, ...mergedPeerIds])
+              ).filter((id) => id && id !== activeLocalId && !blockedSet.has(id));
+              const mergedFriendsArr = Array.from(
+                new Set([...(u.friends || []), ...mergedPeerIds])
+              ).filter((id) => id && id !== activeLocalId && !blockedSet.has(id));
+              if (
+                mergedAccepted.length === u.acceptedContactIds.length &&
+                mergedFriendsArr.length === (u.friends || []).length
+              ) {
+                return u;
+              }
+              changed = true;
+              return {
+                ...u,
+                acceptedContactIds: mergedAccepted,
+                friends: mergedFriendsArr,
+              };
             });
-          }
-        }
-        if (additions.length > 0) {
-          changed = true;
-          next = [...additions, ...next];
-        }
-        return changed ? next : prev;
-      });
-      for (const peerUid of cleanPeerUids) {
-        recordSavedFriendRef.current?.({
-          id: peerUid,
-          name: 'SchoolStage Friend',
-          school: '',
-        });
-        if (!requestedCloudPeerUidsRef.current.has(peerUid)) {
-          requestedCloudPeerUidsRef.current.add(peerUid);
-          void fetchCloudPublicProfileByUid(peerUid).then((peerProfile) => {
-            if (!peerProfile) return;
-            cloudDirectoryIdsRef.current.add(peerProfile.firebaseUid);
-            setDirectoryUsers((prev) => {
-              const existing = prev.find((u) => u.id === peerProfile.firebaseUid);
-              const mapped = discoveryToUserProfile(peerProfile, existing, myLocalId);
-              return existing
-                ? prev.map((u) => (u.id === peerProfile.firebaseUid ? mapped : u))
-                : [mapped, ...prev];
-            });
-            recordSavedFriendRef.current?.({
-              id: peerProfile.firebaseUid,
-              name: peerProfile.fullName || peerProfile.name,
-              school: peerProfile.schoolName || '',
-              avatar: peerProfile.avatarKey || 'avatar-parent',
-            });
+            const additions: UserProfile[] = [];
+            for (const sf of merged) {
+              if (!sf.id || sf.id === activeLocalId || sf.id === myFbUid) continue;
+              if (!existingMap.has(sf.id)) {
+                additions.push({
+                  id: sf.id,
+                  name: sf.name || 'SchoolStage Friend',
+                  fullName: sf.name || 'SchoolStage Friend',
+                  username: sf.handle || undefined,
+                  role: 'Public / Parent / Elder',
+                  phone: '',
+                  schoolName: sf.school || '',
+                  avatarKey: sf.avatar || 'avatar-parent',
+                  isOnline: false,
+                  lastSeen: 'Friend on SchoolStage',
+                  hideOnlineStatus: false,
+                  followedSchoolIds: [],
+                  followedPartnerIds: [],
+                  acceptedContactIds: [],
+                  blockedUserIds: [],
+                  inviteCode: '',
+                });
+              }
+            }
+            if (additions.length > 0) {
+              changed = true;
+              next = [...additions, ...next];
+            }
+            return changed ? next : prev;
           });
+          for (const sf of merged) {
+            if (!sf.id || sf.id === activeLocalId || sf.id === myFbUid) continue;
+            if (!requestedCloudPeerUidsRef.current.has(sf.id)) {
+              requestedCloudPeerUidsRef.current.add(sf.id);
+              void fetchCloudPublicProfileByUid(sf.id).then((peerProfile) => {
+                if (!peerProfile) return;
+                cloudDirectoryIdsRef.current.add(peerProfile.firebaseUid);
+                setDirectoryUsers((prev) => {
+                  const existing = prev.find((u) => u.id === peerProfile.firebaseUid);
+                  const mapped = discoveryToUserProfile(peerProfile, existing, activeLocalId);
+                  return existing
+                    ? prev.map((u) => (u.id === peerProfile.firebaseUid ? mapped : u))
+                    : [mapped, ...prev];
+                });
+              });
+            }
+          }
         }
-      }
+      },
+      onFriendUidsLoaded: (friendUids) => {
+        if (friendUids.length === 0) return;
+        const myLocalId = currentUser.id;
+        const cleanPeerUids = friendUids.filter(
+          (uid) => uid && uid !== myLocalId && uid !== myFbUid
+        );
+        if (cleanPeerUids.length === 0) return;
+        setDirectoryUsers((prev) => {
+          const existingMap = new Map(prev.map((u) => [u.id, u]));
+          let changed = false;
+          let next = prev.map((u) => {
+            if (u.id !== myLocalId) return u;
+            const blockedSet = new Set(u.blockedUserIds);
+            const mergedAccepted = Array.from(
+              new Set([...u.acceptedContactIds, ...cleanPeerUids])
+            ).filter((id) => id && id !== myLocalId && !blockedSet.has(id));
+            const mergedFriends = Array.from(
+              new Set([...(u.friends || []), ...cleanPeerUids])
+            ).filter((id) => id && id !== myLocalId && !blockedSet.has(id));
+            if (
+              mergedAccepted.length === u.acceptedContactIds.length &&
+              mergedFriends.length === (u.friends || []).length
+            ) {
+              return u;
+            }
+            changed = true;
+            return {
+              ...u,
+              acceptedContactIds: mergedAccepted,
+              friends: mergedFriends,
+            };
+          });
+          const additions: UserProfile[] = [];
+          for (const peerUid of cleanPeerUids) {
+            if (!existingMap.has(peerUid)) {
+              additions.push({
+                id: peerUid,
+                name: 'SchoolStage Friend',
+                fullName: 'SchoolStage Friend',
+                role: 'Public / Parent / Elder',
+                phone: '',
+                schoolName: '',
+                avatarKey: 'avatar-parent',
+                isOnline: false,
+                lastSeen: 'Friend on SchoolStage',
+                hideOnlineStatus: false,
+                followedSchoolIds: [],
+                followedPartnerIds: [],
+                acceptedContactIds: [],
+                blockedUserIds: [],
+                inviteCode: '',
+              });
+            }
+          }
+          if (additions.length > 0) {
+            changed = true;
+            next = [...additions, ...next];
+          }
+          return changed ? next : prev;
+        });
+        for (const peerUid of cleanPeerUids) {
+          recordSavedFriendRef.current?.({
+            id: peerUid,
+            name: 'SchoolStage Friend',
+            school: '',
+          });
+          if (!requestedCloudPeerUidsRef.current.has(peerUid)) {
+            requestedCloudPeerUidsRef.current.add(peerUid);
+            void fetchCloudPublicProfileByUid(peerUid).then((peerProfile) => {
+              if (!peerProfile) return;
+              cloudDirectoryIdsRef.current.add(peerProfile.firebaseUid);
+              setDirectoryUsers((prev) => {
+                const existing = prev.find((u) => u.id === peerProfile.firebaseUid);
+                const mapped = discoveryToUserProfile(peerProfile, existing, myLocalId);
+                return existing
+                  ? prev.map((u) => (u.id === peerProfile.firebaseUid ? mapped : u))
+                  : [mapped, ...prev];
+              });
+              recordSavedFriendRef.current?.({
+                id: peerProfile.firebaseUid,
+                name: peerProfile.fullName || peerProfile.name,
+                handle: peerProfile.username || '',
+                school: peerProfile.schoolName || '',
+                avatar: peerProfile.avatarKey || 'avatar-parent',
+              });
+            });
+          }
+        }
+      },
     });
 
     return () => {
       unsubFriendReqs();
       unsubAcceptedFriends();
-      unsubSavedFriends();
-      unsubFriendsArray();
+      unsubAutoCloudFriends();
     };
   }, [cloudAuthState.authReady, cloudAuthState.firebaseUser, isAuthenticated, currentUser.id]);
 
@@ -4089,15 +4170,10 @@ useEffect(() => {
         }));
       const isTabVisible =
         typeof document !== 'undefined' && document.visibilityState === 'visible';
-      const isTabFocused =
-        typeof document === 'undefined' || typeof document.hasFocus !== 'function'
-          ? isTabVisible
-          : document.hasFocus();
       const isActivelyViewing =
         openPrivateChatIdRef.current === openCloudThreadId &&
         activeTabRef.current === 'chats' &&
-        isTabVisible &&
-        isTabFocused;
+        isTabVisible;
 
       const latestIncoming = [...translated]
         .reverse()
@@ -7449,6 +7525,16 @@ useEffect(() => {
               ])
             ),
           }));
+          recordSavedFriend({
+            id: activePeerUid,
+            friendId: activePeerUid,
+            name: resolvedName,
+            handle: activeProfile?.username || user.username || '',
+            school: activeProfile?.schoolName || user.schoolName || '',
+            avatar:
+              activeProfile?.photoUrl || activeProfile?.avatarKey || user.avatarKey || 'avatar-parent',
+            lastTimestamp: Date.now(),
+          });
           syncCloudContactEdge(activePeerUid, 'accepted').catch(() => {});
           setPrivateChats((prev) => {
             const updated = prev.some((c) => c.id === cloudThreadId)

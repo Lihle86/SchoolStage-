@@ -330,7 +330,7 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidSavedFriendEdge(data, friendId) {
+    function isValidSavedFriendEdge(data, friendId, ownerUid) {
       return data.keys().hasAll([
           'id',
           'name',
@@ -342,21 +342,27 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id',
+          'friendId',
           'name',
+          'handle',
           'school',
           'avatar',
           'lastMessage',
           'lastTimestamp',
+          'addedAt',
           'updatedAt'
         ])
         && isValidId(data.id)
         && data.id == friendId
-        && data.id != request.auth.uid
+        && data.id != ownerUid
+        && (!('friendId' in data) || (isValidId(data.friendId) && data.friendId == friendId))
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && (!('handle' in data) || (data.handle is string && data.handle.size() <= 80))
         && data.school is string && data.school.size() <= 120
         && data.avatar is string && data.avatar.size() <= 2048
         && data.lastMessage is string && data.lastMessage.size() <= 500
         && data.lastTimestamp is number && data.lastTimestamp >= 0
+        && (!('addedAt' in data) || data.addedAt is timestamp || data.addedAt is number)
         && data.updatedAt is timestamp;
     }
 
@@ -602,7 +608,7 @@ service cloud.firestore {
         && (!('deletedForEveryone' in data) || data.deletedForEveryone is bool)
         && (!('deletedAt' in data) || (data.deletedAt is string && data.deletedAt.size() <= 64))
         && (!('createdAtMs' in data) || (data.createdAtMs is number && data.createdAtMs >= 0))
-        && (!('readAt' in data) || data.readAt is timestamp)
+        && (!('readAt' in data) || data.readAt == null || data.readAt is timestamp)
         && data.timestampLabel is string && data.timestampLabel.size() >= 1 && data.timestampLabel.size() <= 40
         && data.readByPeer is bool
         && data.createdAt is timestamp
@@ -1539,13 +1545,28 @@ service cloud.firestore {
 
       match /friends/{friendId} {
         allow get, list: if request.auth != null && request.auth.uid == userId && isValidId(userId);
-        allow create, update: if request.auth != null
+        allow create, update: if (
+          request.auth != null
           && request.auth.uid == userId
           && isValidId(userId)
           && isValidId(friendId)
-          && isValidSavedFriendEdge(incoming(), friendId)
+          && isValidSavedFriendEdge(incoming(), friendId, userId)
           && incoming().updatedAt == request.time
-          && exists(/databases/$(database)/documents/users/$(userId));
+          && exists(/databases/$(database)/documents/users/$(userId))
+        ) || (
+          request.auth != null
+          && request.auth.uid != userId
+          && friendId == request.auth.uid
+          && isValidId(userId)
+          && isValidId(friendId)
+          && isValidSavedFriendEdge(incoming(), friendId, userId)
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/friend_requests/$(userId + '_' + request.auth.uid))
+          && get(/databases/$(database)/documents/friend_requests/$(userId + '_' + request.auth.uid)).data.senderId == userId
+          && get(/databases/$(database)/documents/friend_requests/$(userId + '_' + request.auth.uid)).data.receiverId == request.auth.uid
+          && get(/databases/$(database)/documents/friend_requests/$(userId + '_' + request.auth.uid)).data.status == 'pending'
+          && getAfter(/databases/$(database)/documents/friend_requests/$(userId + '_' + request.auth.uid)).data.status == 'accepted'
+        );
         allow delete: if request.auth != null && request.auth.uid == userId && isValidId(userId) && isValidId(friendId);
       }
 
@@ -1716,6 +1737,8 @@ service cloud.firestore {
           && isValidChatMessage(incoming())
           && incoming().senderUid == request.auth.uid
           && incoming().readByPeer == false
+          && (!('status' in incoming()) || incoming().status == 'sent')
+          && (!('readAt' in incoming()) || incoming().readAt == null)
           && (!('deletedForEveryone' in incoming()) || incoming().deletedForEveryone == false)
           && (!('deletedForUids' in incoming()) || incoming().deletedForUids.size() == 0)
           && incoming().createdAt == request.time
@@ -1874,6 +1897,8 @@ service cloud.firestore {
           && isValidChatMessage(incoming())
           && incoming().senderUid == request.auth.uid
           && incoming().readByPeer == false
+          && (!('status' in incoming()) || incoming().status == 'sent')
+          && (!('readAt' in incoming()) || incoming().readAt == null)
           && (!('deletedForEveryone' in incoming()) || incoming().deletedForEveryone == false)
           && (!('deletedForUids' in incoming()) || incoming().deletedForUids.size() == 0)
           && incoming().createdAt == request.time

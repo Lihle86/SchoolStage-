@@ -3216,6 +3216,7 @@ export async function sendCloudPrivateMessage(
     senderAvatarKey: sanitizeAvatarKey(senderProfile.avatarKey),
     kind: msg.kind,
     status: 'sent',
+    readAt: null,
     timestampLabel: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     readByPeer: false,
     deletedForEveryone: false,
@@ -3568,6 +3569,7 @@ export async function markCloudMessagesDelivered(
 ): Promise<void> {
   const user = auth.currentUser;
   if (!isFirebaseConfigured || !user || !threadId) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   const safeChatId = normalizeToCanonicalChatId(threadId, sanitizeSafeId(user.uid));
   const candidates = messages.filter(
     (m) => m.senderId !== user.uid && (!m.status || m.status === 'sent') && !m.readBy?.includes(user.uid)
@@ -3598,6 +3600,7 @@ export async function markCloudThreadLatestDelivered(
 ): Promise<CloudThreadSummarySync | null> {
   const user = auth.currentUser;
   if (!isFirebaseConfigured || !user || !threadId) return null;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
   const safeChatId = normalizeToCanonicalChatId(threadId, sanitizeSafeId(user.uid));
   const path = `chats/${safeChatId}/messages`;
   try {
@@ -5957,22 +5960,108 @@ export async function respondCloudFriendRequest(
         senderId ? getDoc(doc(db, 'users', senderId)).catch(() => null) : Promise.resolve(null),
       ]);
 
+      const nowMs = Date.now();
+      const senderData = senderSnap?.exists()
+        ? (senderSnap.data() as Record<string, unknown>)
+        : {};
+      const receiverData = receiverSnap?.exists()
+        ? (receiverSnap.data() as Record<string, unknown>)
+        : {};
+
+      const senderDisplayName = clampStr(
+        String(
+          senderData.fullName ||
+            senderData.displayName ||
+            senderData.name ||
+            reqData.senderName ||
+            'SchoolStage Friend'
+        ).trim(),
+        80
+      );
+      const senderHandle = clampStr(
+        String(senderData.username || senderData.handle || '').trim(),
+        80
+      );
+      const senderAvatar = clampStr(
+        String(senderData.photoUrl || senderData.avatarKey || 'avatar-parent').trim(),
+        2048
+      );
+      const senderSchool = clampStr(
+        String(senderData.schoolName || reqData.senderSchool || '').trim(),
+        120
+      );
+
+      const receiverDisplayName = clampStr(
+        String(
+          receiverData.fullName ||
+            receiverData.displayName ||
+            receiverData.name ||
+            fbUser.displayName ||
+            'SchoolStage Friend'
+        ).trim(),
+        80
+      );
+      const receiverHandle = clampStr(
+        String(receiverData.username || receiverData.handle || '').trim(),
+        80
+      );
+      const receiverAvatar = clampStr(
+        String(receiverData.photoUrl || receiverData.avatarKey || 'avatar-parent').trim(),
+        2048
+      );
+      const receiverSchool = clampStr(
+        String(receiverData.schoolName || '').trim(),
+        120
+      );
+
       const batch = writeBatch(db);
       batch.update(reqRef, {
         status: 'accepted',
         updatedAt: serverTimestamp(),
       });
-      if (receiverSnap?.exists() && senderId) {
+      if (receiverSnap?.exists() && senderId && senderId !== receiverId) {
         batch.update(doc(db, 'users', receiverId), {
           friends: arrayUnion(senderId),
           updatedAt: serverTimestamp(),
         });
+        batch.set(
+          doc(db, 'users', receiverId, 'friends', senderId),
+          {
+            id: senderId,
+            friendId: senderId,
+            name: senderDisplayName || 'SchoolStage Friend',
+            handle: senderHandle,
+            school: senderSchool,
+            avatar: senderAvatar || 'avatar-parent',
+            lastMessage: '',
+            lastTimestamp: nowMs,
+            addedAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
       }
       if (senderSnap?.exists() && senderId && senderId !== receiverId) {
         batch.update(doc(db, 'users', senderId), {
           friends: arrayUnion(receiverId),
           updatedAt: serverTimestamp(),
         });
+        batch.set(
+          doc(db, 'users', senderId, 'friends', receiverId),
+          {
+            id: receiverId,
+            friendId: receiverId,
+            name: receiverDisplayName || 'SchoolStage Friend',
+            handle: receiverHandle,
+            school: receiverSchool,
+            avatar: receiverAvatar || 'avatar-parent',
+            lastMessage: '',
+            lastTimestamp: nowMs,
+            addedAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
       }
       await batch.commit();
       return { ok: true };
@@ -6225,6 +6314,7 @@ export async function saveCloudSavedFriend(
       await setDoc(ownerRef, buildValidTokenOwnerDoc(uid, '', localProfile), { merge: true });
     }
     const cleanName = clampStr((friend.name || '').trim() || 'SchoolStage Friend', 80);
+    const cleanHandle = clampStr((friend.handle || '').trim(), 80);
     const cleanSchool = clampStr((friend.school || '').trim(), 120);
     const cleanAvatar = clampStr((friend.avatar || '').trim() || 'avatar-parent', 2048);
     const cleanLastMessage = clampStr((friend.lastMessage || '').trim(), 500);
@@ -6233,14 +6323,27 @@ export async function saveCloudSavedFriend(
         ? Math.max(0, Math.floor(friend.lastTimestamp))
         : 0;
 
-    await setDoc(doc(db, 'users', uid, 'friends', safeFriendId), {
-      id: safeFriendId,
-      name: cleanName,
-      school: cleanSchool,
-      avatar: cleanAvatar,
-      lastMessage: cleanLastMessage,
-      lastTimestamp: cleanLastTimestamp,
+    await setDoc(
+      doc(db, 'users', uid, 'friends', safeFriendId),
+      {
+        id: safeFriendId,
+        friendId: safeFriendId,
+        name: cleanName,
+        handle: cleanHandle,
+        school: cleanSchool,
+        avatar: cleanAvatar,
+        lastMessage: cleanLastMessage,
+        lastTimestamp: cleanLastTimestamp,
+        addedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+    await updateDoc(ownerRef, {
+      friends: arrayUnion(safeFriendId),
       updatedAt: serverTimestamp(),
+    }).catch(() => {
+      // ignore if user doc is not ready yet for friends array update
     });
     return true;
   } catch {
@@ -6249,14 +6352,15 @@ export async function saveCloudSavedFriend(
 }
 
 export function subscribeCloudSavedFriends(
-  onFriends: (friends: SavedFriendRecord[]) => void
+  onFriends: (friends: SavedFriendRecord[]) => void,
+  explicitUid?: string
 ): () => void {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user) {
+  const resolvedUid = sanitizeSafeId(explicitUid || user?.uid || '');
+  if (!isFirebaseConfigured || !user || !resolvedUid) {
     return () => {};
   }
-  const uid = sanitizeSafeId(user.uid);
-  const friendsQuery = query(collection(db, 'users', uid, 'friends'), limit(200));
+  const friendsQuery = query(collection(db, 'users', resolvedUid, 'friends'), limit(200));
 
 
   return onSnapshot(
@@ -6265,14 +6369,28 @@ export function subscribeCloudSavedFriends(
       const items: SavedFriendRecord[] = [];
       snapshot.docs.forEach((snapDoc) => {
         const data = snapDoc.data() as Record<string, unknown>;
-        const id = typeof data.id === 'string' && data.id.trim() ? data.id.trim() : snapDoc.id;
-        if (!id || id === uid) return;
+        const id =
+          typeof data.friendId === 'string' && data.friendId.trim()
+            ? data.friendId.trim()
+            : typeof data.id === 'string' && data.id.trim()
+            ? data.id.trim()
+            : snapDoc.id;
+        if (!id || id === resolvedUid) return;
+        const addedAtMs =
+          data.addedAt instanceof Timestamp
+            ? data.addedAt.toMillis()
+            : typeof data.addedAt === 'number' && Number.isFinite(data.addedAt)
+            ? Math.max(0, Math.floor(data.addedAt))
+            : undefined;
+        const handle = typeof data.handle === 'string' ? data.handle.trim().slice(0, 80) : '';
         items.push({
           id,
+          friendId: id,
           name:
             typeof data.name === 'string' && data.name.trim()
               ? data.name.trim().slice(0, 80)
               : 'SchoolStage Friend',
+          ...(handle ? { handle } : {}),
           school: typeof data.school === 'string' ? data.school.trim().slice(0, 120) : '',
           avatar:
             typeof data.avatar === 'string' && data.avatar.trim()
@@ -6283,7 +6401,8 @@ export function subscribeCloudSavedFriends(
           lastTimestamp:
             typeof data.lastTimestamp === 'number' && Number.isFinite(data.lastTimestamp)
               ? Math.max(0, Math.floor(data.lastTimestamp))
-              : 0,
+              : addedAtMs || 0,
+          ...(addedAtMs ? { addedAt: addedAtMs } : {}),
         });
       });
       onFriends(sortSavedFriendsNewestFirst(items));
@@ -6292,6 +6411,34 @@ export function subscribeCloudSavedFriends(
       // Ignore transient offline/permission listener errors so local saved friends remain visible
     }
   );
+}
+
+/**
+ * Attaches real-time Cloud Firestore listeners to users/{currentUserId}/friends
+ * and users/{currentUserId} (friends array) so saved friends auto-restore on
+ * login, session restore, or any new device.
+ */
+export function initAutoCloudSyncListener(
+  currentUserId: string,
+  callbacks: {
+    onFriendsLoaded: (cloudFriends: SavedFriendRecord[]) => void;
+    onFriendUidsLoaded?: (friendUids: string[]) => void;
+  }
+): () => void {
+  const safeUid = sanitizeSafeId(currentUserId);
+  if (!isFirebaseConfigured || !auth.currentUser || !safeUid) {
+    return () => {};
+  }
+  const unsubSubcollection = subscribeCloudSavedFriends((cloudFriends) => {
+    callbacks.onFriendsLoaded(cloudFriends);
+  }, safeUid);
+  const unsubArray = callbacks.onFriendUidsLoaded
+    ? subscribeCloudUserFriendsArray(safeUid, callbacks.onFriendUidsLoaded)
+    : () => {};
+  return () => {
+    unsubSubcollection();
+    unsubArray();
+  };
 }
 
 

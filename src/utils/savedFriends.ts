@@ -1,10 +1,13 @@
 export interface SavedFriendRecord {
   id: string;
+  friendId?: string;
   name: string;
+  handle?: string;
   school: string;
   avatar: string;
   lastMessage: string;
   lastTimestamp: number;
+  addedAt?: number;
 }
 
 const STORAGE_PREFIX = 'schoolstage_saved_friends_';
@@ -21,9 +24,15 @@ export function sortSavedFriendsNewestFirst(list: SavedFriendRecord[]): SavedFri
 function sanitizeRecord(raw: unknown): SavedFriendRecord | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
-  const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+  const id =
+    typeof obj.id === 'string' && obj.id.trim()
+      ? obj.id.trim()
+      : typeof obj.friendId === 'string' && obj.friendId.trim()
+      ? obj.friendId.trim()
+      : '';
   if (!id) return null;
   const name = typeof obj.name === 'string' ? obj.name.trim().slice(0, 80) : '';
+  const handle = typeof obj.handle === 'string' ? obj.handle.trim().slice(0, 80) : '';
   const school = typeof obj.school === 'string' ? obj.school.trim().slice(0, 120) : '';
   const avatar =
     typeof obj.avatar === 'string' && obj.avatar.trim()
@@ -35,13 +44,20 @@ function sanitizeRecord(raw: unknown): SavedFriendRecord | null {
     typeof obj.lastTimestamp === 'number' && Number.isFinite(obj.lastTimestamp)
       ? Math.max(0, Math.floor(obj.lastTimestamp))
       : 0;
+  const addedAt =
+    typeof obj.addedAt === 'number' && Number.isFinite(obj.addedAt)
+      ? Math.max(0, Math.floor(obj.addedAt))
+      : undefined;
   return {
     id,
+    friendId: id,
     name: name || 'SchoolStage Friend',
+    ...(handle ? { handle } : {}),
     school,
     avatar,
     lastMessage,
     lastTimestamp,
+    ...(addedAt ? { addedAt } : {}),
   };
 }
 
@@ -92,6 +108,7 @@ export function mergeSavedFriendsLists(
       ? existing.name
       : item.name || existing.name || 'SchoolStage Friend';
     const school = item.school || existing.school || '';
+    const handle = item.handle || existing.handle || '';
     const avatar =
       item.avatar && item.avatar !== 'avatar-parent'
         ? item.avatar
@@ -101,13 +118,17 @@ export function mergeSavedFriendsLists(
       ? item.lastMessage || existing.lastMessage
       : existing.lastMessage || item.lastMessage;
     const lastTimestamp = Math.max(existing.lastTimestamp || 0, item.lastTimestamp || 0);
+    const addedAt = existing.addedAt || item.addedAt;
     map.set(item.id, {
       id: item.id,
+      friendId: item.id,
       name,
+      ...(handle ? { handle } : {}),
       school,
       avatar,
       lastMessage,
       lastTimestamp,
+      ...(addedAt ? { addedAt } : {}),
     });
   };
   baseList.forEach(apply);
@@ -123,9 +144,13 @@ export function upsertSavedFriend(
     return readSavedFriends(userId);
   }
   const current = readSavedFriends(userId);
+  const cleanId = entry.id.trim();
+  const cleanHandle = (entry.handle || '').trim().slice(0, 80);
   const candidate: SavedFriendRecord = {
-    id: entry.id.trim(),
+    id: cleanId,
+    friendId: cleanId,
     name: (entry.name || '').trim().slice(0, 80) || 'SchoolStage Friend',
+    ...(cleanHandle ? { handle: cleanHandle } : {}),
     school: (entry.school || '').trim().slice(0, 120),
     avatar: (entry.avatar || '').trim().slice(0, 2048) || 'avatar-parent',
     lastMessage: (entry.lastMessage || '').trim().slice(0, 500),
@@ -133,6 +158,9 @@ export function upsertSavedFriend(
       typeof entry.lastTimestamp === 'number' && Number.isFinite(entry.lastTimestamp)
         ? Math.max(0, Math.floor(entry.lastTimestamp))
         : Date.now(),
+    ...(typeof entry.addedAt === 'number' && Number.isFinite(entry.addedAt)
+      ? { addedAt: Math.max(0, Math.floor(entry.addedAt)) }
+      : {}),
   };
   const merged = mergeSavedFriendsLists(current, [candidate]);
   return writeSavedFriends(userId, merged);

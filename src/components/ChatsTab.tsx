@@ -1628,6 +1628,116 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     return Array.from(map.values());
   })();
 
+  // Unified permanently saved cloud friends list (deduplicated, excluding self and blocked users)
+  const myFriendsList: UserProfile[] = (() => {
+    const isRealName = (val?: string) =>
+      Boolean(
+        val &&
+          val.trim() &&
+          val !== 'SchoolStage Friend' &&
+          val !== 'SchoolStage Member' &&
+          !val.includes('@')
+      );
+    const savedById = new Map<string, SavedFriendRecord>();
+    savedFriends.forEach((sf) => {
+      const fid = (sf.friendId || sf.id || '').trim();
+      if (fid && !isSelfUser(undefined, fid)) {
+        savedById.set(fid, sf);
+      }
+    });
+    const allIds = new Set<string>([
+      ...(currentUser.friends || []),
+      ...(currentUser.acceptedContactIds || []),
+    ]);
+    savedFriends.forEach((sf) => {
+      const fid = (sf.friendId || sf.id || '').trim();
+      if (fid) allIds.add(fid);
+    });
+    contactRequests.forEach((r) => {
+      if (r.status !== 'accepted') return;
+      if (r.fromUserId === currentUser.id && r.toUserId) allIds.add(r.toUserId);
+      if (r.toUserId === currentUser.id && r.fromUserId) allIds.add(r.fromUserId);
+    });
+
+    const list: UserProfile[] = [];
+    allIds.forEach((friendId) => {
+      if (!friendId || isSelfUser(undefined, friendId)) return;
+      if (currentUser.blockedUserIds.includes(friendId)) return;
+      const saved = savedById.get(friendId);
+      const dirProfile = getUser(friendId);
+      if (dirProfile) {
+        const resolvedName = isRealName(dirProfile.fullName)
+          ? dirProfile.fullName!
+          : isRealName(dirProfile.name)
+          ? dirProfile.name
+          : isRealName(saved?.name)
+          ? saved!.name
+          : dirProfile.fullName || dirProfile.name || saved?.name || 'SchoolStage Friend';
+        list.push({
+          ...dirProfile,
+          name: resolvedName,
+          fullName: resolvedName,
+          username: dirProfile.username || saved?.handle || '',
+          schoolName: dirProfile.schoolName || saved?.school || '',
+          avatarKey:
+            dirProfile.avatarKey && dirProfile.avatarKey !== 'avatar-parent'
+              ? dirProfile.avatarKey
+              : saved?.avatar || dirProfile.avatarKey || 'avatar-parent',
+        });
+      } else if (saved) {
+        list.push({
+          id: friendId,
+          name: saved.name || 'SchoolStage Friend',
+          fullName: saved.name || 'SchoolStage Friend',
+          username: saved.handle || '',
+          role: 'Public / Parent / Elder',
+          phone: '',
+          schoolName: saved.school || '',
+          avatarKey: saved.avatar || 'avatar-parent',
+          isOnline: false,
+          lastSeen: 'Friend on SchoolStage',
+          hideOnlineStatus: false,
+          followedSchoolIds: [],
+          followedPartnerIds: [],
+          acceptedContactIds: [],
+          blockedUserIds: [],
+          inviteCode: '',
+        });
+      }
+    });
+
+    return list.sort((a, b) => {
+      const aOnline = isUserVisiblyOnline(a) ? 1 : 0;
+      const bOnline = isUserVisiblyOnline(b) ? 1 : 0;
+      if (bOnline !== aOnline) return bOnline - aOnline;
+      return (a.fullName || a.name || '').localeCompare(b.fullName || b.name || '');
+    });
+  })();
+
+  const openFriendDirectChat = (friend: UserProfile) => {
+    const displayName = friend.fullName || friend.name;
+    onConnectDiscoveryUser(
+      {
+        id: friend.id,
+        uid: friend.id,
+        name: displayName,
+        fullName: displayName,
+        displayName,
+        username: friend.username || '',
+        phone: friend.phone || '',
+        avatarKey: friend.avatarKey || 'avatar-parent',
+        role: friend.role,
+        schoolName: friend.schoolName || '',
+        isOnline: friend.isOnline,
+        lastSeen: friend.lastSeen || 'Friend on SchoolStage',
+        isUnder18: friend.isUnder18,
+        isVerifiedAdult: friend.isVerifiedAdult,
+        accountKind: friend.accountKind || 'public',
+      },
+      true
+    );
+  };
+
   // Strictly online friends (excluding the current user's own account and blocked users)
   const onlineFriendsList: DiscoveryUser[] = (() => {
     if (currentUser.hideOnlineStatus) return [];
@@ -2999,23 +3109,23 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     if (isRead) {
       return (
         <CheckCheck
-          className="w-3.5 h-3.5 text-[#34B7F1] shrink-0"
+          className="w-3.5 h-3.5 text-[#3b82f6] shrink-0"
           aria-label="Read"
         />
       );
     }
-    if (msg.status === 'sending') {
+    if (msg.status === 'delivered') {
       return (
-        <Check
-          className="w-3.5 h-3.5 text-slate-400 shrink-0"
-          aria-label="Sending"
+        <CheckCheck
+          className="w-3.5 h-3.5 text-[#9ca3af] shrink-0"
+          aria-label="Delivered"
         />
       );
     }
     return (
-      <CheckCheck
-        className="w-3.5 h-3.5 text-slate-400 shrink-0"
-        aria-label={msg.status === 'delivered' ? 'Delivered' : 'Sent'}
+      <Check
+        className="w-3.5 h-3.5 text-[#9ca3af] shrink-0"
+        aria-label={msg.status === 'sending' ? 'Sending' : 'Sent'}
       />
     );
   };
@@ -5310,6 +5420,61 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                   )}
                 </section>
 
+                {/* Dedicated My Friends list (Cloud Firestore synced — one-tap direct chat) */}
+                {myFriendsList.length > 0 && (
+                  <section
+                    aria-label="My Friends"
+                    className="bg-white rounded-2xl border border-slate-200 px-3.5 py-3 shadow-sm"
+                  >
+                    <div className="flex items-center justify-between mb-2">
+                      <h2 className="text-[11px] font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+                        <Users className="w-3.5 h-3.5 text-[#D4AF37]" />
+                        <span>My Friends ({myFriendsList.length})</span>
+                      </h2>
+                    </div>
+
+                    <div className="flex items-start gap-2.5 overflow-x-auto pb-1">
+                      {myFriendsList.map((friend) => {
+                        const displayName = friend.fullName || friend.name;
+                        const online = isUserVisiblyOnline(friend);
+                        return (
+                          <button
+                            key={`my-friend-strip-${friend.id}`}
+                            type="button"
+                            onClick={() => openFriendDirectChat(friend)}
+                            className="flex flex-col items-center gap-1 w-16 shrink-0 group transition-transform duration-100 active:scale-95"
+                            title={`Chat with ${displayName}`}
+                          >
+                            <div className="relative">
+                              <UserAvatar
+                                avatarKey={friend.avatarKey}
+                                name={displayName}
+                                size="md"
+                              />
+                              <span
+                                className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-white ${
+                                  online ? 'bg-emerald-500' : 'bg-slate-300'
+                                }`}
+                                title={online ? 'Online' : 'Offline'}
+                              />
+                            </div>
+                            <span className="text-[11px] font-semibold text-[#0E1F3D] truncate w-full text-center group-hover:underline">
+                              {displayName.split(/\s+/)[0] || displayName}
+                            </span>
+                            <span
+                              className={`text-[9px] font-semibold leading-none ${
+                                online ? 'text-emerald-600' : 'text-slate-400'
+                              }`}
+                            >
+                              {online ? 'Online' : 'Chat'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </section>
+                )}
+
                 {/* Clean Vertical List of Recent Conversations & All Permanently Saved Friends */}
                 {(() => {
                   const savedFriendsById = new Map<string, SavedFriendRecord>();
@@ -7263,6 +7428,59 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
 
               {newChatModalTab === 'contacts' && (
                 <div className="space-y-3">
+                  {myFriendsList.length > 0 && (
+                    <div className="rounded-2xl border border-slate-200 bg-white divide-y divide-slate-100 overflow-hidden">
+                      <div className="px-3.5 py-2.5 bg-[#F8FAFC] flex items-center justify-between">
+                        <p className="text-xs font-bold text-[#0E1F3D] flex items-center gap-1.5">
+                          <Users className="w-3.5 h-3.5 text-[#D4AF37]" />
+                          <span>My Friends ({myFriendsList.length})</span>
+                        </p>
+                      </div>
+                      {myFriendsList.map((friend) => {
+                        const displayName = friend.fullName || friend.name;
+                        const online = isUserVisiblyOnline(friend);
+                        return (
+                          <button
+                            key={`modal-my-friend-${friend.id}`}
+                            type="button"
+                            onClick={() => {
+                              setNewChatModalOpen(false);
+                              openFriendDirectChat(friend);
+                            }}
+                            className="w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-slate-50 transition-transform duration-100 active:scale-[0.99]"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <div className="relative shrink-0">
+                                <UserAvatar
+                                  avatarKey={friend.avatarKey}
+                                  name={displayName}
+                                  size="sm"
+                                />
+                                <span
+                                  className={`absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full border-2 border-white ${
+                                    online ? 'bg-emerald-500' : 'bg-slate-300'
+                                  }`}
+                                />
+                              </div>
+                              <div className="min-w-0">
+                                <p className="text-sm font-bold text-[#0E1F3D] truncate">
+                                  {displayName}
+                                </p>
+                                <p className="text-[11px] text-slate-500 truncate">
+                                  {online ? 'Online' : friend.schoolName || 'Tap to chat'}
+                                </p>
+                              </div>
+                            </div>
+                            <span className="min-h-[34px] px-3 rounded-full bg-[#0E1F3D] text-white text-xs font-bold inline-flex items-center gap-1 shrink-0">
+                              <MessageCircle className="w-3.5 h-3.5 text-[#D4AF37]" />
+                              <span>Chat</span>
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <p className="text-sm font-bold text-[#0E1F3D]">Synced Phone Contacts</p>

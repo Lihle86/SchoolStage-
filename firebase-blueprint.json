@@ -380,9 +380,20 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
+        "friendId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "name": {
           "type": "string",
           "minLength": 1,
+          "maxLength": 80
+        },
+        "handle": {
+          "type": "string",
+          "minLength": 0,
           "maxLength": 80
         },
         "school": {
@@ -402,6 +413,10 @@
         },
         "lastTimestamp": {
           "type": "number"
+        },
+        "addedAt": {
+          "type": "string",
+          "format": "date-time"
         },
         "updatedAt": {
           "type": "string",
@@ -734,9 +749,9 @@
           "type": "boolean"
         },
         "readAt": {
-          "type": "string",
+          "type": ["string", "null"],
           "format": "date-time",
-          "description": "Server timestamp when the receiver viewed the unread message."
+          "description": "Null on initial sent write; server timestamp when the receiver views the unread message."
         },
         "deletedForUids": {
           "type": "array",
