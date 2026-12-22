@@ -10,7 +10,91 @@ import {
   signInWithPopup,
   signOut,
   User,
-} from 'firebase/auth';
+} from 'firebase/auth';import { getFirestore, doc, setDoc, serverTimestamp } from "firebase/firestore";
+import { getMessaging, getToken, isSupported } from "firebase/messaging";
+
+const VAPID_KEY = "PASTE_YOUR_COPIED_KEY_HERE";
+
+export async function autoConnectUserCloudSync(localProfile?: {
+  id?: string;
+  name?: string;
+  handle?: string;
+  role?: string;
+}) {
+  const auth = getAuth();
+  const db = getFirestore();
+
+  let firebaseUser: User | null = auth.currentUser;
+  if (!firebaseUser) {
+    const credential = await signInAnonymously(auth);
+    firebaseUser = credential.user;
+  }
+
+  const uid = firebaseUser.uid;
+
+  const userRef = doc(db, "users", uid);
+  await setDoc(
+    userRef,
+    {
+      uid,
+      ...(localProfile?.name ? { name: localProfile.name } : {}),
+      ...(localProfile?.handle ? { handle: localProfile.handle } : {}),
+      ...(localProfile?.role ? { role: localProfile.role } : {}),
+      online: true,
+      cloudSyncConnected: true,
+      lastSeen: serverTimestamp(),
+    },
+    { merge: true }
+  );
+
+  try {
+    const supported = await isSupported();
+    if (supported && "Notification" in window && "serviceWorker" in navigator) {
+      let permission = Notification.permission;
+      if (permission === "default") {
+        permission = await Notification.requestPermission();
+      }
+
+      if (permission === "granted") {
+        const registration = await navigator.serviceWorker.ready;
+        const messaging = getMessaging();
+        const fcmToken = await getToken(messaging, {
+          vapidKey: VAPID_KEY,
+          serviceWorkerRegistration: registration,
+        });
+
+        if (fcmToken) {
+          await setDoc(
+            userRef,
+            {
+              fcmToken,
+              pushEnabled: true,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("Push token sync skipped or blocked by browser:", err);
+  }
+
+  return uid;
+}
+
+export function initAutoCloudSyncListener(getLocalProfile?: () => any) {
+  const auth = getAuth();
+  return onAuthStateChanged(auth, async (user) => {
+    const savedProfile = getLocalProfile ? getLocalProfile() : undefined;
+    if (!user) {
+      await autoConnectUserCloudSync(savedProfile);
+    } else if (savedProfile) {
+      await autoConnectUserCloudSync(savedProfile);
+    }
+  });
+}
+
 import {
   addDoc,
   arrayUnion,
@@ -6134,6 +6218,7 @@ export async function saveCloudSavedFriend(
   if (!uid || !safeFriendId || safeFriendId === uid) return false;
 
   try {
+
     const ownerRef = doc(db, 'users', uid);
     const ownerSnap = await getDoc(ownerRef);
     if (!ownerSnap.exists()) {
@@ -6172,6 +6257,84 @@ export function subscribeCloudSavedFriends(
   }
   const uid = sanitizeSafeId(user.uid);
   const friendsQuery = query(collection(db, 'users', uid, 'friends'), limit(200));
+const VAPID_KEY = "PASTE_YOUR_COPIED_KEY_HERE";
+
+export async function autoConnectUserCloudSync(localProfile?: {
+  id?: string;
+  name?: string;
+  handle?: string;
+  role?: string;
+}) {
+  if (!isFirebaseConfigured || !auth || !db) return null;
+
+  let firebaseUser = auth.currentUser;
+  if (!firebaseUser) {
+    const credential = await signInAnonymously(auth);
+    firebaseUser = credential.user;
+  }
+
+  const uid = firebaseUser.uid;
+  const userRef = doc(db, "users", uid);
+
+  await setDoc(
+    userRef,
+    {
+      uid,
+      ...(localProfile?.name ? { name: localProfile.name } : {}),
+      ...(localProfile?.handle ? { handle: localProfile.handle } : {}),
+      ...(localProfile?.role ? { role: localProfile.role } : {}),
+      online: true,
+      cloudSyncConnected: true,
+      lastSeen: serverTimestamp(),
+    },
+    { merge: true }
+  );
+
+  try {
+    const supported = await isSupported();
+    if (supported && "Notification" in window && "serviceWorker" in navigator) {
+      let permission = Notification.permission;
+      if (permission === "default") {
+        permission = await Notification.requestPermission();
+      }
+
+      if (permission === "granted") {
+        const registration = await navigator.serviceWorker.ready;
+        const messaging = getMessaging();
+        const fcmToken = await getToken(messaging, {
+          vapidKey: VAPID_KEY,
+          serviceWorkerRegistration: registration,
+        });
+
+        if (fcmToken) {
+          await setDoc(
+            userRef,
+            {
+              fcmToken,
+              pushEnabled: true,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("Push token sync skipped or blocked by browser:", err);
+  }
+
+  return uid;
+}
+
+export function initAutoCloudSyncListener(getLocalProfile?: () => any) {
+  if (!isFirebaseConfigured || !auth) return () => {};
+  return onAuthStateChanged(auth, async (user) => {
+    const savedProfile = getLocalProfile ? getLocalProfile() : undefined;
+    if (!user || savedProfile) {
+      await autoConnectUserCloudSync(savedProfile);
+    }
+  });
+}
 
   return onSnapshot(
     friendsQuery,
