@@ -1088,6 +1088,31 @@ export default function App() {
     pcRef.current = pc;
     return pc;
   };
+useEffect(() => {
+  if (!currentUser?.id) return;
+  const incomingPending = contactRequests.filter(
+    (r) =>
+      r.status === 'pending' &&
+      (!r.fromUserId || r.fromUserId !== currentUser.id)
+  );
+  if (incomingPending.length === 0) return;
+
+  setPageNotifications((prev) => {
+    const existingIds = new Set(prev.map((n) => n.id));
+    const additions = incomingPending
+      .filter((r) => !existingIds.has(`freq_${r.id}`))
+      .map((r) => ({
+        id: `freq_${r.id}`,
+        title: 'New Friend Request',
+        message: `${r.name || 'Someone'} sent you a friend request`,
+        createdAt: r.createdAt || new Date().toISOString(),
+        read: false,
+        type: 'friend_request',
+      }));
+    return additions.length > 0 ? [...additions, ...prev] : prev;
+  });
+}, [contactRequests, currentUser?.id]);
+
 
   const loadLiveSocialData = async (token: string, viewerId: string) => {
     if (!token || !viewerId) return;
