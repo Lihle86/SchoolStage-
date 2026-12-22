@@ -6311,11 +6311,21 @@ export async function saveCloudSavedFriend(
   if (!uid || !safeFriendId || safeFriendId === uid) return false;
 
   try {
-
     const ownerRef = doc(db, 'users', uid);
     const ownerSnap = await getDoc(ownerRef);
+    const friendPath = `users/${uid}/friends/${safeFriendId}`;
+    const friendRef = doc(db, 'users', uid, 'friends', safeFriendId);
+    const batch = writeBatch(db);
     if (!ownerSnap.exists()) {
-      await setDoc(ownerRef, buildValidTokenOwnerDoc(uid, '', localProfile), { merge: true });
+      batch.set(ownerRef, {
+        ...buildValidTokenOwnerDoc(uid, '', localProfile),
+        friends: [safeFriendId],
+      });
+    } else {
+      batch.update(ownerRef, {
+        friends: arrayUnion(safeFriendId),
+        updatedAt: serverTimestamp(),
+      });
     }
     const cleanName = clampStr((friend.name || '').trim() || 'SchoolStage Friend', 80);
     const cleanHandle = clampStr((friend.handle || '').trim(), 80);
@@ -6327,8 +6337,8 @@ export async function saveCloudSavedFriend(
         ? Math.max(0, Math.floor(friend.lastTimestamp))
         : 0;
 
-    await setDoc(
-      doc(db, 'users', uid, 'friends', safeFriendId),
+    batch.set(
+      friendRef,
       {
         id: safeFriendId,
         friendId: safeFriendId,
@@ -6343,14 +6353,14 @@ export async function saveCloudSavedFriend(
       },
       { merge: true }
     );
-    await updateDoc(ownerRef, {
-      friends: arrayUnion(safeFriendId),
-      updatedAt: serverTimestamp(),
-    }).catch(() => {
-      // ignore if user doc is not ready yet for friends array update
-    });
+    await batch.commit();
     return true;
-  } catch {
+  } catch (error) {
+    try {
+      handleFirestoreError(error, OperationType.WRITE, `users/${uid}/friends/${safeFriendId}`);
+    } catch {
+      // Preserve the false result if structured error reporting throws.
+    }
     return false;
   }
 }
