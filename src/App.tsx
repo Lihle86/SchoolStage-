@@ -3316,13 +3316,23 @@ useEffect(() => {
         }
         return next;
       });
+      const existingSavedById = new Map(readSavedFriends(myLocalId).map((f) => [f.id, f]));
       for (const item of acceptedList) {
-        recordSavedFriendRef.current?.({
-          id: item.peerUid,
-          name: item.displayName || 'SchoolStage Friend',
-          school: item.schoolName || '',
-          lastTimestamp: item.acceptedAtMs || 0,
-        });
+        const existingSaved = existingSavedById.get(item.peerUid);
+        const hasRealSavedName = Boolean(
+          existingSaved?.name &&
+            existingSaved.name !== 'SchoolStage Friend' &&
+            existingSaved.name !== 'SchoolStage Member'
+        );
+        if (!existingSaved || (!hasRealSavedName && item.displayName)) {
+          recordSavedFriendRef.current?.({
+            id: item.peerUid,
+            friendId: item.peerUid,
+            name: item.displayName || 'SchoolStage Friend',
+            school: item.schoolName || '',
+            lastTimestamp: item.acceptedAtMs || 0,
+          });
+        }
         if (!requestedCloudPeerUidsRef.current.has(item.peerUid)) {
           requestedCloudPeerUidsRef.current.add(item.peerUid);
           void fetchCloudPublicProfileByUid(item.peerUid).then((peerProfile) => {
@@ -3335,13 +3345,28 @@ useEffect(() => {
                 ? prev.map((u) => (u.id === peerProfile.firebaseUid ? mapped : u))
                 : [mapped, ...prev];
             });
-            recordSavedFriendRef.current?.({
-              id: peerProfile.firebaseUid,
-              name: peerProfile.fullName || peerProfile.name,
-              school: peerProfile.schoolName || '',
-              avatar: peerProfile.avatarKey || 'avatar-parent',
-              lastTimestamp: item.acceptedAtMs || 0,
-            });
+            const latestSaved = readSavedFriends(myLocalId).find(
+              (f) => f.id === peerProfile.firebaseUid
+            );
+            const nextName = peerProfile.fullName || peerProfile.name;
+            const nextAvatar = peerProfile.avatarKey || 'avatar-parent';
+            if (
+              !latestSaved ||
+              latestSaved.name !== nextName ||
+              latestSaved.school !== (peerProfile.schoolName || '') ||
+              latestSaved.avatar !== nextAvatar ||
+              (peerProfile.username && latestSaved.handle !== peerProfile.username)
+            ) {
+              recordSavedFriendRef.current?.({
+                id: peerProfile.firebaseUid,
+                friendId: peerProfile.firebaseUid,
+                name: nextName,
+                handle: peerProfile.username || '',
+                school: peerProfile.schoolName || '',
+                avatar: nextAvatar,
+                lastTimestamp: item.acceptedAtMs || latestSaved?.lastTimestamp || 0,
+              });
+            }
           });
         }
       }
@@ -3493,12 +3518,19 @@ useEffect(() => {
           }
           return changed ? next : prev;
         });
+        const existingSavedMap = new Map(readSavedFriends(myLocalId).map((f) => [f.id, f]));
+        let updatedLocal = false;
         for (const peerUid of cleanPeerUids) {
-          recordSavedFriendRef.current?.({
-            id: peerUid,
-            name: 'SchoolStage Friend',
-            school: '',
-          });
+          if (!existingSavedMap.has(peerUid)) {
+            upsertSavedFriend(myLocalId, {
+              id: peerUid,
+              friendId: peerUid,
+              name: 'SchoolStage Friend',
+              school: '',
+              lastTimestamp: 0,
+            });
+            updatedLocal = true;
+          }
           if (!requestedCloudPeerUidsRef.current.has(peerUid)) {
             requestedCloudPeerUidsRef.current.add(peerUid);
             void fetchCloudPublicProfileByUid(peerUid).then((peerProfile) => {
@@ -3511,15 +3543,33 @@ useEffect(() => {
                   ? prev.map((u) => (u.id === peerProfile.firebaseUid ? mapped : u))
                   : [mapped, ...prev];
               });
-              recordSavedFriendRef.current?.({
-                id: peerProfile.firebaseUid,
-                name: peerProfile.fullName || peerProfile.name,
-                handle: peerProfile.username || '',
-                school: peerProfile.schoolName || '',
-                avatar: peerProfile.avatarKey || 'avatar-parent',
-              });
+              const latestSaved = readSavedFriends(myLocalId).find(
+                (f) => f.id === peerProfile.firebaseUid
+              );
+              const nextName = peerProfile.fullName || peerProfile.name;
+              const nextAvatar = peerProfile.avatarKey || 'avatar-parent';
+              if (
+                !latestSaved ||
+                latestSaved.name !== nextName ||
+                latestSaved.school !== (peerProfile.schoolName || '') ||
+                latestSaved.avatar !== nextAvatar ||
+                (peerProfile.username && latestSaved.handle !== peerProfile.username)
+              ) {
+                recordSavedFriendRef.current?.({
+                  id: peerProfile.firebaseUid,
+                  friendId: peerProfile.firebaseUid,
+                  name: nextName,
+                  handle: peerProfile.username || '',
+                  school: peerProfile.schoolName || '',
+                  avatar: nextAvatar,
+                  lastTimestamp: latestSaved?.lastTimestamp || 0,
+                });
+              }
             });
           }
+        }
+        if (updatedLocal) {
+          setSavedFriends(readSavedFriends(myLocalId));
         }
       },
     });

@@ -27,19 +27,15 @@ import {
   onSnapshot,
   orderBy,
   query,
-  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
-  type DocumentData,
-  type QuerySnapshot,
   Unsubscribe,
   updateDoc,
   where,
   writeBatch,
 } from 'firebase/firestore';
 import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
-import { findOrganizationByCode } from '../config/organizations';
 import {
   auth,
   db,
@@ -153,7 +149,6 @@ import type {
   MessageDeliveryStatus,
   OfficialPage,
   OfficialPageCategory,
-  OfficialPageKind,
   OfficialPagePost,
   OpportunityPostTag,
   OrganizationType,
@@ -629,47 +624,6 @@ export function subscribeCloudAuth(cb: (state: CloudAuthState) => void): Unsubsc
   });
 }
 
-export async function saveCloudUserBiometricCredential(input: {
-  userId: string;
-  credentialId: string;
-  publicKeySpkiBase64: string;
-  algorithm: number;
-  rpId: string;
-  transports: string[];
-}): Promise<boolean> {
-  const user = auth.currentUser;
-  if (
-    !isFirebaseConfigured ||
-    !user ||
-    !input.credentialId ||
-    !input.publicKeySpkiBase64
-  ) {
-    return false;
-  }
-
-  const credentialDocId = sanitizeSafeId(input.credentialId, '');
-  if (!credentialDocId) return false;
-  const credentialPath = `users/${user.uid}/biometricCredentials/${credentialDocId}`;
-  try {
-    await setDoc(doc(db, 'users', user.uid, 'biometricCredentials', credentialDocId), {
-      ownerUid: user.uid,
-      accountUserId: input.userId,
-      credentialId: input.credentialId,
-      publicKeySpkiBase64: input.publicKeySpkiBase64,
-      algorithm: input.algorithm,
-      rpId: clampStr(input.rpId, 253),
-      transports: input.transports.filter((transport) =>
-        ['internal', 'usb', 'nfc', 'ble', 'hybrid'].includes(transport)
-      ),
-      createdAt: serverTimestamp(),
-    });
-    return true;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, credentialPath);
-    return false;
-  }
-}
-
 export async function signInGoogleCloudSync(): Promise<{
   ok: boolean;
   user?: User;
@@ -771,29 +725,6 @@ export async function uploadMediaToFirebaseStorage(
     contentType: mimeType || blob.type || 'application/octet-stream',
   });
   return await getDownloadURL(objectRef);
-}
-
-export async function uploadCloudProfilePhoto(
-  dataUrl: string,
-  photoType: 'profile' | 'cover'
-): Promise<string> {
-  const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user) {
-    throw new Error('Sign in to save profile photos to the cloud.');
-  }
-  const match = /^data:(image\/(?:jpeg|png|webp|gif));base64,/.exec(dataUrl);
-  if (!match) throw new Error('Choose a supported image file.');
-  const blob = await (await fetch(dataUrl)).blob();
-  if (!blob.size || blob.size > 10 * 1024 * 1024) {
-    throw new Error('Profile photos must be smaller than 10 MB.');
-  }
-  const extension = match[1].split('/')[1].replace('jpeg', 'jpg');
-  const objectRef = ref(
-    storage,
-    `schoolstage_media/${user.uid}/profile_${photoType}_${Date.now()}.${extension}`
-  );
-  await uploadBytes(objectRef, blob, { contentType: match[1] });
-  return getDownloadURL(objectRef);
 }
 
 export interface CloudPhoneAvailabilityResult {
@@ -1130,7 +1061,6 @@ async function checkDuplicateAccountInUsers(
 export async function registerCloudAccountWithPhoneAndPassword(input: {
   firstName: string;
   surname: string;
-  username?: string;
   phone?: string;
   recoveryEmail?: string;
   password: string;
@@ -1297,7 +1227,6 @@ export async function registerCloudAccountWithPhoneAndPassword(input: {
     try {
       const batch = writeBatch(db);
       const userDocRef = doc(db, 'users', uid);
-      const username = clampStr(input.username || '', 60);
       batch.set(
         userDocRef,
         {
@@ -1313,8 +1242,6 @@ export async function registerCloudAccountWithPhoneAndPassword(input: {
           searchFirstName: trimmedFirst.toLowerCase(),
           searchSurname: trimmedSurname.toLowerCase(),
           fullNameLowercase: fullName.toLowerCase().slice(0, 120),
-          username,
-          handle: username,
           phone: hasValidPhone ? normalizedPhone : '',
           normalizedPhone: hasValidPhone ? normalizedPhone : '',
           phoneNumber: hasValidPhone ? normalizedPhone : '',
@@ -1329,9 +1256,6 @@ export async function registerCloudAccountWithPhoneAndPassword(input: {
           educationHistory,
           schoolsAttended,
           avatarKey: 'avatar-parent',
-          bio: '',
-          photoUrl: '',
-          coverPhotoUrl: '',
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         },
@@ -1352,7 +1276,6 @@ export async function registerCloudAccountWithPhoneAndPassword(input: {
       }
       await batch.commit();
     } catch (error) {
-      await deleteUser(fbUser).catch(() => {});
       handleFirestoreError(error, OperationType.WRITE, `users/${uid}`);
     }
 
@@ -1647,7 +1570,7 @@ export async function sendCloudFreePasswordReset(
     return {
       ok: true,
       recoveryEmail: targetEmail,
-      message: `Password reset link sent to ${masked}. Step 1: check that inbox and its spam/junk folder. Step 2: open the Firebase email and follow its reset link. Step 3: return here and sign in with your new password. This resets the password on your existing account; your friends and chats stay saved.`,
+      message: `Password reset link sent to ${masked}. Check your inbox (and spam folder).`,
     };
   } catch (err) {
     return { ok: false, message: formatFirebaseEmailAuthError(err) };
@@ -1728,9 +1651,6 @@ export async function syncMemberProfileToCloud(
     profile.username || name.toLowerCase().replace(/[^a-z0-9_]/g, '') || uid.slice(0, 12),
     60
   );
-  const bio = clampStr(profile.bio || '', 1500);
-  const photoUrl = clampStr(profile.photoUrl || profile.avatarKey || '', 2048);
-  const coverPhotoUrl = clampStr(profile.coverPhotoUrl || '', 2048);
   const educationHistory = sanitizeEducationHistory(profile.educationHistory);
   const primaryEdu = educationHistory[0];
   const schoolName = clampStr(
@@ -1842,19 +1762,8 @@ export async function syncMemberProfileToCloud(
       educationHistory,
       schoolsAttended,
       avatarKey,
-      photoUrl,
-      coverPhotoUrl,
-      bio,
       role: cloudRole,
       accountKind,
-      ...(accountKind === 'org'
-        ? {
-            organizationCode: clampStr(profile.organizationCode || '', 40).toUpperCase(),
-            organizationType: profile.organizationType || '',
-            organizationName: clampStr(profile.organizationName || '', 120),
-            verifiedDomain: (firebaseUser.email?.split('@')[1] || '').toLowerCase(),
-          }
-        : {}),
       isOnline: Boolean(profile.isOnline),
       lastSeen,
       hideOnlineStatus: Boolean(profile.hideOnlineStatus),
@@ -1873,9 +1782,6 @@ export async function syncMemberProfileToCloud(
       searchFirstName: nameMeta.searchFirstName,
       searchSurname: nameMeta.searchSurname,
       username,
-      bio,
-      photoUrl,
-      coverPhotoUrl,
       schoolName,
       schoolLower,
       institutionLowers,
@@ -1884,14 +1790,6 @@ export async function syncMemberProfileToCloud(
       educationHistory,
       schoolsAttended,
       avatarKey,
-      ...(accountKind === 'org'
-        ? {
-            organizationCode: clampStr(profile.organizationCode || '', 40).toUpperCase(),
-            organizationType: profile.organizationType || '',
-            organizationName: clampStr(profile.organizationName || '', 120),
-            verifiedDomain: (firebaseUser.email?.split('@')[1] || '').toLowerCase(),
-          }
-        : {}),
       updatedAt: serverTimestamp(),
     });
   }
@@ -2014,11 +1912,6 @@ export async function syncMemberProfileToCloud(
             educationHistory,
             schoolsAttended,
             avatarKey,
-            username,
-            handle: username,
-            photoUrl,
-            coverPhotoUrl,
-            bio,
             ...(initialFcmTokens.length > 0
               ? { fcmToken: initialFcmTokens[0], fcmTokens: initialFcmTokens }
               : {}),
@@ -2055,11 +1948,6 @@ export async function syncMemberProfileToCloud(
             educationHistory,
             schoolsAttended,
             avatarKey,
-            username,
-            handle: username,
-            photoUrl,
-            coverPhotoUrl,
-            bio,
             updatedAt: serverTimestamp(),
           },
           { merge: true }
@@ -2176,11 +2064,6 @@ export async function syncMemberProfileToCloud(
           educationHistory,
           schoolsAttended,
           avatarKey,
-          username,
-          handle: username,
-          photoUrl,
-          coverPhotoUrl,
-          bio,
           ...(typeof window !== 'undefined'
             ? (() => {
                 try {
@@ -2222,11 +2105,6 @@ export async function syncMemberProfileToCloud(
           educationHistory,
           schoolsAttended,
           avatarKey,
-          username,
-          handle: username,
-          photoUrl,
-          coverPhotoUrl,
-          bio,
           updatedAt: serverTimestamp(),
         },
         { merge: true }
@@ -2469,9 +2347,6 @@ export interface CloudOwnAccountProfile {
   educationHistory?: EducationEntry[];
   schoolsAttended?: SchoolAttendedEntry[];
   avatarKey?: string;
-  photoUrl?: string;
-  coverPhotoUrl?: string;
-  bio?: string;
   role?: UserProfile['role'];
   accountKind?: 'public' | 'org';
 }
@@ -2604,11 +2479,7 @@ export async function fetchCloudOwnAccountProfile(
       searchName: resolvedName.searchName,
       searchFirstName: resolvedName.searchFirstName,
       searchSurname: resolvedName.searchSurname,
-      username: priv?.username
-        ? String(priv.username)
-        : pub?.username
-        ? String(pub.username)
-        : undefined,
+      username: pub?.username ? String(pub.username) : undefined,
       phone: normalizedPhone,
       normalizedPhone,
       phoneNumber: normalizedPhone,
@@ -2619,29 +2490,7 @@ export async function fetchCloudOwnAccountProfile(
       graduationYear: resolvedGradYear,
       educationHistory: resolvedHistory,
       schoolsAttended: resolvedSchoolsAttended,
-      avatarKey: priv?.avatarKey
-        ? String(priv.avatarKey)
-        : pub?.avatarKey
-        ? String(pub.avatarKey)
-        : 'avatar-parent',
-      photoUrl:
-        typeof priv?.photoUrl === 'string'
-          ? priv.photoUrl
-          : typeof pub?.photoUrl === 'string'
-          ? pub.photoUrl
-          : undefined,
-      coverPhotoUrl:
-        typeof priv?.coverPhotoUrl === 'string'
-          ? priv.coverPhotoUrl
-          : typeof pub?.coverPhotoUrl === 'string'
-          ? pub.coverPhotoUrl
-          : undefined,
-      bio:
-        typeof priv?.bio === 'string'
-          ? priv.bio
-          : typeof pub?.bio === 'string'
-          ? pub.bio
-          : undefined,
+      avatarKey: pub?.avatarKey ? String(pub.avatarKey) : 'avatar-parent',
       role: (pub?.role as UserProfile['role']) || 'Public / Parent / Elder',
       accountKind: pub?.accountKind === 'org' ? 'org' : 'public',
     };
@@ -4180,29 +4029,17 @@ export async function answerCloudCallSession(
 export async function updateCloudCallSessionStatus(
   callId: string,
   status: 'declined' | 'ended' | 'missed'
-): Promise<boolean> {
+): Promise<void> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified || !callId) return false;
+  if (!isFirebaseConfigured || !user?.emailVerified || !callId) return;
   const safeCallId = sanitizeSafeId(callId);
   try {
-    return await runTransaction(db, async (transaction) => {
-      const callRef = doc(db, 'calls', safeCallId);
-      const callSnap = await transaction.get(callRef);
-      if (!callSnap.exists()) return false;
-      const currentStatus = callSnap.data().status;
-      if (status === 'missed' && currentStatus !== 'ringing') return false;
-      if (currentStatus === 'missed' || currentStatus === 'declined' || currentStatus === 'ended') {
-        return false;
-      }
-      transaction.update(callRef, {
-        status,
-        updatedAt: serverTimestamp(),
-      });
-      return true;
+    await updateDoc(doc(db, 'calls', safeCallId), {
+      status,
+      updatedAt: serverTimestamp(),
     });
   } catch {
     // ignore if call already reached a terminal state
-    return false;
   }
 }
 
@@ -4430,23 +4267,9 @@ function normalizeSchoolInstitutionCategory(
   return pageType === 'university_department' ? 'University' : 'High School';
 }
 
-function normalizeOfficialPageKind(raw: unknown, legacyType?: unknown): OfficialPageKind {
-  if (raw === 'Company' || raw === 'Department' || raw === 'School') return raw;
-  if (legacyType === 'company') return 'Company';
-  if (legacyType === 'university_department') return 'Department';
-  return 'School';
-}
-
 function pageTypeToOrgType(pageType: OfficialPageCategory): OrganizationType {
   if (pageType === 'university_department') return 'University / College';
-  if (pageType === 'company') return 'Company';
   return 'School';
-}
-
-function pageKindToPageType(pageKind: OfficialPageKind): OfficialPageCategory {
-  if (pageKind === 'Company') return 'company';
-  if (pageKind === 'Department') return 'university_department';
-  return 'school';
 }
 
 function formatCloudPostTime(ts?: Timestamp | null): { label: string; iso: string } {
@@ -4472,10 +4295,11 @@ export function subscribeCloudOfficialPages(
     q,
     (snapshot) => {
       const list: OfficialPage[] = snapshot.docs
+        .filter((d) => d.data().pageType !== 'company')
         .map((d) => {
           const data = d.data();
-          const category = normalizeOfficialPageKind(data.category, data.pageType);
-          const pageType = pageKindToPageType(category);
+          const pageType: OfficialPageCategory =
+            data.pageType === 'university_department' ? 'university_department' : 'school';
           const location = String(data.location || 'South Africa');
           const provinceCity = data.provinceCity ? String(data.provinceCity) : location;
           const country = data.country ? String(data.country) : 'South Africa';
@@ -4485,24 +4309,18 @@ export function subscribeCloudOfficialPages(
           );
           return {
             id: d.id,
-            organizationCode: String(data.organizationCode || d.id.toUpperCase().slice(0, 14)),
-            name: String(data.officialName || data.name || 'Official Page'),
-            officialName: String(data.officialName || data.name || 'Official Page'),
+            organizationCode: d.id.toUpperCase().slice(0, 14),
+            name: String(data.name || 'Official School Page'),
             type: pageTypeToOrgType(pageType),
             pageType,
-            category,
             institutionCategory,
             country,
             provinceCity,
             institutionName: data.institutionName ? String(data.institutionName) : undefined,
             departmentName: data.departmentName ? String(data.departmentName) : undefined,
             location,
-            registrationId: String(data.registrationOrEmisNumber || 'CLOUD-VERIFIED'),
-            registrationOrEmisNumber: String(data.registrationOrEmisNumber || ''),
-            verifiedDomain: String(data.verifiedDomain || ''),
-            logoUrl: data.logoUrl ? String(data.logoUrl) : undefined,
-            coverUrl: data.coverUrl ? String(data.coverUrl) : undefined,
-            allowedDomains: data.verifiedDomain ? [String(data.verifiedDomain)] : [],
+            registrationId: 'CLOUD-VERIFIED',
+            allowedDomains: [],
             tagline: String(data.tagline || 'Official SchoolStage Page'),
             description: String(data.description || ''),
             followersCount: Number(data.followersCount) || 0,
@@ -4545,173 +4363,76 @@ export function subscribeCloudOfficialPagePosts(
 ): Unsubscribe {
   const user = auth.currentUser;
   if (!isFirebaseConfigured || !user) return () => {};
-  const mapDoc = (d: { id: string; data: () => Record<string, unknown> }): OfficialPagePost => {
-    const data = d.data();
-    const pageType: OfficialPageCategory =
-      data.category === 'Company' || data.pageType === 'company'
-        ? 'company'
-        : data.category === 'Department' || data.pageType === 'university_department'
-        ? 'university_department'
-        : 'school';
-    const formatted = formatCloudPostTime(data.createdAt as Timestamp | null);
-    return {
-      id: d.id,
-      pageId: String(data.pageId || ''),
-      organizationCode: String(data.pageId || '').toUpperCase().slice(0, 14),
-      organizationName: String(data.pageName || 'Official Page'),
-      organizationType: pageTypeToOrgType(pageType),
-      pageType,
-      departmentName: data.departmentName ? String(data.departmentName) : undefined,
-      categoryTag: data.categoryTag as OpportunityPostTag | undefined,
-      title: data.title ? String(data.title) : undefined,
-      authorName: String(data.authorName || 'Official Admin'),
-      authorEmail: '',
-      text: String(data.body || ''),
-      eventDateTime: data.eventDateTime ? String(data.eventDateTime) : undefined,
-      location: data.location ? String(data.location) : undefined,
-      targetDepartment: data.targetDepartment ? String(data.targetDepartment) : undefined,
-      applicationUrl: data.applicationUrl ? String(data.applicationUrl) : undefined,
-      mediaType:
-        data.mediaType === 'image' || data.mediaType === 'video' ? data.mediaType : 'none',
-      mediaUrl: data.mediaUrl ? String(data.mediaUrl) : undefined,
-      verifiedLocation:
-        data.verifiedLocation &&
-        typeof data.verifiedLocation === 'object' &&
-        typeof (data.verifiedLocation as Record<string, unknown>).latitude === 'number' &&
-        typeof (data.verifiedLocation as Record<string, unknown>).longitude === 'number' &&
-        typeof (data.verifiedLocation as Record<string, unknown>).timestamp === 'string'
-          ? {
-              latitude: (data.verifiedLocation as { latitude: number }).latitude,
-              longitude: (data.verifiedLocation as { longitude: number }).longitude,
-              timestamp: (data.verifiedLocation as { timestamp: string }).timestamp,
-            }
-          : undefined,
-      verificationStatus:
-        data.verificationStatus === 'verified' || data.verificationStatus === 'unverified'
-          ? data.verificationStatus
-          : undefined,
-      likesCount: Number(data.likesCount) || 0,
-      likedByCurrentUser: false,
-      replies: [],
-      createdAt: formatted.label,
-      createdAtIso: formatted.iso,
-      source: 'cloud',
-    };
-  };
-  const nestedPath = 'officialPages/{pageId}/posts';
-  const legacyPath = 'officialPagePosts';
-  const legacyQuery = query(
-    collection(db, legacyPath),
+  const path = 'officialPagePosts';
+  const q = query(
+    collection(db, path),
     where('visibility', '==', 'public'),
     limit(60)
   );
-  let legacyPosts: OfficialPagePost[] = [];
-  const nestedPostsByPage = new Map<string, OfficialPagePost[]>();
-  const nestedUnsubs = new Map<string, Unsubscribe>();
-  const pendingInitialPageIds = new Set<string>();
-  let pagesReady = false;
-  let legacyReady = false;
   let initialized = false;
-  const seenPostKeys = new Set<string>();
-  const emitPosts = () => {
-    const merged = new Map<string, OfficialPagePost>();
-    for (const post of [...legacyPosts, ...Array.from(nestedPostsByPage.values()).flat()]) {
-      merged.set(`${post.pageId}:${post.id}`, post);
-    }
-    onPosts(
-      Array.from(merged.values()).sort((a, b) =>
-        (b.createdAtIso || '').localeCompare(a.createdAtIso || '')
-      )
-    );
-  };
-  const readyForNotifications = () => {
-    if (pagesReady && legacyReady && pendingInitialPageIds.size === 0) {
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const mapDoc = (d: { id: string; data: () => Record<string, unknown> }): OfficialPagePost => {
+        const data = d.data();
+        const pageType: OfficialPageCategory =
+          data.pageType === 'university_department' ? 'university_department' : 'school';
+        const formatted = formatCloudPostTime(data.createdAt as Timestamp | null);
+        return {
+          id: d.id,
+          pageId: String(data.pageId || ''),
+          organizationCode: String(data.pageId || '').toUpperCase().slice(0, 14),
+          organizationName: String(data.pageName || 'Official School Page'),
+          organizationType: pageTypeToOrgType(pageType),
+          pageType,
+          departmentName: data.departmentName ? String(data.departmentName) : undefined,
+          categoryTag: data.categoryTag as OpportunityPostTag | undefined,
+          title: data.title ? String(data.title) : undefined,
+          authorName: String(data.authorName || 'Official Admin'),
+          authorEmail: '',
+          text: String(data.body || ''),
+          eventDateTime: data.eventDateTime ? String(data.eventDateTime) : undefined,
+          location: data.location ? String(data.location) : undefined,
+          targetDepartment: data.targetDepartment ? String(data.targetDepartment) : undefined,
+          applicationUrl: data.applicationUrl ? String(data.applicationUrl) : undefined,
+          mediaType:
+            data.mediaType === 'image' || data.mediaType === 'video' ? data.mediaType : 'none',
+          mediaUrl: data.mediaUrl ? String(data.mediaUrl) : undefined,
+          likesCount: Number(data.likesCount) || 0,
+          likedByCurrentUser: false,
+          replies: [],
+          createdAt: formatted.label,
+          createdAtIso: formatted.iso,
+          source: 'cloud',
+        };
+      };
+
+      const posts = snapshot.docs
+        .filter((d) => d.data().pageType !== 'company')
+        .map(mapDoc)
+        .sort((a, b) => (b.createdAtIso || '').localeCompare(a.createdAtIso || ''));
+      onPosts(posts);
+
+      if (initialized && onNewPostAdded) {
+        snapshot.docChanges().forEach((change) => {
+          if (change.type !== 'added') return;
+          const data = change.doc.data();
+          if (data.pageType === 'company') return;
+          if (String(data.authorUid || '') === user.uid) return;
+          onNewPostAdded(mapDoc(change.doc));
+        });
+      }
       initialized = true;
-    }
-  };
-  const handlePostChanges = (
-    snapshot: QuerySnapshot<DocumentData>,
-    initialSnapshot: boolean
-  ) => {
-    if (initialized && !initialSnapshot && onNewPostAdded) {
-      snapshot.docChanges().forEach((change) => {
-        if (change.type !== 'added') return;
-        const post = mapDoc(change.doc);
-        const key = `${post.pageId}:${post.id}`;
-        if (seenPostKeys.has(key)) return;
-        seenPostKeys.add(key);
-        if (String(change.doc.data().authorUid || '') !== user.uid) onNewPostAdded(post);
-      });
-    } else {
-      snapshot.docs.forEach((d) => {
-        const post = mapDoc(d);
-        seenPostKeys.add(`${post.pageId}:${post.id}`);
-      });
-    }
-  };
-  const unsubscribePageDirectory = onSnapshot(
-    query(collection(db, 'officialPages'), where('visibility', '==', 'public'), limit(60)),
-    (snapshot) => {
-      const pageIds = new Set(snapshot.docs.map((page) => page.id));
-      for (const [pageId, unsubscribe] of nestedUnsubs) {
-        if (pageIds.has(pageId)) continue;
-        unsubscribe();
-        nestedUnsubs.delete(pageId);
-        nestedPostsByPage.delete(pageId);
-        pendingInitialPageIds.delete(pageId);
-      }
-      for (const pageId of pageIds) {
-        if (nestedUnsubs.has(pageId)) continue;
-        pendingInitialPageIds.add(pageId);
-        const postsPath = `officialPages/${pageId}/posts`;
-        const unsubscribe = onSnapshot(
-          query(
-            collection(db, 'officialPages', pageId, 'posts'),
-            where('visibility', '==', 'public'),
-            limit(60)
-          ),
-          (postsSnapshot) => {
-            const initialSnapshot = pendingInitialPageIds.delete(pageId);
-            nestedPostsByPage.set(pageId, postsSnapshot.docs.map(mapDoc));
-            handlePostChanges(postsSnapshot, initialSnapshot);
-            emitPosts();
-            readyForNotifications();
-          },
-          (error) => handleFirestoreError(error, OperationType.LIST, postsPath)
-        );
-        nestedUnsubs.set(pageId, unsubscribe);
-      }
-      pagesReady = true;
-      emitPosts();
-      readyForNotifications();
     },
-    (error) => handleFirestoreError(error, OperationType.LIST, 'officialPages')
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
   );
-  const unsubscribeLegacy = onSnapshot(
-    legacyQuery,
-    (snapshot) => {
-      const initialSnapshot = !legacyReady;
-      legacyReady = true;
-      legacyPosts = snapshot.docs.map(mapDoc);
-      handlePostChanges(snapshot, initialSnapshot);
-      emitPosts();
-      readyForNotifications();
-    },
-    (error) => handleFirestoreError(error, OperationType.LIST, legacyPath)
-  );
-  return () => {
-    unsubscribePageDirectory();
-    unsubscribeLegacy();
-    nestedUnsubs.forEach((unsubscribe) => unsubscribe());
-  };
 }
 
 export async function createCloudOfficialPage(input: {
   name: string;
-  category: OfficialPageKind;
-  organizationCode: string;
-  registrationOrEmisNumber: string;
-  verifiedDomain: string;
+  pageType: OfficialPageCategory;
   institutionCategory?: SchoolInstitutionCategory;
   country?: string;
   provinceCity?: string;
@@ -4720,57 +4441,13 @@ export async function createCloudOfficialPage(input: {
   location?: string;
   tagline?: string;
   description?: string;
-  logoUrl?: string;
-  coverUrl?: string;
 }): Promise<string | null> {
   const user = auth.currentUser;
   if (!isFirebaseConfigured || !user?.emailVerified) return null;
   const uid = sanitizeSafeId(user.uid);
   const path = 'officialPages';
-  const publicProfile = await getDoc(doc(db, 'public_profiles', uid));
-  if (!publicProfile.exists()) return null;
-  const profileData = publicProfile.data();
-  const expectedType =
-    input.category === 'School'
-      ? 'School'
-      : input.category === 'Company'
-      ? 'Company'
-      : 'University / College';
-  if (
-    profileData.accountKind !== 'org' ||
-    profileData.organizationType !== expectedType ||
-    profileData.organizationCode !== clampStr(input.organizationCode, 40).toUpperCase() ||
-    (input.category !== 'Department' &&
-      profileData.organizationName !== clampStr(input.name, 120)) ||
-    (input.category === 'Department' &&
-      profileData.organizationName !== clampStr(input.institutionName || '', 120))
-  ) {
-    return null;
-  }
-  const verifiedDomain = clampStr(input.verifiedDomain, 255).toLowerCase();
-  const authenticatedDomain = (user.email?.split('@')[1] || '').trim().toLowerCase();
-  const registrationOrEmisNumber = clampStr(input.registrationOrEmisNumber, 120);
-  const organizationCode = clampStr(input.organizationCode, 40).toUpperCase();
-  const registeredOrganization = findOrganizationByCode(organizationCode);
-  if (
-    !verifiedDomain ||
-    verifiedDomain !== authenticatedDomain ||
-    profileData.verifiedDomain !== verifiedDomain ||
-    !registrationOrEmisNumber ||
-    !organizationCode
-  ) {
-    return null;
-  }
-  if (
-    registeredOrganization &&
-    (registeredOrganization.type !== expectedType ||
-      registeredOrganization.registrationId !== registrationOrEmisNumber ||
-      !registeredOrganization.allowedDomains.includes(verifiedDomain))
-  ) {
-    return null;
-  }
-  const safeCategory = input.category;
-  const safePageType = pageKindToPageType(safeCategory);
+  const safePageType: OfficialPageCategory =
+    input.pageType === 'university_department' ? 'university_department' : 'school';
   const institutionCategory = normalizeSchoolInstitutionCategory(
     input.institutionCategory,
     safePageType
@@ -4778,27 +4455,16 @@ export async function createCloudOfficialPage(input: {
   const country = clampStr(input.country || 'South Africa', 80) || 'South Africa';
   const provinceCity =
     clampStr(input.provinceCity || input.location || 'South Africa', 120) || 'South Africa';
-  const officialName = clampStr(input.name, 120);
-  if (!officialName) return null;
-  if (registeredOrganization && safeCategory === 'School' && officialName !== registeredOrganization.name) {
-    return null;
-  }
+  const schoolName = clampStr(input.name, 120) || 'SchoolStage School';
 
   try {
     const docRef = await addDoc(collection(db, path), {
-      name: officialName,
-      officialName,
-      category: safeCategory,
-      organizationCode,
-      registrationOrEmisNumber,
-      verifiedDomain,
-      logoUrl: clampStr(input.logoUrl || '', 2048),
-      coverUrl: clampStr(input.coverUrl || '', 2048),
+      name: schoolName,
       pageType: safePageType,
       institutionCategory,
       country,
       provinceCity,
-      institutionName: clampStr(input.institutionName || officialName, 120),
+      institutionName: clampStr(input.institutionName || schoolName, 120),
       departmentName: clampStr(input.departmentName || '', 120),
       location: clampStr(input.location || provinceCity, 120),
       tagline: clampStr(input.tagline || 'Official Updates & Opportunities', 200),
@@ -4811,20 +4477,18 @@ export async function createCloudOfficialPage(input: {
       updatedAt: serverTimestamp(),
     });
 
-    if (safeCategory === 'School') {
-      await setDoc(doc(db, 'schools', docRef.id), {
-        name: officialName,
-        institutionCategory,
-        country,
-        provinceCity,
-        verified: true,
-        coordinatorUids: [uid],
-        createdByUid: uid,
-        visibility: 'public',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
+    await setDoc(doc(db, 'schools', docRef.id), {
+      name: schoolName,
+      institutionCategory,
+      country,
+      provinceCity,
+      verified: true,
+      coordinatorUids: [uid],
+      createdByUid: uid,
+      visibility: 'public',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
 
     return docRef.id;
   } catch (error) {
@@ -4835,7 +4499,7 @@ export async function createCloudOfficialPage(input: {
 
 export async function toggleCloudFollowOfficialPage(
   page: OfficialPage,
-  shouldFollow: boolean
+  currentlyFollowing: boolean
 ): Promise<void> {
   const user = auth.currentUser;
   if (!isFirebaseConfigured || !user) return;
@@ -4843,64 +4507,34 @@ export async function toggleCloudFollowOfficialPage(
   const safePageId = sanitizeSafeId(page.id);
   const edgeRef = doc(db, 'users', uid, 'followedPages', safePageId);
   const pageRef = doc(db, 'officialPages', safePageId);
-  const followerRef = doc(db, 'officialPages', safePageId, 'followers', uid);
-  const userRef = doc(db, 'users', uid);
 
   try {
-    await runTransaction(db, async (transaction) => {
-      const [pageSnap, edgeSnap, followerSnap, userSnap] = await Promise.all([
-        transaction.get(pageRef),
-        transaction.get(edgeRef),
-        transaction.get(followerRef),
-        transaction.get(userRef),
-      ]);
-      if (!pageSnap.exists()) throw new Error('Official page not found.');
-      const following = edgeSnap.exists();
-      const followersCount = Math.max(0, Number(pageSnap.data().followersCount) || 0);
-
-      if (following && !shouldFollow) {
-        transaction.delete(edgeRef);
-        if (followerSnap.exists()) transaction.delete(followerRef);
-        transaction.update(pageRef, {
-          followersCount: Math.max(0, followersCount - 1),
-          updatedAt: serverTimestamp(),
-        });
-        return;
-      }
-
-      const userData = userSnap.exists() ? userSnap.data() : {};
-      if (!following) {
-        transaction.set(edgeRef, {
-          ownerUid: uid,
-          pageId: safePageId,
-          pageName: clampStr(page.name, 120) || 'Official Page',
-          pageType: page.pageType || 'school',
-          createdAt: serverTimestamp(),
-        });
-      }
-      if (!followerSnap.exists()) {
-        transaction.set(followerRef, {
-          ownerUid: uid,
-          pageId: safePageId,
-          displayName: clampStr(
-            String(userData.fullName || userData.name || user.displayName || 'SchoolStage Member'),
-            80
-          ),
-          handle: clampStr(String(userData.handle || userData.username || ''), 80),
-          photoUrl: clampStr(String(userData.photoUrl || userData.avatarKey || ''), 2048),
-          createdAt: serverTimestamp(),
-        });
-      }
-      if (!following) {
-        transaction.update(pageRef, {
-          followersCount: followersCount + 1,
-          updatedAt: serverTimestamp(),
-        });
-      }
-    });
+    const pageSnap = await getDoc(pageRef);
+    if (!pageSnap.exists()) return;
+    const currentCount = Number(pageSnap.data().followersCount) || 0;
+    const batch = writeBatch(db);
+    if (currentlyFollowing) {
+      batch.delete(edgeRef);
+      batch.update(pageRef, {
+        followersCount: Math.max(0, currentCount - 1),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(edgeRef, {
+        ownerUid: uid,
+        pageId: safePageId,
+        pageName: clampStr(page.name, 120) || 'Official Page',
+        pageType: page.pageType || 'school',
+        createdAt: serverTimestamp(),
+      });
+      batch.update(pageRef, {
+        followersCount: currentCount + 1,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `officialPages/${safePageId}`);
-    throw error;
   }
 }
 
@@ -4915,43 +4549,18 @@ export async function publishCloudOfficialPagePost(input: {
   applicationUrl?: string;
   mediaType?: 'none' | 'image' | 'video';
   mediaUrl?: string;
-  mediaCaption?: string;
   authorName: string;
-  verifiedLocation?: { latitude: number; longitude: number; timestamp: string };
 }): Promise<string | null> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user) return null;
+  if (!isFirebaseConfigured || !user?.emailVerified) return null;
   const uid = sanitizeSafeId(user.uid);
   const safePageId = sanitizeSafeId(input.page.id);
-  const path = `officialPages/${safePageId}/posts`;
+  const path = 'officialPagePosts';
   try {
-    const pageSnap = await getDoc(doc(db, 'officialPages', safePageId));
-    if (!pageSnap.exists()) return null;
-    const pageData = pageSnap.data();
-    const category = normalizeOfficialPageKind(pageData.category, pageData.pageType);
-    if (pageData.createdByUid !== uid || pageData.verified !== true) return null;
-    const verifiedLocation = input.verifiedLocation;
-    if (category !== 'School') {
-      const matchText = `${input.title} ${input.body} ${input.mediaCaption || ''}`.toLowerCase();
-      const identity = [
-        pageData.registrationOrEmisNumber,
-        pageData.verifiedDomain,
-      ]
-        .map((value) => (typeof value === 'string' ? value.trim().toLowerCase() : ''))
-        .filter((value) => value.length >= 4);
-      if (
-        !user.emailVerified ||
-        !verifiedLocation ||
-        !identity.some((value) => matchText.includes(value))
-      ) {
-        return null;
-      }
-    }
     const docRef = await addDoc(collection(db, path), {
       pageId: safePageId,
-      pageName: clampStr(String(pageData.officialName || pageData.name || input.page.name), 120) || 'Official Page',
-      category,
-      pageType: pageKindToPageType(category),
+      pageName: clampStr(input.page.name, 120) || 'Official Page',
+      pageType: input.page.pageType || 'school',
       departmentName: clampStr(input.page.departmentName || input.targetDepartment || '', 120),
       categoryTag: input.categoryTag,
       title: clampStr(input.title, 160) || 'Official Announcement',
@@ -4962,8 +4571,6 @@ export async function publishCloudOfficialPagePost(input: {
       applicationUrl: clampStr(input.applicationUrl || '', 500),
       mediaUrl: clampStr(input.mediaUrl || '', 2048),
       mediaType: input.mediaType === 'image' || input.mediaType === 'video' ? input.mediaType : 'none',
-      mediaCaption: clampStr(input.mediaCaption || '', 255),
-      ...(verifiedLocation ? { verifiedLocation, verificationStatus: 'verified' } : {}),
       authorUid: uid,
       authorName: clampStr(input.authorName || user.displayName || 'Official Admin', 80),
       likesCount: 0,
@@ -4978,22 +4585,15 @@ export async function publishCloudOfficialPagePost(input: {
 }
 
 export async function toggleCloudLikeOfficialPagePost(
-  pageId: string,
   postId: string,
   nextLikesCount: number
 ): Promise<void> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user || !postId || !pageId) return;
+  if (!isFirebaseConfigured || !user?.emailVerified || !postId) return;
   const safeId = sanitizeSafeId(postId);
-  const safePageId = sanitizeSafeId(pageId);
-  const path = `officialPages/${safePageId}/posts/${safeId}`;
+  const path = `officialPagePosts/${safeId}`;
   try {
-    const nestedRef = doc(db, 'officialPages', safePageId, 'posts', safeId);
-    const nestedSnap = await getDoc(nestedRef);
-    const postRef = nestedSnap.exists()
-      ? nestedRef
-      : doc(db, 'officialPagePosts', safeId);
-    await updateDoc(postRef, {
+    await updateDoc(doc(db, 'officialPagePosts', safeId), {
       likesCount: Math.max(0, Math.trunc(nextLikesCount)),
       updatedAt: serverTimestamp(),
     });
@@ -6486,33 +6086,6 @@ export async function respondCloudFriendRequest(
   }
 }
 
-export async function cancelCloudFriendRequest(
-  requestId: string
-): Promise<{ ok: boolean; error?: string }> {
-  const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user) {
-    return { ok: false, error: 'Sign in to cancel friend requests.' };
-  }
-  if (!requestId || !SAFE_ID_REGEX.test(requestId)) {
-    return { ok: false, error: 'Invalid friend request ID.' };
-  }
-  const path = `${FRIEND_REQUESTS_COLLECTION}/${requestId}`;
-  try {
-    const requestRef = doc(db, FRIEND_REQUESTS_COLLECTION, requestId);
-    const requestSnap = await getDoc(requestRef);
-    if (!requestSnap.exists()) return { ok: true };
-    const requestData = requestSnap.data();
-    if (requestData.senderId !== user.uid || requestData.status !== 'pending') {
-      return { ok: false, error: 'Only the sender can cancel a pending request.' };
-    }
-    await deleteDoc(requestRef);
-    return { ok: true };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-    return { ok: false, error: 'Could not cancel friend request.' };
-  }
-}
-
 export function subscribeCloudFriendRequests(
   userUid: string,
   handlers: {
@@ -6738,21 +6311,11 @@ export async function saveCloudSavedFriend(
   if (!uid || !safeFriendId || safeFriendId === uid) return false;
 
   try {
+
     const ownerRef = doc(db, 'users', uid);
     const ownerSnap = await getDoc(ownerRef);
-    const friendPath = `users/${uid}/friends/${safeFriendId}`;
-    const friendRef = doc(db, 'users', uid, 'friends', safeFriendId);
-    const batch = writeBatch(db);
     if (!ownerSnap.exists()) {
-      batch.set(ownerRef, {
-        ...buildValidTokenOwnerDoc(uid, '', localProfile),
-        friends: [safeFriendId],
-      });
-    } else {
-      batch.update(ownerRef, {
-        friends: arrayUnion(safeFriendId),
-        updatedAt: serverTimestamp(),
-      });
+      await setDoc(ownerRef, buildValidTokenOwnerDoc(uid, '', localProfile), { merge: true });
     }
     const cleanName = clampStr((friend.name || '').trim() || 'SchoolStage Friend', 80);
     const cleanHandle = clampStr((friend.handle || '').trim(), 80);
@@ -6764,8 +6327,8 @@ export async function saveCloudSavedFriend(
         ? Math.max(0, Math.floor(friend.lastTimestamp))
         : 0;
 
-    batch.set(
-      friendRef,
+    await setDoc(
+      doc(db, 'users', uid, 'friends', safeFriendId),
       {
         id: safeFriendId,
         friendId: safeFriendId,
@@ -6780,14 +6343,18 @@ export async function saveCloudSavedFriend(
       },
       { merge: true }
     );
-    await batch.commit();
-    return true;
-  } catch (error) {
-    try {
-      handleFirestoreError(error, OperationType.WRITE, `users/${uid}/friends/${safeFriendId}`);
-    } catch {
-      // Preserve the false result if structured error reporting throws.
+    const ownerData = ownerSnap.exists() ? (ownerSnap.data() as Record<string, unknown>) : null;
+    const existingFriendsArr = Array.isArray(ownerData?.friends) ? ownerData.friends : [];
+    if (!existingFriendsArr.includes(safeFriendId)) {
+      await updateDoc(ownerRef, {
+        friends: arrayUnion(safeFriendId),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {
+        // ignore if user doc is not ready yet for friends array update
+      });
     }
+    return true;
+  } catch {
     return false;
   }
 }
