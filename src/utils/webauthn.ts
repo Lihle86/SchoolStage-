@@ -3,6 +3,7 @@ import type {
   OrgAuthSessionPayload,
   PublicAuthSessionPayload,
 } from '../components/OrgAuthLayout';
+import { saveCloudUserBiometricCredential } from '../services/firebaseCloud';
 
 export const BIOMETRIC_CHROME_MESSAGE =
   'Fingerprint unlock requires opening schoolstages.org directly in Chrome or Safari (outside an embedded preview)';
@@ -21,6 +22,16 @@ export function triggerFailureVibration(): void {
   try {
     if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
       navigator.vibrate(300);
+    }
+  } catch {
+    // Ignore vibration restrictions on unsupported environments
+  }
+}
+
+function triggerScanVibration(): void {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(80);
     }
   } catch {
     // Ignore vibration restrictions on unsupported environments
@@ -91,7 +102,7 @@ export function uint8ArrayToBase64(buffer: ArrayBuffer | Uint8Array): string {
   return window.btoa(binary);
 }
 
-export function base64ToUint8Array(base64Input: string): Uint8Array {
+export function base64ToUint8Array(base64Input: string): Uint8Array<ArrayBuffer> {
   const normalized = base64Input.trim().replace(/-/g, '+').replace(/_/g, '/');
   const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
   const binary = window.atob(padded);
@@ -102,8 +113,12 @@ export function base64ToUint8Array(base64Input: string): Uint8Array {
   return bytes;
 }
 
-function bufferToBase64Url(buffer: ArrayBuffer | Uint8Array): string {
-  return uint8ArrayToBase64(buffer)
+function bufferToBase64Url(buffer: BufferSource): string {
+  const bytes =
+    buffer instanceof ArrayBuffer
+      ? new Uint8Array(buffer)
+      : new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  return uint8ArrayToBase64(bytes)
     .replace(/\+/g, '-')
     .replace(/\//g, '_')
     .replace(/=+$/g, '');
@@ -198,32 +213,76 @@ export async function registerHardwareFingerprint(
   }
 
   try {
-    const challenge = crypto.getRandomValues(new Uint8Array(32));
-    const userName = user.phone?.trim() || user.email?.trim() || user.id;
+    if (!authSessionToken.trim()) {
+      return { ok: false, error: 'Sign in to your account before registering a fingerprint.' };
+    }
+    const optionsRes = await fetch('/api/auth/webauthn/register-options', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authSessionToken}`,
+      },
+      body: JSON.stringify({ rpId: window.location.hostname }),
+    });
+    const optionsData = (await optionsRes.json().catch(() => ({}))) as {
+      challengeId?: string;
+      options?: {
+        challenge?: string;
+        rp?: PublicKeyCredentialRpEntity;
+        user?: PublicKeyCredentialUserEntity & { id: string };
+        pubKeyCredParams?: PublicKeyCredentialParameters[];
+        timeout?: number;
+        attestation?: AttestationConveyancePreference;
+        authenticatorSelection?: AuthenticatorSelectionCriteria;
+        excludeCredentials?: Array<{
+          id: string;
+          type: 'public-key';
+          transports?: AuthenticatorTransport[];
+        }>;
+      };
+      error?: string;
+    };
+    if (
+      !optionsRes.ok ||
+      !optionsData.challengeId ||
+      !optionsData.options?.challenge ||
+      !optionsData.options.user
+    ) {
+      return {
+        ok: false,
+        error: optionsData.error || 'Could not securely prepare fingerprint registration.',
+      };
+    }
+    const serverOptions = optionsData.options;
+    const serverChallenge = serverOptions.challenge;
+    const serverUser = serverOptions.user;
+    const rp = serverOptions.rp;
+    const pubKeyCredParams = serverOptions.pubKeyCredParams;
+    if (!serverChallenge || !serverUser || !rp || !pubKeyCredParams?.length) {
+      return { ok: false, error: 'Could not securely prepare fingerprint registration.' };
+    }
     const publicKeyOptions: PublicKeyCredentialCreationOptions = {
-      challenge,
-      rp: {
-        name: 'SchoolStage',
-        id: window.location.hostname,
-      },
+      challenge: base64ToUint8Array(serverChallenge),
+      rp,
       user: {
-        id: new TextEncoder().encode(user.id),
-        name: userName,
-        displayName: user.name || userName,
+        ...serverUser,
+        id: base64ToUint8Array(serverUser.id),
       },
-      pubKeyCredParams: [
-        { type: 'public-key', alg: -7 },
-        { type: 'public-key', alg: -257 },
-      ],
+      pubKeyCredParams,
       authenticatorSelection: {
         authenticatorAttachment: 'platform',
         userVerification: 'required',
-        residentKey: 'preferred',
+        residentKey: serverOptions.authenticatorSelection?.residentKey || 'preferred',
       },
-      timeout: 60000,
-      attestation: 'none',
+      timeout: serverOptions.timeout || 60000,
+      attestation: serverOptions.attestation || 'none',
+      excludeCredentials: (serverOptions.excludeCredentials || []).map((descriptor) => ({
+        ...descriptor,
+        id: base64ToUint8Array(descriptor.id),
+      })),
     };
 
+    triggerScanVibration();
     const credential = (await navigator.credentials.create({
       publicKey: publicKeyOptions,
     })) as PublicKeyCredential | null;
@@ -252,79 +311,88 @@ export async function registerHardwareFingerprint(
     const transports =
       typeof response.getTransports === 'function' ? response.getTransports() : ['internal'];
 
-    if (authSessionToken && authSessionToken.trim()) {
-      try {
-        const verifyRes = await fetch('/api/auth/webauthn/register-verify', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${authSessionToken}`,
-          },
-          body: JSON.stringify({
-            rpId: window.location.hostname,
-            rawIdBase64,
-            credentialId,
-            clientDataJSON: bufferToBase64Url(response.clientDataJSON),
-            attestationObject: bufferToBase64Url(response.attestationObject),
-            publicKeySpki: spkiBuffer ? bufferToBase64Url(spkiBuffer) : undefined,
-            publicKeyAlgorithm: spkiAlgorithm,
-            transports,
-          }),
-        });
+    const verifyRes = await fetch('/api/auth/webauthn/register-verify', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authSessionToken}`,
+      },
+      body: JSON.stringify({
+        challengeId: optionsData.challengeId,
+        rpId: window.location.hostname,
+        rawIdBase64,
+        credentialId,
+        clientDataJSON: bufferToBase64Url(response.clientDataJSON),
+        attestationObject: bufferToBase64Url(response.attestationObject),
+        publicKeySpki: spkiBuffer ? bufferToBase64Url(spkiBuffer) : undefined,
+        publicKeyAlgorithm: spkiAlgorithm,
+        transports,
+      }),
+    });
 
-        const verifyData = (await verifyRes.json().catch(() => ({}))) as {
-          verified?: boolean;
-          credentialId?: string;
-          rawIdBase64?: string;
-          fingerprintRawId?: string;
-          registeredFingerprintId?: string;
-          biometricEnabled?: boolean;
-          hasHardwareCredential?: boolean;
-          error?: string;
-        };
+    const verifyData = (await verifyRes.json().catch(() => ({}))) as {
+      verified?: boolean;
+      credentialId?: string;
+      rawIdBase64?: string;
+      fingerprintRawId?: string;
+      registeredFingerprintId?: string;
+      biometricEnabled?: boolean;
+      hasHardwareCredential?: boolean;
+      publicKeySpkiBase64?: string;
+      publicKeyAlgorithm?: number;
+      rpId?: string;
+      transports?: string[];
+      error?: string;
+    };
 
-        if (verifyRes.status === 409) {
-          triggerFailureVibration();
-          return {
-            ok: false,
-            error:
-              verifyData.error ||
-              '1 Fingerprint is already registered on this account. Use "Reset / Change Finger" with your password first.',
-          };
-        }
-
-        if (verifyRes.ok && verifyData.verified) {
-          triggerSuccessVibration();
-          const savedRawId =
-            verifyData.registeredFingerprintId ||
-            verifyData.rawIdBase64 ||
-            verifyData.fingerprintRawId ||
-            rawIdBase64;
-          return {
-            ok: true,
-            credentialId: verifyData.credentialId || credentialId,
-            rawIdBase64: savedRawId,
-            fingerprintRawId: savedRawId,
-            registeredFingerprintId: savedRawId,
-            biometricEnabled: Boolean(verifyData.biometricEnabled),
-            hasHardwareCredential: Boolean(verifyData.hasHardwareCredential),
-          };
-        }
-      } catch {
-        // Fall back to saving credential ID locally on this device
-      }
+    if (verifyRes.status === 409) {
+      triggerFailureVibration();
+      return {
+        ok: false,
+        error:
+          verifyData.error ||
+          '1 Fingerprint is already registered on this account. Use "Reset / Change Finger" with your password first.',
+      };
     }
 
-    triggerSuccessVibration();
-    return {
-      ok: true,
-      credentialId,
-      rawIdBase64,
-      fingerprintRawId: rawIdBase64,
-      registeredFingerprintId: rawIdBase64,
-      biometricEnabled: true,
-      hasHardwareCredential: true,
-    };
+    if (verifyRes.ok && verifyData.verified) {
+      const savedToAccount = await saveCloudUserBiometricCredential({
+        userId: user.id,
+        credentialId: verifyData.credentialId || credentialId,
+        publicKeySpkiBase64:
+          verifyData.publicKeySpkiBase64 ||
+          (spkiBuffer ? uint8ArrayToBase64(spkiBuffer) : ''),
+        algorithm: verifyData.publicKeyAlgorithm ?? spkiAlgorithm,
+        rpId: verifyData.rpId || window.location.hostname,
+        transports: verifyData.transports || transports,
+      });
+      if (!savedToAccount) {
+        triggerFailureVibration();
+        return {
+          ok: false,
+          error:
+            'The fingerprint was verified, but this Firebase account could not securely save its credential. Sign in again and retry registration.',
+        };
+      }
+      triggerSuccessVibration();
+      const savedRawId =
+        verifyData.registeredFingerprintId ||
+        verifyData.rawIdBase64 ||
+        verifyData.fingerprintRawId ||
+        rawIdBase64;
+      return {
+        ok: true,
+        credentialId: verifyData.credentialId || credentialId,
+        rawIdBase64: savedRawId,
+        fingerprintRawId: savedRawId,
+        registeredFingerprintId: savedRawId,
+        biometricEnabled: Boolean(verifyData.biometricEnabled),
+        hasHardwareCredential: Boolean(verifyData.hasHardwareCredential),
+      };
+    }
+
+    triggerFailureVibration();
+    return { ok: false, error: 'Could not verify fingerprint registration with your account.' };
   } catch (err) {
     triggerFailureVibration();
     return { ok: false, error: formatWebAuthnError(err) };
@@ -373,23 +441,66 @@ export async function loginWithHardwareFingerprint(
   }
 
   try {
-    const challenge = crypto.getRandomValues(new Uint8Array(32));
-    const allowCredentials: PublicKeyCredentialDescriptor[] = [
-      {
-        id: base64ToUint8Array(singleCredentialId) as BufferSource,
-        type: 'public-key',
-        transports: ['internal'],
-      },
-    ];
-
+    const optionsRes = await fetch('/api/auth/webauthn/login-options', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        rpId: window.location.hostname,
+        credentialId: bufferToBase64Url(base64ToUint8Array(singleCredentialId)),
+      }),
+    });
+    const optionsData = (await optionsRes.json().catch(() => ({}))) as {
+      challengeId?: string;
+      options?: {
+        challenge?: string;
+        rpId?: string;
+        timeout?: number;
+        userVerification?: UserVerificationRequirement;
+        allowCredentials?: Array<{
+          id: string;
+          type: 'public-key';
+          transports?: AuthenticatorTransport[];
+        }>;
+      };
+      error?: string;
+    };
+    if (
+      !optionsRes.ok ||
+      !optionsData.challengeId ||
+      !optionsData.options?.challenge ||
+      !optionsData.options.allowCredentials?.length
+    ) {
+      return {
+        ok: false,
+        error: optionsData.error || 'Could not securely prepare fingerprint sign-in.',
+      };
+    }
+    const allowCredentials: PublicKeyCredentialDescriptor[] =
+      optionsData.options.allowCredentials.map((credential) => ({
+        ...credential,
+        id: base64ToUint8Array(credential.id),
+      }));
+    const serverLoginOptions = optionsData.options;
+    const serverChallenge = serverLoginOptions.challenge;
+    if (!serverChallenge) {
+      return { ok: false, error: 'Could not securely prepare fingerprint sign-in.' };
+    }
+    const expectedId = bufferToBase64Url(base64ToUint8Array(singleCredentialId));
+    if (!allowCredentials.some((credential) => bufferToBase64Url(credential.id) === expectedId)) {
+      return {
+        ok: false,
+        error: 'This fingerprint credential does not match the selected account.',
+      };
+    }
     const requestOptions: PublicKeyCredentialRequestOptions = {
-      challenge,
-      rpId: window.location.hostname,
-      userVerification: 'required',
-      timeout: 60000,
+      challenge: base64ToUint8Array(serverChallenge),
+      rpId: serverLoginOptions.rpId || window.location.hostname,
+      userVerification: serverLoginOptions.userVerification || 'required',
+      timeout: serverLoginOptions.timeout || 60000,
       allowCredentials,
     };
 
+    triggerScanVibration();
     const assertion = (await navigator.credentials.get({
       publicKey: requestOptions,
     })) as PublicKeyCredential | null;
@@ -410,6 +521,7 @@ export async function loginWithHardwareFingerprint(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        challengeId: optionsData.challengeId,
         rpId: window.location.hostname,
         rawIdBase64,
         credentialId,
@@ -488,6 +600,7 @@ export async function verifyLocalHardwareFingerprint(
         transports: ['internal'],
       },
     ];
+    triggerScanVibration();
     const assertion = (await navigator.credentials.get({
       publicKey: {
         challenge,

@@ -696,6 +696,7 @@ export interface CallSessionState {
   direction: 'outgoing' | 'incoming';
   status: 'ringing' | 'connecting' | 'connected' | 'local-preview' | 'ended';
   remoteOffer?: RTCSessionDescriptionInit;
+  createdAtMs?: number;
 }
 
 export interface PrivateChatThread {

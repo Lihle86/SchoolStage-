@@ -1608,6 +1608,54 @@ service cloud.firestore {
         allow delete: if request.auth != null && request.auth.uid == userId && isValidId(userId);
       }
 
+      match /biometricCredentials/{credentialId} {
+        allow get, list: if request.auth != null
+          && request.auth.uid == userId
+          && isValidId(userId);
+        allow create: if request.auth != null
+          && request.auth.uid == userId
+          && isValidId(userId)
+          && isValidId(credentialId)
+          && incoming().keys().hasAll([
+            'ownerUid',
+            'accountUserId',
+            'credentialId',
+            'publicKeySpkiBase64',
+            'algorithm',
+            'rpId',
+            'transports',
+            'createdAt'
+          ])
+          && incoming().keys().hasOnly([
+            'ownerUid',
+            'accountUserId',
+            'credentialId',
+            'publicKeySpkiBase64',
+            'algorithm',
+            'rpId',
+            'transports',
+            'createdAt'
+          ])
+          && incoming().ownerUid == userId
+          && isValidId(incoming().accountUserId)
+          && incoming().credentialId == credentialId
+          && incoming().publicKeySpkiBase64 is string
+          && incoming().publicKeySpkiBase64.size() >= 32
+          && incoming().publicKeySpkiBase64.size() <= 2048
+          && incoming().algorithm is int
+          && incoming().algorithm in [-7, -257]
+          && incoming().rpId is string
+          && incoming().rpId.size() >= 1
+          && incoming().rpId.size() <= 253
+          && incoming().transports is list
+          && incoming().transports.size() <= 5
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if request.auth != null
+          && request.auth.uid == userId
+          && isValidId(userId);
+      }
+
       match /contacts/{peerUid} {
         allow get: if isOwner(userId) && isValidId(userId) && isValidId(peerUid);
         allow list: if isVerifiedSignedIn() && resource.data.ownerUid == request.auth.uid;

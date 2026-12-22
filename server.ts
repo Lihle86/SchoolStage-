@@ -125,6 +125,7 @@ import {
   getPrimaryRawIdForUser,
   issueAuthenticationChallenge,
   issueRegistrationChallenge,
+  getCredentialById,
   listAllowCredentials,
   resolveRpId,
   userHasHardwareCredential,
@@ -2124,6 +2125,10 @@ async function startServer(): Promise<void> {
       rawIdBase64,
       fingerprintRawId: rawIdBase64,
       registeredFingerprintId: rawIdBase64,
+      publicKeySpkiBase64: result.credential.publicKeySpkiBase64,
+      publicKeyAlgorithm: result.credential.algorithm,
+      rpId: result.credential.rpId,
+      transports: result.credential.transports,
       biometricEnabled: true,
       hasHardwareCredential: true,
     });
@@ -2213,11 +2218,22 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/auth/webauthn/login-options', (req, res) => {
-    const body = (req.body || {}) as { phone?: string; rpId?: string };
+    const body = (req.body || {}) as { phone?: string; rpId?: string; credentialId?: string };
     const rpId = resolveRpId(body.rpId, req.headers.host);
     const rawPhone = typeof body.phone === 'string' ? body.phone.trim() : '';
 
     let targetUserId: string | undefined;
+    if (body.credentialId) {
+      const savedCredential = getCredentialById(body.credentialId);
+      if (!savedCredential || savedCredential.rpId.toLowerCase() !== rpId.toLowerCase()) {
+        res.status(404).json({
+          needsEnrollment: true,
+          error: 'This fingerprint credential is not registered for this account or domain.',
+        });
+        return;
+      }
+      targetUserId = savedCredential.userId;
+    }
     if (rawPhone) {
       const normalized = normalizePhone(rawPhone);
       const account = accountsByPhone.get(normalized);

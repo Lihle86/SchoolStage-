@@ -261,10 +261,7 @@ self.addEventListener('notificationclick', (event) => {
   const action = event.action || 'open';
   const data = (event.notification && event.notification.data) || {};
   const chatId = data.chatId || data.threadId || '';
-  const targetUrl =
-    data.kind === 'call' || data.kind === 'page' || data.kind === 'friend_request'
-      ? resolveNotificationTargetUrl(data)
-      : `/?chatId=${encodeURIComponent(chatId)}`;
+  const targetUrl = resolveNotificationTargetUrl(data);
 
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientsList) => {
@@ -305,7 +302,7 @@ self.addEventListener('notificationclick', (event) => {
           kind: data.kind || '',
         };
         const sendMessages = () => {
-          preferred.postMessage(openChatPayload);
+          if (chatId) preferred.postMessage(openChatPayload);
           preferred.postMessage(legacyPayload);
         };
         if (action !== 'decline' && 'focus' in preferred) {
@@ -323,10 +320,7 @@ self.addEventListener('notificationclick', (event) => {
             callUrl.includes('?') ? `${callUrl}&action=answer` : `${callUrl}?action=answer`
           );
         }
-        if (data.kind === 'call' || data.kind === 'page' || data.kind === 'friend_request') {
-          return self.clients.openWindow(resolveNotificationTargetUrl(data));
-        }
-        return self.clients.openWindow(`/?chatId=${encodeURIComponent(chatId)}`);
+        return self.clients.openWindow(targetUrl);
       }
       return undefined;
     })

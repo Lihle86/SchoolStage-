@@ -163,7 +163,17 @@ self.addEventListener('push', (event) => {
 
   const notif = payload.notification || {};
   const data = payload.data || {};
-  const kind = data.kind || 'message';
+  const rawKind = String(data.kind || data.type || 'message').toLowerCase();
+  const kind =
+    rawKind === 'voice_call' || rawKind === 'video_call'
+      ? 'call'
+      : rawKind === 'friend_request' ||
+        rawKind === 'missed_call' ||
+        rawKind === 'page' ||
+        rawKind === 'event' ||
+        rawKind === 'catchup'
+      ? rawKind
+      : 'message';
   const callType = data.callType === 'video' ? 'video' : 'audio';
   const title =
     notif.title ||
@@ -180,6 +190,10 @@ self.addEventListener('push', (event) => {
     (payload.fcmOptions && payload.fcmOptions.link) ||
     (kind === 'friend_request'
       ? '/find-friends'
+      : kind === 'call' && data.callId
+      ? `/?call=${encodeURIComponent(data.callId)}&callType=${encodeURIComponent(callType)}${
+          data.threadId ? `&chat=${encodeURIComponent(data.threadId)}` : ''
+        }`
       : kind === 'page'
       ? data.pageId
         ? `/school/${encodeURIComponent(data.pageId)}`
@@ -307,6 +321,11 @@ self.addEventListener('notificationclick', (event) => {
 
       if (action === 'decline') return undefined;
       if (self.clients.openWindow) {
+        if (data.kind === 'call' && action === 'answer') {
+          return self.clients.openWindow(
+            targetUrl.includes('?') ? `${targetUrl}&action=answer` : `${targetUrl}?action=answer`
+          );
+        }
         return self.clients.openWindow(targetUrl);
       }
       return undefined;
