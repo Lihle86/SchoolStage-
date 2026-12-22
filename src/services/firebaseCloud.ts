@@ -1061,6 +1061,7 @@ async function checkDuplicateAccountInUsers(
 export async function registerCloudAccountWithPhoneAndPassword(input: {
   firstName: string;
   surname: string;
+  username?: string;
   phone?: string;
   recoveryEmail?: string;
   password: string;
@@ -1256,6 +1257,9 @@ export async function registerCloudAccountWithPhoneAndPassword(input: {
           educationHistory,
           schoolsAttended,
           avatarKey: 'avatar-parent',
+          ...(input.username && input.username.trim()
+            ? { username: clampStr(input.username.trim(), 60) }
+            : {}),
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         },
@@ -2347,6 +2351,9 @@ export interface CloudOwnAccountProfile {
   educationHistory?: EducationEntry[];
   schoolsAttended?: SchoolAttendedEntry[];
   avatarKey?: string;
+  photoUrl?: string;
+  coverPhotoUrl?: string;
+  bio?: string;
   role?: UserProfile['role'];
   accountKind?: 'public' | 'org';
 }
@@ -2491,6 +2498,20 @@ export async function fetchCloudOwnAccountProfile(
       educationHistory: resolvedHistory,
       schoolsAttended: resolvedSchoolsAttended,
       avatarKey: pub?.avatarKey ? String(pub.avatarKey) : 'avatar-parent',
+      photoUrl:
+        typeof (priv?.photoUrl ?? pub?.photoUrl) === 'string' &&
+        String(priv?.photoUrl ?? pub?.photoUrl).trim()
+          ? String(priv?.photoUrl ?? pub?.photoUrl).trim()
+          : undefined,
+      coverPhotoUrl:
+        typeof (priv?.coverPhotoUrl ?? pub?.coverPhotoUrl) === 'string' &&
+        String(priv?.coverPhotoUrl ?? pub?.coverPhotoUrl).trim()
+          ? String(priv?.coverPhotoUrl ?? pub?.coverPhotoUrl).trim()
+          : undefined,
+      bio:
+        typeof (priv?.bio ?? pub?.bio) === 'string'
+          ? String(priv?.bio ?? pub?.bio).trim()
+          : undefined,
       role: (pub?.role as UserProfile['role']) || 'Public / Parent / Elder',
       accountKind: pub?.accountKind === 'org' ? 'org' : 'public',
     };
@@ -4029,17 +4050,19 @@ export async function answerCloudCallSession(
 export async function updateCloudCallSessionStatus(
   callId: string,
   status: 'declined' | 'ended' | 'missed'
-): Promise<void> {
+): Promise<boolean> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified || !callId) return;
+  if (!isFirebaseConfigured || !user?.emailVerified || !callId) return false;
   const safeCallId = sanitizeSafeId(callId);
   try {
     await updateDoc(doc(db, 'calls', safeCallId), {
       status,
       updatedAt: serverTimestamp(),
     });
+    return true;
   } catch {
     // ignore if call already reached a terminal state
+    return false;
   }
 }
 
@@ -4432,7 +4455,13 @@ export function subscribeCloudOfficialPagePosts(
 
 export async function createCloudOfficialPage(input: {
   name: string;
-  pageType: OfficialPageCategory;
+  pageType?: OfficialPageCategory;
+  category?: 'School' | 'Company' | 'Department';
+  organizationCode?: string;
+  registrationOrEmisNumber?: string;
+  verifiedDomain?: string;
+  logoUrl?: string;
+  coverUrl?: string;
   institutionCategory?: SchoolInstitutionCategory;
   country?: string;
   provinceCity?: string;
@@ -4447,7 +4476,9 @@ export async function createCloudOfficialPage(input: {
   const uid = sanitizeSafeId(user.uid);
   const path = 'officialPages';
   const safePageType: OfficialPageCategory =
-    input.pageType === 'university_department' ? 'university_department' : 'school';
+    input.pageType === 'university_department' || input.category === 'Department'
+      ? 'university_department'
+      : 'school';
   const institutionCategory = normalizeSchoolInstitutionCategory(
     input.institutionCategory,
     safePageType
@@ -4461,6 +4492,14 @@ export async function createCloudOfficialPage(input: {
     const docRef = await addDoc(collection(db, path), {
       name: schoolName,
       pageType: safePageType,
+      ...(input.category ? { category: input.category } : {}),
+      ...(input.organizationCode ? { organizationCode: clampStr(input.organizationCode, 64) } : {}),
+      ...(input.registrationOrEmisNumber
+        ? { registrationOrEmisNumber: clampStr(input.registrationOrEmisNumber, 80) }
+        : {}),
+      ...(input.verifiedDomain ? { verifiedDomain: clampStr(input.verifiedDomain, 160) } : {}),
+      ...(input.logoUrl ? { logoUrl: clampStr(input.logoUrl, 2048) } : {}),
+      ...(input.coverUrl ? { coverUrl: clampStr(input.coverUrl, 2048) } : {}),
       institutionCategory,
       country,
       provinceCity,
@@ -4549,6 +4588,8 @@ export async function publishCloudOfficialPagePost(input: {
   applicationUrl?: string;
   mediaType?: 'none' | 'image' | 'video';
   mediaUrl?: string;
+  mediaCaption?: string;
+  verifiedLocation?: { latitude: number; longitude: number; timestamp: string };
   authorName: string;
 }): Promise<string | null> {
   const user = auth.currentUser;
@@ -4556,6 +4597,19 @@ export async function publishCloudOfficialPagePost(input: {
   const uid = sanitizeSafeId(user.uid);
   const safePageId = sanitizeSafeId(input.page.id);
   const path = 'officialPagePosts';
+  const cleanVerifiedLocation =
+    input.verifiedLocation &&
+    Number.isFinite(input.verifiedLocation.latitude) &&
+    Number.isFinite(input.verifiedLocation.longitude) &&
+    typeof input.verifiedLocation.timestamp === 'string' &&
+    input.verifiedLocation.timestamp.length >= 20 &&
+    input.verifiedLocation.timestamp.length <= 40
+      ? {
+          latitude: Math.max(-90, Math.min(90, input.verifiedLocation.latitude)),
+          longitude: Math.max(-180, Math.min(180, input.verifiedLocation.longitude)),
+          timestamp: input.verifiedLocation.timestamp,
+        }
+      : undefined;
   try {
     const docRef = await addDoc(collection(db, path), {
       pageId: safePageId,
@@ -4571,6 +4625,8 @@ export async function publishCloudOfficialPagePost(input: {
       applicationUrl: clampStr(input.applicationUrl || '', 500),
       mediaUrl: clampStr(input.mediaUrl || '', 2048),
       mediaType: input.mediaType === 'image' || input.mediaType === 'video' ? input.mediaType : 'none',
+      ...(input.mediaCaption ? { mediaCaption: clampStr(input.mediaCaption, 300) } : {}),
+      ...(cleanVerifiedLocation ? { verifiedLocation: cleanVerifiedLocation } : {}),
       authorUid: uid,
       authorName: clampStr(input.authorName || user.displayName || 'Official Admin', 80),
       likesCount: 0,
@@ -4585,10 +4641,18 @@ export async function publishCloudOfficialPagePost(input: {
 }
 
 export async function toggleCloudLikeOfficialPagePost(
-  postId: string,
-  nextLikesCount: number
+  pageIdOrPostId: string,
+  postIdOrLikesCount: string | number,
+  maybeNextLikesCount?: number
 ): Promise<void> {
   const user = auth.currentUser;
+  const postId = typeof postIdOrLikesCount === 'string' ? postIdOrLikesCount : pageIdOrPostId;
+  const nextLikesCount =
+    typeof maybeNextLikesCount === 'number'
+      ? maybeNextLikesCount
+      : typeof postIdOrLikesCount === 'number'
+      ? postIdOrLikesCount
+      : 0;
   if (!isFirebaseConfigured || !user?.emailVerified || !postId) return;
   const safeId = sanitizeSafeId(postId);
   const path = `officialPagePosts/${safeId}`;
@@ -6449,4 +6513,174 @@ export function initCloudFriendsSyncListener(
   };
 }
 
+export async function cancelCloudFriendRequest(
+  requestId: string
+): Promise<{ ok: boolean; error?: string }> {
+  const fbUser = auth.currentUser;
+  if (!isFirebaseConfigured || !fbUser) {
+    return { ok: false, error: 'Connect Cloud Sync in Profile to cancel friend requests.' };
+  }
+  const safeId = (requestId || '').trim();
+  if (!safeId || !SAFE_ID_REGEX.test(safeId)) {
+    return { ok: false, error: 'Invalid request ID.' };
+  }
+  const path = `${FRIEND_REQUESTS_COLLECTION}/${safeId}`;
+  try {
+    await deleteDoc(doc(db, FRIEND_REQUESTS_COLLECTION, safeId));
+    return { ok: true };
+  } catch (err) {
+    try {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    } catch {
+      // swallow after structured logging
+    }
+    return { ok: false, error: 'Could not cancel friend request.' };
+  }
+}
 
+export async function uploadCloudProfilePhoto(
+  dataUrlOrKey: string,
+  kind: 'profile' | 'cover' = 'profile'
+): Promise<string> {
+  const fbUser = auth.currentUser;
+  if (!isFirebaseConfigured || !fbUser?.uid) {
+    throw new Error('Sign in to Cloud Sync to save your photo.');
+  }
+  const raw = (dataUrlOrKey || '').trim();
+  if (!raw) {
+    throw new Error('No photo was provided.');
+  }
+
+  let resolvedUrl = raw;
+  if (raw.startsWith('data:')) {
+    if (!raw.startsWith('data:image/')) {
+      throw new Error('Only image files can be uploaded as a photo.');
+    }
+    const res = await fetch(raw);
+    const blob = await res.blob();
+    if (!blob || blob.size === 0) {
+      throw new Error('Selected photo is empty.');
+    }
+    if (blob.size > 5 * 1024 * 1024) {
+      throw new Error('Please select an image smaller than 5 MB.');
+    }
+    const mimeType = (blob.type || 'image/jpeg').split(';')[0].trim().toLowerCase();
+    const ext =
+      mimeType === 'image/png'
+        ? 'png'
+        : mimeType === 'image/webp'
+        ? 'webp'
+        : mimeType === 'image/gif'
+        ? 'gif'
+        : 'jpg';
+    const folder = kind === 'cover' ? 'coverPhotos' : 'profilePhotos';
+    const objectRef = ref(storage, `${folder}/${fbUser.uid}/${kind}_${Date.now()}.${ext}`);
+    await uploadBytes(objectRef, blob, { contentType: mimeType });
+    resolvedUrl = await getDownloadURL(objectRef);
+  }
+
+  resolvedUrl = resolvedUrl.trim();
+  if (resolvedUrl.length > 2048) {
+    throw new Error('Photo URL is too long to save.');
+  }
+
+  const updatePayload =
+    kind === 'cover'
+      ? { coverPhotoUrl: resolvedUrl, updatedAt: serverTimestamp() }
+      : { avatarKey: resolvedUrl, photoUrl: resolvedUrl, updatedAt: serverTimestamp() };
+
+  const userRef = doc(db, 'users', fbUser.uid);
+  const publicRef = doc(db, 'public_profiles', fbUser.uid);
+  const [userSnap, publicSnap] = await Promise.all([
+    getDoc(userRef).catch(() => null),
+    getDoc(publicRef).catch(() => null),
+  ]);
+
+  const tasks: Promise<unknown>[] = [];
+  if (userSnap?.exists()) {
+    tasks.push(
+      updateDoc(userRef, updatePayload).catch((err) => {
+        try {
+          handleFirestoreError(err, OperationType.UPDATE, `users/${fbUser.uid}`);
+        } catch {
+          // swallow after structured logging
+        }
+      })
+    );
+  }
+  if (publicSnap?.exists()) {
+    tasks.push(
+      updateDoc(publicRef, updatePayload).catch((err) => {
+        try {
+          handleFirestoreError(err, OperationType.UPDATE, `public_profiles/${fbUser.uid}`);
+        } catch {
+          // swallow after structured logging
+        }
+      })
+    );
+  }
+  await Promise.all(tasks);
+
+  return resolvedUrl;
+}
+
+export async function saveCloudUserBiometricCredential(params: {
+  userId: string;
+  credentialId: string;
+  publicKeySpkiBase64: string;
+  algorithm: number;
+  rpId: string;
+  transports?: string[];
+}): Promise<boolean> {
+  const fbUser = auth.currentUser;
+  if (!isFirebaseConfigured || !fbUser?.uid) {
+    return false;
+  }
+  const ownerUid = fbUser.uid.trim();
+  const accountUserId = (params.userId || '').trim();
+  const credentialId = (params.credentialId || '').trim();
+  const publicKeySpkiBase64 = (params.publicKeySpkiBase64 || '').trim();
+  const algorithm = Math.trunc(params.algorithm);
+  const rpId = (params.rpId || '').trim().slice(0, 253);
+  const transports = Array.isArray(params.transports)
+    ? params.transports
+        .filter((t): t is string => typeof t === 'string' && Boolean(t.trim()))
+        .map((t) => t.trim())
+        .slice(0, 5)
+    : ['internal'];
+
+  if (
+    !SAFE_ID_REGEX.test(ownerUid) ||
+    !SAFE_ID_REGEX.test(accountUserId) ||
+    !SAFE_ID_REGEX.test(credentialId) ||
+    credentialId.length > 128 ||
+    publicKeySpkiBase64.length < 32 ||
+    publicKeySpkiBase64.length > 2048 ||
+    (algorithm !== -7 && algorithm !== -257) ||
+    rpId.length < 1
+  ) {
+    return false;
+  }
+
+  const path = `users/${ownerUid}/biometricCredentials/${credentialId}`;
+  try {
+    await setDoc(doc(db, 'users', ownerUid, 'biometricCredentials', credentialId), {
+      ownerUid,
+      accountUserId,
+      credentialId,
+      publicKeySpkiBase64,
+      algorithm,
+      rpId,
+      transports,
+      createdAt: serverTimestamp(),
+    });
+    return true;
+  } catch (err) {
+    try {
+      handleFirestoreError(err, OperationType.CREATE, path);
+    } catch {
+      // swallow after structured logging
+    }
+    return false;
+  }
+}
