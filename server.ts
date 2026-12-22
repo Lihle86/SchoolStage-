@@ -4168,7 +4168,7 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, unreadCount });
   });
 
-  app.post('/api/pages', requireAnyAuth, (req: AuthenticatedOrgRequest, res) => {
+  app.post('/api/pages', requireOrgAuth, (req: AuthenticatedOrgRequest, res) => {
     const viewerId = req.viewerId!;
     const orgUser = req.orgUser;
     const orgInfo = req.orgInfo;
@@ -4198,6 +4198,14 @@ async function startServer(): Promise<void> {
     const rawName = typeof body.name === 'string' ? body.name.trim() : '';
     const pageType: OfficialPageCategory =
       body.pageType === 'university_department' ? 'university_department' : 'school';
+    if (
+      !orgInfo ||
+      (pageType === 'school' && orgInfo.type !== 'School') ||
+      (pageType === 'university_department' && orgInfo.type !== 'University / College')
+    ) {
+      res.status(403).json({ error: 'Only the matching verified institution can create this page type.' });
+      return;
+    }
     const mappedOrgType: OrganizationType =
       pageType === 'university_department' ? 'University / College' : 'School';
     const institutionCategory: SchoolInstitutionCategory = SCHOOL_INSTITUTION_CATEGORIES.includes(
@@ -4340,7 +4348,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/pages/:pageId/posts', requireAnyAuth, (req: AuthenticatedOrgRequest, res) => {
+  app.post('/api/pages/:pageId/posts', requireOrgAuth, (req: AuthenticatedOrgRequest, res) => {
     const viewerId = req.viewerId!;
     const orgUser = req.orgUser;
     const sharedUser = getSharedUserById(viewerId);
@@ -4348,6 +4356,14 @@ async function startServer(): Promise<void> {
     const page = socialDb.officialPages.find((p) => p.id === req.params.pageId);
     if (!page) {
       res.status(404).json({ error: 'Official page not found.' });
+      return;
+    }
+    if (!req.orgInfo || req.orgInfo.code !== page.organizationCode) {
+      res.status(403).json({ error: 'Only the verified institution that owns this Page can publish.' });
+      return;
+    }
+    if (page.pageType !== 'school' && page.type !== 'School') {
+      res.status(403).json({ error: 'Department and Company updates must use the verified Firestore page composer.' });
       return;
     }
 

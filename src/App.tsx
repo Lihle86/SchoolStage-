@@ -4124,7 +4124,7 @@ useEffect(() => {
           title: notificationTitle,
           body: preview.slice(0, 160),
           pageId: newPost.pageId,
-          badgeLabel: newPost.categoryTag || 'School Update',
+          badgeLabel: newPost.categoryTag || 'Official Page Update',
         });
         void dispatchSchoolStageNotification({
           title: notificationTitle,

@@ -51,7 +51,7 @@ import { UserAvatar } from './MediaArtwork';
 import { YoungStarCard } from './YoungStarCard';
 import { BrandSummaryAttachmentCard } from './BrandSummaryAttachmentCard';
 
-type SchoolShowcaseTab = 'partnerships' | 'talent' | 'alumni' | 'outreach';
+type SchoolShowcaseTab = 'posts' | 'partnerships' | 'talent' | 'alumni' | 'outreach';
 
 const OPPORTUNITY_TYPES = [
   'Learnership',
@@ -76,6 +76,8 @@ function addMonthsYYYYMMDD(months: number): string {
 
 interface SchoolShowcasePanelProps {
   page: OfficialPage;
+  canManagePage: boolean;
+  canSendOpportunity: boolean;
   currentUser: UserProfile;
   authSessionToken: string | null;
   cloudConnected: boolean;
@@ -107,6 +109,8 @@ interface SchoolShowcasePanelProps {
 
 export const SchoolShowcasePanel: React.FC<SchoolShowcasePanelProps> = ({
   page,
+  canManagePage,
+  canSendOpportunity,
   currentUser,
   authSessionToken,
   cloudConnected,
@@ -637,10 +641,125 @@ export const SchoolShowcasePanel: React.FC<SchoolShowcasePanelProps> = ({
   const provinceCityLabel = page.provinceCity || page.location || 'South Africa';
   const tournaments = page.tournaments || [];
 
+  const isCompanyOrDepartment =
+    page.category === 'Company' ||
+    page.category === 'Department' ||
+    page.pageType === 'company' ||
+    page.pageType === 'university_department' ||
+    page.type === 'Company' ||
+    page.type === 'University / College';
+
+  if (isCompanyOrDepartment) {
+    const pageCategory =
+      page.category ||
+      (page.pageType === 'company' || page.type === 'Company' ? 'Company' : 'Department');
+    return (
+      <div className="space-y-4">
+        <section className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm">
+          <div
+            className="h-44 sm:h-60 bg-slate-200 bg-cover bg-center"
+            style={page.coverUrl ? { backgroundImage: `url("${page.coverUrl}")` } : undefined}
+            role="img"
+            aria-label={`${page.name} cover photo`}
+          />
+          <div className="px-5 pb-5">
+            <div className="-mt-12 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+              <div className="flex items-end gap-3">
+                {page.logoUrl ? (
+                  <img
+                    src={page.logoUrl}
+                    alt={`${page.name} logo`}
+                    className="h-24 w-24 rounded-2xl border-4 border-white bg-white object-cover shadow"
+                  />
+                ) : (
+                  <div className="h-24 w-24 rounded-2xl border-4 border-white bg-[#0E1F3D] text-[#D4AF37] flex items-center justify-center shadow">
+                    <Building2 className="h-9 w-9" />
+                  </div>
+                )}
+                <div className="pb-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h1 className="font-display text-xl sm:text-2xl font-bold text-[#0E1F3D]">
+                      {page.officialName || page.name}
+                    </h1>
+                    {page.verified && (
+                      <span className="inline-flex items-center gap-1 text-xs font-bold text-blue-700">
+                        <CheckCircle2 className="h-4 w-4" /> Verified
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-sm text-slate-600">
+                    {pageCategory} · {page.followersCount.toLocaleString()} followers
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={followingBusy}
+                  onClick={(e) => onToggleFollow(page, e)}
+                  className={`min-h-10 rounded-xl px-4 text-xs font-bold ${
+                    isFollowed
+                      ? 'border border-slate-200 bg-slate-100 text-slate-800'
+                      : 'bg-[#0E1F3D] text-white'
+                  }`}
+                >
+                  {isFollowed ? 'Following' : 'Follow'}
+                </button>
+                {canManagePage && (
+                  <button
+                    type="button"
+                    onClick={onOpenPostComposer}
+                    className="min-h-10 rounded-xl bg-[#0E1F3D] px-4 text-xs font-bold text-white"
+                  >
+                    Post Update
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onBack}
+                  className="min-h-10 rounded-xl border border-slate-200 px-4 text-xs font-bold text-[#0E1F3D]"
+                >
+                  Back to Pages
+                </button>
+              </div>
+            </div>
+            <div className="mt-5 border-t border-slate-200 pt-4">
+              <h2 className="font-bold text-sm text-[#0E1F3D]">About</h2>
+              <p className="mt-1 text-sm leading-relaxed text-slate-700">
+                {page.description || page.tagline}
+              </p>
+              <p className="mt-2 text-xs text-slate-500">
+                {page.registrationOrEmisNumber || page.registrationId}
+                {page.verifiedDomain ? ` · ${page.verifiedDomain}` : ''}
+                {page.location ? ` · ${page.location}` : ''}
+              </p>
+            </div>
+          </div>
+        </section>
+        <section className="space-y-3">
+          <h2 className="px-1 font-bold text-sm text-[#0E1F3D]">Posts</h2>
+          {posts.length ? (
+            posts.map((post) => renderPostCard(post))
+          ) : (
+            <div className="rounded-3xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-600">
+              No posts yet.
+            </div>
+          )}
+        </section>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-4">
       {/* Official School Header Card */}
       <section className="bg-white rounded-3xl border border-[#0E1F3D]/20 overflow-hidden shadow-sm">
+        <div
+          className="h-36 sm:h-48 bg-slate-200 bg-cover bg-center"
+          style={page.coverUrl ? { backgroundImage: `url("${page.coverUrl}")` } : undefined}
+          role="img"
+          aria-label={`${page.name} cover photo`}
+        />
         <div className="bg-[#0E1F3D] text-white p-4 sm:p-6 space-y-4">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <button
@@ -653,22 +772,24 @@ export const SchoolShowcasePanel: React.FC<SchoolShowcasePanelProps> = ({
             </button>
 
             <div className="flex items-center gap-2 flex-wrap">
-              <button
+              {canSendOpportunity && <button
                 type="button"
                 onClick={() => onOpenSendOpportunity(page.id)}
                 className="min-h-[40px] px-3.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/20 text-white text-xs font-bold inline-flex items-center gap-1.5"
               >
                 <Building2 className="w-3.5 h-3.5 text-[#D4AF37]" />
                 <span>Send Opportunity</span>
-              </button>
-              <button
-                type="button"
-                onClick={onOpenPostComposer}
-                className="min-h-[40px] px-3.5 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5"
-              >
-                <Send className="w-3.5 h-3.5" />
-                <span>Post Update</span>
-              </button>
+              </button>}
+              {canManagePage && (
+                <button
+                  type="button"
+                  onClick={onOpenPostComposer}
+                  className="min-h-[40px] px-3.5 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>Post Update</span>
+                </button>
+              )}
               <button
                 type="button"
                 disabled={followingBusy}
@@ -703,9 +824,18 @@ export const SchoolShowcasePanel: React.FC<SchoolShowcasePanelProps> = ({
                 </span>
               </div>
 
-              <h1 className="font-display text-2xl sm:text-3xl font-bold text-white leading-tight">
-                {page.name}
-              </h1>
+              <div className="flex items-center gap-3">
+                {page.logoUrl && (
+                  <img
+                    src={page.logoUrl}
+                    alt={`${page.name} logo`}
+                    className="h-14 w-14 rounded-xl border-2 border-white bg-white object-cover"
+                  />
+                )}
+                <h1 className="font-display text-2xl sm:text-3xl font-bold text-white leading-tight">
+                  {page.officialName || page.name}
+                </h1>
+              </div>
 
               <div className="flex items-center gap-3 flex-wrap text-xs text-slate-200">
                 <span className="inline-flex items-center gap-1">
@@ -727,6 +857,18 @@ export const SchoolShowcasePanel: React.FC<SchoolShowcasePanelProps> = ({
 
         {/* School Showcase Navigation Tabs */}
         <div className="px-4 py-3 bg-[#F8FAFC] border-t border-slate-200 flex items-center gap-2 overflow-x-auto">
+          <button
+            type="button"
+            onClick={() => setActiveTab('posts')}
+            className={`min-h-[42px] px-3.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+              activeTab === 'posts'
+                ? 'bg-[#0E1F3D] text-[#D4AF37]'
+                : 'bg-white border border-slate-200 text-[#0E1F3D] hover:border-[#0E1F3D]'
+            }`}
+          >
+            <MessageCircle className="w-3.5 h-3.5" />
+            <span>Posts ({posts.length})</span>
+          </button>
           <button
             type="button"
             onClick={() => setActiveTab('partnerships')}
@@ -785,6 +927,30 @@ export const SchoolShowcasePanel: React.FC<SchoolShowcasePanelProps> = ({
         </div>
       </section>
 
+      <section className="rounded-3xl border border-slate-200 bg-white p-4 sm:p-5 shadow-sm">
+        <h2 className="font-display font-bold text-sm text-[#0E1F3D]">About</h2>
+        <p className="mt-1 text-sm leading-relaxed text-slate-700">
+          {page.description || page.tagline}
+        </p>
+        <p className="mt-2 text-xs text-slate-500">
+          {page.registrationOrEmisNumber || page.registrationId}
+          {page.verifiedDomain ? ` · ${page.verifiedDomain}` : ''}
+          {page.location ? ` · ${page.location}` : ''}
+        </p>
+      </section>
+
+      {activeTab === 'posts' && (
+        <section className="space-y-3">
+          {posts.length ? (
+            posts.map((post) => renderPostCard(post))
+          ) : (
+            <div className="rounded-3xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-600">
+              No posts yet.
+            </div>
+          )}
+        </section>
+      )}
+
       {/* TAB 1: PUBLIC APPROVED PARTNERSHIPS (Active & Non-Expired Only) */}
       {activeTab === 'partnerships' && (
         <section className="space-y-4">
@@ -798,14 +964,14 @@ export const SchoolShowcasePanel: React.FC<SchoolShowcasePanelProps> = ({
                 {page.name}. Expired deals automatically archive after their End Date.
               </p>
             </div>
-            <button
+            {canSendOpportunity && <button
               type="button"
               onClick={() => onOpenSendOpportunity(page.id)}
               className="min-h-[42px] px-4 rounded-xl bg-[#0E1F3D] text-[#D4AF37] text-xs font-bold inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap"
             >
               <Building2 className="w-3.5 h-3.5" />
               <span>Company? Send Opportunity</span>
-            </button>
+            </button>}
           </div>
 
           {loadingShowcase && activePartnerships.length === 0 ? (
@@ -822,14 +988,14 @@ export const SchoolShowcasePanel: React.FC<SchoolShowcasePanelProps> = ({
                 Companies can send learnerships, bursaries, or equipment sponsorship offers directly
                 to {page.name}&apos;s school coordinator for review and approval.
               </p>
-              <button
+              {canSendOpportunity && <button
                 type="button"
                 onClick={() => onOpenSendOpportunity(page.id)}
                 className="min-h-[44px] px-5 rounded-xl bg-[#0E1F3D] text-[#D4AF37] text-xs font-bold inline-flex items-center gap-1.5"
               >
                 <Building2 className="w-4 h-4" />
                 <span>Send Opportunity to {page.name}</span>
-              </button>
+              </button>}
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1033,14 +1199,6 @@ export const SchoolShowcasePanel: React.FC<SchoolShowcasePanelProps> = ({
             </div>
           )}
 
-          {posts.length > 0 && (
-            <div className="space-y-3 pt-2">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-600 px-1">
-                School Announcements &amp; Event Posts ({posts.length})
-              </h3>
-              {posts.map((p) => renderPostCard(p))}
-            </div>
-          )}
         </section>
       )}
 
