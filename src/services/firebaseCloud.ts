@@ -1,7 +1,7 @@
-import {
-  browserLocalPersistence,
+import {browserLocalPersistence,
   createUserWithEmailAndPassword,
   deleteUser,
+  getAuth,
   onAuthStateChanged,
   sendEmailVerification,
   sendPasswordResetEmail,
