@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { initAutoCloudSyncListener } from "./services/firebaseCloud";
+
 import {
   Bell,
   BellRing,
@@ -590,6 +592,14 @@ export default function App() {
   const appLoadedAtMsRef = useRef<number>(Date.now());
   const lastNotifiedCloudMsgByThreadRef = useRef<Record<string, string>>({});
   const initialCloudThreadSyncDoneRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+  const unsubscribe = initAutoCloudSyncListener(() => {
+    const raw = localStorage.getItem("schoolstage_user");
+    return raw ? JSON.parse(raw) : undefined;
+  });
+  return () => unsubscribe();
+}, []);
+
   const recentNotifiedKeysRef = useRef<Map<string, number>>(new Map());
   const shouldProcessAlertKey = useCallback((key: string, ttlMs = 4500) => {
     if (!key) return true;
