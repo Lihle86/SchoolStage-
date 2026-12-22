@@ -33,6 +33,7 @@ import {
   OPPORTUNITY_POST_TAGS,
   OfficialPage,
   OfficialPageCategory,
+  OfficialPageKind,
   OfficialPageNotification,
   OfficialPagePost,
   OpportunityPostTag,
@@ -50,12 +51,14 @@ import { CreateYoungStarModal, CreateYoungStarPayload } from './CreateYoungStarM
 import { SchoolShowcasePanel } from './SchoolShowcasePanel';
 import { SendOpportunityModal } from './SendOpportunityModal';
 import { YoungStarCard } from './YoungStarCard';
+import { findOrganizationByCode } from '../config/organizations';
 import {
   createCloudOfficialPage,
   createCloudYoungStarPage,
   escalateCloudYoungStarToDoE,
   incrementCloudYoungStarVerificationRequests,
   publishCloudOfficialPagePost,
+  uploadMediaToFirebaseStorage,
   toggleCloudChampionYoungStar,
   toggleCloudFollowOfficialPage,
   toggleCloudLikeOfficialPagePost,
@@ -93,6 +96,27 @@ const PRESET_ORG_MEDIA: {
   { key: 'scene-spotlight-ccid', label: 'Partner Opportunity Briefing', mediaType: 'video' },
 ];
 
+const SCHOOL_POST_CATEGORIES: OpportunityPostTag[] = [
+  'School Events',
+  'Upcoming Developments',
+  'Approved Brand Partnerships',
+];
+const COMPANY_POST_CATEGORIES: OpportunityPostTag[] = [
+  'Bursaries',
+  'Learnerships',
+  'Internships',
+  'Grants',
+  'Career Programs',
+];
+
+function pageKind(page: OfficialPage): OfficialPageKind {
+  if (page.category) return page.category;
+  if (page.pageType === 'company' || page.type === 'Company') return 'Company';
+  return page.pageType === 'university_department' || page.type === 'University / College'
+    ? 'Department'
+    : 'School';
+}
+
 function getTagIcon(tag?: OpportunityPostTag) {
   switch (tag) {
     case 'Upcoming School Event / Celebrity Visit':
@@ -111,8 +135,10 @@ function getTagIcon(tag?: OpportunityPostTag) {
 }
 
 function getPageTypeLabel(
-  page: Pick<OfficialPage, 'type' | 'pageType' | 'institutionCategory'>
+  page: Pick<OfficialPage, 'type'> &
+    Partial<Pick<OfficialPage, 'pageType' | 'institutionCategory' | 'category'>>
 ): string {
+  if ('category' in page && page.category) return page.category;
   if (page.institutionCategory) {
     return page.institutionCategory;
   }
@@ -239,23 +265,38 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
   const [starBusyAction, setStarBusyAction] = useState<string | null>(null);
   const [localCloudChampioned, setLocalCloudChampioned] = useState<Record<string, boolean>>({});
   const [localCloudRequested, setLocalCloudRequested] = useState<Record<string, boolean>>({});
-  const [newPageCategory, setNewPageCategory] = useState<OfficialPageCategory>('school');
+  const [newPageCategory, setNewPageCategory] = useState<OfficialPageKind>(
+    currentUser.organizationType === 'Company'
+      ? 'Company'
+      : currentUser.organizationType === 'University / College'
+      ? 'Department'
+      : 'School'
+  );
   const [newPageInstitutionCategory, setNewPageInstitutionCategory] =
     useState<SchoolInstitutionCategory>('High School');
   const [newPageCountry, setNewPageCountry] = useState('South Africa');
   const [newPageProvinceCity, setNewPageProvinceCity] = useState('');
-  const [newPageName, setNewPageName] = useState('');
-  const [newPageInstitution, setNewPageInstitution] = useState('');
+  const [newPageName, setNewPageName] = useState(
+    currentUser.organizationType === 'University / College' ? '' : currentUser.organizationName || ''
+  );
+  const [newPageInstitution, setNewPageInstitution] = useState(
+    currentUser.organizationType === 'University / College' ? currentUser.organizationName || '' : ''
+  );
   const [newPageDepartment, setNewPageDepartment] = useState('');
   const [newPageLocation, setNewPageLocation] = useState('');
   const [newPageTagline, setNewPageTagline] = useState('');
   const [newPageDescription, setNewPageDescription] = useState('');
+  const [newPageRegistration, setNewPageRegistration] = useState(
+    findOrganizationByCode(currentUser.organizationCode)?.registrationId || ''
+  );
+  const [newPageLogoUrl, setNewPageLogoUrl] = useState('');
+  const [newPageCoverUrl, setNewPageCoverUrl] = useState('');
   const [savingPage, setSavingPage] = useState(false);
 
   // Publish Update modal state
   const [composerOpen, setComposerOpen] = useState(false);
   const [composerPageId, setComposerPageId] = useState('');
-  const [composerTag, setComposerTag] = useState<OpportunityPostTag>(OPPORTUNITY_POST_TAGS[0]);
+  const [composerTag, setComposerTag] = useState<OpportunityPostTag>(SCHOOL_POST_CATEGORIES[0]);
   const [composerTitle, setComposerTitle] = useState('');
   const [composerBody, setComposerBody] = useState('');
   const [composerEventDateTime, setComposerEventDateTime] = useState('');
@@ -278,6 +319,25 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
     currentUser.accountKind === 'org' &&
     Boolean(currentUser.verifiedOrgEmail) &&
     Boolean(currentUser.organizationCode);
+  const canCreateOfficialPage =
+    isVerifiedOrg &&
+    Boolean(currentUser.organizationName?.trim()) &&
+    (currentUser.organizationType === 'School' ||
+      currentUser.organizationType === 'Company' ||
+      currentUser.organizationType === 'University / College');
+  const canSendOpportunity =
+    isVerifiedOrg && currentUser.organizationType === 'Company';
+  const verifiedDomain =
+    currentUser.verifiedOrgEmail?.trim().toLowerCase().split('@')[1] || '';
+  const canManagePage = (page: OfficialPage) =>
+    canCreateOfficialPage &&
+    page.source === 'cloud' &&
+    page.organizationCode.trim().toUpperCase() ===
+      currentUser.organizationCode?.trim().toUpperCase() &&
+    ((pageKind(page) === 'School' && currentUser.organizationType === 'School') ||
+      (pageKind(page) === 'Company' && currentUser.organizationType === 'Company') ||
+      (pageKind(page) === 'Department' &&
+        currentUser.organizationType === 'University / College'));
 
   const canVerifyYoungStarAsSchool =
     (isVerifiedOrg && currentUser.organizationType === 'School') ||
@@ -343,14 +403,13 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
     onClearRequestedPage?.();
   }, [requestedPageId, onClearRequestedPage]);
 
-  // Merge server pages + cloud Firestore pages (strictly Schools & University Departments only; never Company profiles)
+  // Merge legacy server pages with the Firestore Official Pages directory.
   const allPages = useMemo<OfficialPage[]>(() => {
     const cloudFollowSet = new Set(cloudFollowedPageIds);
     const byId = new Map<string, OfficialPage>();
     const seenNameLower = new Set<string>();
 
     for (const sp of serverPages) {
-      if (sp.pageType === 'company' || sp.type === 'Company') continue;
       const pageType: OfficialPageCategory =
         sp.pageType === 'university_department' || sp.type === 'University / College'
           ? 'university_department'
@@ -370,7 +429,6 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
     }
 
     for (const cp of cloudPages) {
-      if (cp.pageType === 'company' || cp.type === 'Company') continue;
       if (byId.has(cp.id)) continue;
       const nameKey = cp.name.trim().toLowerCase();
       if (seenNameLower.has(nameKey)) {
@@ -396,6 +454,9 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
   // Set default composer page when opening composer
   useEffect(() => {
     if (!composerPageId && allPages.length > 0) {
+      const ownPage = allPages.find(
+        (page) => page.organizationCode === currentUser.organizationCode
+      );
       const ownSchool = currentUser.schoolName
         ? allPages.find(
             (p) =>
@@ -403,15 +464,19 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
               currentUser.schoolName!.toLowerCase().includes(p.name.toLowerCase())
           )
         : undefined;
-      setComposerPageId((ownSchool || allPages[0]).id);
+      const defaultPage = ownPage || ownSchool || allPages[0];
+      setComposerPageId(defaultPage.id);
+      setComposerTag(
+        pageKind(defaultPage) === 'School' ? SCHOOL_POST_CATEGORIES[0] : COMPANY_POST_CATEGORIES[0]
+      );
     }
-  }, [allPages, composerPageId, currentUser.schoolName]);
+  }, [allPages, composerPageId, currentUser.schoolName, currentUser.organizationCode]);
 
   const pageById = useMemo(() => {
     const map = new Map<string, OfficialPage>();
     for (const p of allPages) map.set(p.id, p);
     for (const cp of cloudPages) {
-      if (cp.pageType !== 'company' && !map.has(cp.id)) map.set(cp.id, cp);
+      if (!map.has(cp.id)) map.set(cp.id, cp);
     }
     return map;
   }, [allPages, cloudPages]);
@@ -486,6 +551,12 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
       }
       if (categoryFilter !== 'all') {
         const pageMatch = pageById.get(post.pageId);
+        if (
+          (pageMatch && pageKind(pageMatch) !== 'School') ||
+          (!pageMatch && post.pageType === 'company')
+        ) {
+          return false;
+        }
         const cat =
           pageMatch?.institutionCategory ||
           (post.pageType === 'university_department' ? 'University' : 'High School');
@@ -526,6 +597,7 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
     const q = searchQuery.trim().toLowerCase();
     return allPages.filter((pg) => {
       if (categoryFilter !== 'all') {
+        if (pageKind(pg) !== 'School') return false;
         const cat =
           pg.institutionCategory ||
           (pg.pageType === 'university_department' ? 'University' : 'High School');
@@ -534,6 +606,7 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
       if (q) {
         const hay = [
           pg.name,
+          pg.officialName,
           pg.institutionCategory,
           pg.country,
           pg.provinceCity,
@@ -553,8 +626,36 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
 
   const unreadNotificationsCount = notifications.filter((n) => !n.read).length;
   const focusedPage = focusedPageId ? pageById.get(focusedPageId) || null : null;
+  const composerPage = pageById.get(composerPageId);
+  const composerCategories =
+    composerPage && pageKind(composerPage) !== 'School'
+      ? COMPANY_POST_CATEGORIES
+      : SCHOOL_POST_CATEGORIES;
+  const composerDetailsMatch = composerPage
+    ? [
+        composerPage.registrationOrEmisNumber || composerPage.registrationId,
+        composerPage.verifiedDomain,
+      ]
+        .map((value) => value?.trim().toLowerCase())
+        .filter((value): value is string => Boolean(value && value.length >= 4))
+        .some((value) =>
+          [composerTitle, composerBody, mediaCaption].join(' ').toLowerCase().includes(value)
+        )
+    : false;
+  const composerRequiresVerification =
+    Boolean(composerPage) && pageKind(composerPage!) !== 'School';
+  const openPostComposerForPage = (page: OfficialPage) => {
+    setComposerPageId(page.id);
+    setComposerTag(
+      pageKind(page) === 'School' ? SCHOOL_POST_CATEGORIES[0] : COMPANY_POST_CATEGORIES[0]
+    );
+    setComposerOpen(true);
+  };
 
-  const schoolPages = useMemo(() => allPages, [allPages]);
+  const schoolPages = useMemo(
+    () => allPages.filter((page) => pageKind(page) === 'School'),
+    [allPages]
+  );
 
   // Merge Server + Cloud Firestore Young Star Talent Pages (deduplicated)
   const allYoungStars = useMemo<YoungStarPage[]>(() => {
@@ -1081,7 +1182,7 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
         const wasLiked = Boolean(localCloudLikes[post.id]);
         const nextCount = Math.max(0, post.likesCount + (wasLiked ? -1 : 1));
         setLocalCloudLikes((prev) => ({ ...prev, [post.id]: !wasLiked }));
-        await toggleCloudLikeOfficialPagePost(post.id, nextCount);
+        await toggleCloudLikeOfficialPagePost(post.pageId, post.id, nextCount);
         return;
       }
 
@@ -1142,86 +1243,74 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
 
   const handleCreateOfficialPage = async (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmedName = newPageName.trim();
-    if (!trimmedName) {
-      onToast('Please enter a name for the Official School or Department page.');
+    if (!canCreateOfficialPage || !cloudConnected) {
+      onToast('Only verified institutional accounts can create Official Pages.');
       return;
     }
-    const resolvedProvinceCity =
-      newPageProvinceCity.trim() || newPageLocation.trim() || 'South Africa';
+    const trimmedName = newPageName.trim();
+    if (!trimmedName) {
+      onToast('Please enter an official organization name.');
+      return;
+    }
+    const verifiedOrganizationName = currentUser.organizationName?.trim() || '';
+    if (
+      (newPageCategory !== 'Department' &&
+        trimmedName !== verifiedOrganizationName) ||
+      (newPageCategory === 'Department' &&
+        newPageInstitution.trim() !== verifiedOrganizationName)
+    ) {
+      onToast('Use the organization name tied to your verified institutional account.');
+      return;
+    }
+    const registrationOrEmisNumber = newPageRegistration.trim();
+    if (!registrationOrEmisNumber || !verifiedDomain) {
+      onToast('A verified institutional registration number and email domain are required.');
+      return;
+    }
     setSavingPage(true);
     try {
-      let createdServerPage: OfficialPage | null = null;
-      if (authSessionToken) {
-        const res = await fetch('/api/pages', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${authSessionToken}`,
-          },
-          body: JSON.stringify({
-            name: trimmedName,
-            pageType: newPageCategory,
-            institutionCategory: newPageInstitutionCategory,
-            country: newPageCountry.trim() || 'South Africa',
-            provinceCity: resolvedProvinceCity,
-            institutionName: newPageInstitution.trim() || trimmedName,
-            departmentName:
-              newPageCategory === 'university_department' ? newPageDepartment.trim() : undefined,
-            location: resolvedProvinceCity,
-            tagline: newPageTagline.trim() || undefined,
-            description: newPageDescription.trim() || undefined,
-          }),
-        });
-        const data = (await res.json().catch(() => ({}))) as {
-          page?: OfficialPage;
-          error?: string;
-        };
-        if (res.ok && data.page) {
-          createdServerPage = data.page;
-          setServerPages((prev) => {
-            const exists = prev.some((p) => p.id === data.page!.id);
-            return exists
-              ? prev.map((p) => (p.id === data.page!.id ? data.page! : p))
-              : [data.page!, ...prev];
-          });
-        }
-      }
-
-      let cloudPageId: string | null = null;
-      if (cloudConnected) {
-        cloudPageId = await createCloudOfficialPage({
-          name: trimmedName,
-          pageType: newPageCategory,
-          institutionCategory: newPageInstitutionCategory,
-          country: newPageCountry.trim() || 'South Africa',
-          provinceCity: resolvedProvinceCity,
-          institutionName: newPageInstitution.trim() || trimmedName,
-          departmentName:
-            newPageCategory === 'university_department' ? newPageDepartment.trim() : undefined,
-          location: resolvedProvinceCity,
-          tagline: newPageTagline.trim() || undefined,
-          description: newPageDescription.trim() || undefined,
-        }).catch(() => null);
-      }
-
-      if (!createdServerPage && !cloudPageId) {
-        onToast('Could not create Official School Page. Please check your connection.');
+      const pageId = await createCloudOfficialPage({
+        name: trimmedName,
+        category: newPageCategory,
+        organizationCode: currentUser.organizationCode || '',
+        registrationOrEmisNumber,
+        verifiedDomain,
+        institutionCategory: newPageInstitutionCategory,
+        country: newPageCountry.trim() || 'South Africa',
+        provinceCity: newPageProvinceCity.trim() || newPageLocation.trim() || 'South Africa',
+        institutionName: newPageInstitution.trim() || trimmedName,
+        departmentName: newPageCategory === 'Department' ? newPageDepartment.trim() : undefined,
+        location: newPageProvinceCity.trim() || newPageLocation.trim() || 'South Africa',
+        tagline: newPageTagline.trim() || undefined,
+        description: newPageDescription.trim() || undefined,
+        logoUrl: newPageLogoUrl.trim() || undefined,
+        coverUrl: newPageCoverUrl.trim() || undefined,
+      });
+      if (!pageId) {
+        onToast('Could not create Official Page. Confirm your institutional verification and try again.');
         return;
       }
 
-      setComposerPageId(createdServerPage?.id || cloudPageId || '');
-      setNewPageName('');
-      setNewPageInstitution('');
+      setComposerPageId(pageId);
+      setNewPageName(
+        newPageCategory === 'Department' ? '' : currentUser.organizationName || ''
+      );
+      setNewPageInstitution(
+        newPageCategory === 'Department' ? currentUser.organizationName || '' : ''
+      );
       setNewPageDepartment('');
       setNewPageLocation('');
       setNewPageProvinceCity('');
       setNewPageTagline('');
       setNewPageDescription('');
+      setNewPageRegistration('');
+      setNewPageLogoUrl('');
+      setNewPageCoverUrl('');
       setCreatePageOpen(false);
-      onToast(`Official School Page created for ${trimmedName}. Members can now follow it.`);
-    } catch {
-      onToast('Network error creating Official School Page.');
+      onToast(`Verified ${newPageCategory} Page created for ${trimmedName}. Members can now follow it.`);
+    } catch (error) {
+      console.error('Official Page creation failed', error);
+      onToast('Could not create Official Page. Please check your connection and verification details.');
     } finally {
       setSavingPage(false);
     }
@@ -1254,9 +1343,56 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
       onToast('Create or select a Page first.');
       return;
     }
+    if (!canManagePage(targetPage)) {
+      onToast('Only the verified institutional account for this Page can publish updates.');
+      return;
+    }
     if (!composerTitle.trim() && !composerBody.trim()) {
       onToast('Please enter a headline and announcement message.');
       return;
+    }
+
+    const targetKind = pageKind(targetPage);
+    let verifiedLocation: { latitude: number; longitude: number; timestamp: string } | undefined;
+    if (targetKind === 'Company' || targetKind === 'Department') {
+      const identityText = [
+        composerTitle,
+        composerBody,
+        mediaCaption,
+      ].join(' ').toLowerCase();
+      const identityMatches = [
+        targetPage.registrationOrEmisNumber || targetPage.registrationId,
+        targetPage.verifiedDomain,
+      ]
+        .map((value) => value?.trim().toLowerCase())
+        .filter((value): value is string => Boolean(value && value.length >= 4));
+      if (!identityMatches.some((value) => identityText.includes(value))) {
+        onToast(
+          'Red Scam-Protection Warning: No matching official company/department letterhead or registration details found on this post'
+        );
+        return;
+      }
+      if (!navigator.geolocation) {
+        onToast('Enable device location services to publish Company or Department posts.');
+        return;
+      }
+      try {
+        const position = await new Promise<GeolocationPosition>((resolve, reject) => {
+          navigator.geolocation.getCurrentPosition(resolve, reject, {
+            enableHighAccuracy: true,
+            maximumAge: 0,
+            timeout: 15000,
+          });
+        });
+        verifiedLocation = {
+          latitude: position.coords.latitude,
+          longitude: position.coords.longitude,
+          timestamp: new Date(position.timestamp || Date.now()).toISOString(),
+        };
+      } catch {
+        onToast('Location is required to publish. Enable location services and allow this site to access your device GPS.');
+        return;
+      }
     }
 
     const eventIso = composerEventDateTime
@@ -1265,68 +1401,35 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
 
     setPublishingPost(true);
     try {
-      let publishedAny = false;
-
-      if (authSessionToken && targetPage.source !== 'cloud') {
-        const res = await fetch(`/api/pages/${encodeURIComponent(targetPage.id)}/posts`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${authSessionToken}`,
-          },
-          body: JSON.stringify({
-            categoryTag: composerTag,
-            title: composerTitle.trim() || `${targetPage.name} Update`,
-            text: composerBody.trim() || composerTitle.trim(),
-            eventDateTime: eventIso,
-            location: composerLocation.trim() || targetPage.location,
-            targetDepartment: composerTargetDept.trim() || targetPage.departmentName,
-            applicationUrl: composerAppUrl.trim() || undefined,
-            mediaType,
-            mediaUrl: mediaType === 'none' ? undefined : mediaUrl,
-            mediaCaption: mediaCaption.trim() || undefined,
-          }),
-        });
-        const data = (await res.json().catch(() => ({}))) as {
-          post?: OfficialPagePost;
-          page?: OfficialPage;
-          error?: string;
-        };
-        if (res.ok && (data.post || data.page)) {
-          publishedAny = true;
-          setServerPages((prev) =>
-            prev.map((pg) =>
-              pg.id !== targetPage.id
-                ? pg
-                : data.page
-                ? data.page
-                : { ...pg, posts: [data.post!, ...pg.posts] }
-            )
-          );
-        }
+      if (!cloudConnected) {
+        onToast('Connect to the official page service before publishing.');
+        return;
       }
-
-      if (cloudConnected) {
-        // Only send short URLs/preset keys to Firestore (skip multi-MB base64 data URLs)
-        const safeCloudMediaUrl =
-          mediaType !== 'none' && mediaUrl.length <= 2048 ? mediaUrl : undefined;
-        const cloudPostId = await publishCloudOfficialPagePost({
-          page: targetPage,
-          categoryTag: composerTag,
-          title: composerTitle.trim() || `${targetPage.name} Update`,
-          body: composerBody.trim() || composerTitle.trim(),
-          eventDateTime: eventIso,
-          location: composerLocation.trim() || targetPage.location,
-          targetDepartment: composerTargetDept.trim() || targetPage.departmentName,
-          applicationUrl: composerAppUrl.trim() || undefined,
-          mediaType: safeCloudMediaUrl ? mediaType : 'none',
-          mediaUrl: safeCloudMediaUrl,
-          authorName: currentUser.name,
-        }).catch(() => null);
-        if (cloudPostId) publishedAny = true;
+      let persistedMediaUrl = mediaType === 'none' ? undefined : mediaUrl;
+      if (persistedMediaUrl?.startsWith('data:')) {
+        const mimeType = persistedMediaUrl.match(/^data:([^;,]+)/)?.[1] || 'application/octet-stream';
+        persistedMediaUrl = await uploadMediaToFirebaseStorage(
+          persistedMediaUrl,
+          mimeType,
+          mediaCaption || `official-page-${Date.now()}`
+        );
       }
-
-      if (!publishedAny) {
+      const cloudPostId = await publishCloudOfficialPagePost({
+        page: targetPage,
+        categoryTag: composerTag,
+        title: composerTitle.trim() || `${targetPage.name} Update`,
+        body: composerBody.trim() || composerTitle.trim(),
+        eventDateTime: eventIso,
+        location: composerLocation.trim() || targetPage.location,
+        targetDepartment: composerTargetDept.trim() || targetPage.departmentName,
+        applicationUrl: composerAppUrl.trim() || undefined,
+        mediaType,
+        mediaUrl: persistedMediaUrl,
+        mediaCaption: mediaCaption.trim() || undefined,
+        authorName: currentUser.name,
+        verifiedLocation,
+      });
+      if (!cloudPostId) {
         onToast('Could not publish update. Please try again.');
         return;
       }
@@ -1342,8 +1445,9 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
       setMediaCaption('');
       setComposerOpen(false);
       onToast(`Update published on ${targetPage.name}. Followers have been notified.`);
-    } catch {
-      onToast('Network error publishing update.');
+    } catch (error) {
+      console.error('Official Page post publishing failed', error);
+      onToast('Could not publish update. Check your connection, GPS permission, and media upload.');
     } finally {
       setPublishingPost(false);
     }
@@ -1466,6 +1570,13 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
     const pageCategoryLabel = getPageTypeLabel({
       type: post.organizationType,
       pageType: post.pageType,
+      category:
+        parentPage?.category ||
+        (post.pageType === 'company'
+          ? 'Company'
+          : post.pageType === 'university_department'
+          ? 'Department'
+          : 'School'),
     });
     const metadataBits = [
       pageCategoryLabel,
@@ -1645,14 +1756,14 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
                 </span>
               </button>
 
-              <button
+              {isVerifiedOrg && <button
                 type="button"
                 onClick={() => handleSharePost(post)}
                 className="min-h-[42px] px-3.5 rounded-xl bg-[#F8FAFC] border border-slate-200 hover:border-[#0E1F3D] text-xs font-bold text-[#0E1F3D] inline-flex items-center gap-1.5 transition-colors"
               >
                 <Share2 className="w-4 h-4" />
                 <span>Share</span>
-              </button>
+              </button>}
             </div>
 
             {parentPage && !focusedPageId && (
@@ -1758,18 +1869,17 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
               </>
             )}
           </span>
-          <button
-            type="button"
-            onClick={() => {
-              setComposerPageId(pg.id);
-              setComposerOpen(true);
-            }}
-            className={`font-bold underline underline-offset-2 ${
-              isSelected ? 'text-[#D4AF37]' : 'text-[#0E1F3D]'
-            }`}
-          >
-            Post Update
-          </button>
+          {canManagePage(pg) && (
+            <button
+              type="button"
+              onClick={() => openPostComposerForPage(pg)}
+              className={`font-bold underline underline-offset-2 ${
+                isSelected ? 'text-[#D4AF37]' : 'text-[#0E1F3D]'
+              }`}
+            >
+              Post Update
+            </button>
+          )}
         </div>
       </div>
     );
@@ -1782,18 +1892,18 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
         <div className="space-y-1 min-w-0">
           <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-wider text-[#D4AF37]">
             <Sparkles className="w-3.5 h-3.5" />
-            <span>Real-Time School &amp; Opportunity Feed</span>
+            <span>Real-Time Official Pages &amp; Opportunity Feed</span>
           </div>
           <h1 className="font-display text-xl sm:text-2xl font-bold text-white leading-tight">
-            Official Schools, Partnerships &amp; Rising Stars
+            Official Pages, Opportunities &amp; Rising Stars
           </h1>
           <p className="text-xs sm:text-sm text-slate-200 max-w-2xl">
-            Explore verified school pages, approved corporate partnerships, student talent, and alumni cohorts. Companies can send opportunity offers directly to school coordinators.
+            Follow verified Schools, Companies, and Departments for announcements, opportunities, and student programs.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
+          {canSendOpportunity && <button
             type="button"
             onClick={() => {
               setSendOpportunitySchoolId(focusedPage?.id || null);
@@ -1803,7 +1913,7 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
           >
             <Building2 className="w-4 h-4 text-[#9A7814]" />
             <span>Send Opportunity to Schools</span>
-          </button>
+          </button>}
 
           <button
             type="button"
@@ -1817,6 +1927,7 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
             <span>+ Create Young Star Page</span>
           </button>
 
+          {canCreateOfficialPage && (
           <button
             type="button"
             onClick={() => setCreatePageOpen(true)}
@@ -1825,15 +1936,21 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
             <Plus className="w-4 h-4 text-[#D4AF37]" />
             <span>Page Studio</span>
           </button>
+          )}
 
+          {(Boolean(focusedPage && canManagePage(focusedPage)) || allPages.some(canManagePage)) && (
           <button
             type="button"
-            onClick={() => setComposerOpen(true)}
+            onClick={() => {
+              const page = focusedPage || allPages.find(canManagePage);
+              if (page) openPostComposerForPage(page);
+            }}
             className="min-h-[44px] px-3.5 rounded-2xl bg-white/10 hover:bg-white/20 border border-white/20 text-white font-bold text-xs inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
           >
             <Send className="w-4 h-4 text-[#D4AF37]" />
             <span>Post Update</span>
           </button>
+          )}
 
           <button
             type="button"
@@ -2184,9 +2301,9 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
         <section className="space-y-3">
           <div className="flex items-center justify-between px-1 flex-wrap gap-2">
             <h2 className="font-display font-bold text-base text-[#0E1F3D]">
-              Verified Official Schools &amp; University Departments ({filteredDirectoryPages.length})
+              Verified Official Pages ({filteredDirectoryPages.length})
             </h2>
-            <button
+            {canSendOpportunity && <button
               type="button"
               onClick={() => {
                 setSendOpportunitySchoolId(null);
@@ -2196,14 +2313,15 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
             >
               <Building2 className="w-3.5 h-3.5" />
               <span>Companies: Send Opportunity to Schools</span>
-            </button>
+            </button>}
           </div>
           {filteredDirectoryPages.length === 0 ? (
             <div className="bg-white rounded-3xl border border-slate-200 p-8 text-center space-y-3">
               <GraduationCap className="w-8 h-8 text-[#D4AF37] mx-auto" />
               <p className="font-display font-bold text-base text-[#0E1F3D]">
-                No matching Official School Pages yet
+                No matching Official Pages yet
               </p>
+              {canCreateOfficialPage && (
               <button
                 type="button"
                 onClick={() => setCreatePageOpen(true)}
@@ -2212,6 +2330,7 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
                 <Plus className="w-4 h-4" />
                 <span>Create Official School Page</span>
               </button>
+              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -2243,9 +2362,11 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
                 renderPostCard={renderPostCard}
                 onBack={() => setFocusedPageId(null)}
                 onToggleFollow={handleToggleFollow}
+                canManagePage={canManagePage(focusedPage)}
+                canSendOpportunity={canSendOpportunity}
                 onOpenPostComposer={() => {
-                  setComposerPageId(focusedPage.id);
-                  setComposerOpen(true);
+                  if (!canManagePage(focusedPage)) return;
+                  openPostComposerForPage(focusedPage);
                 }}
                 onOpenSendOpportunity={(sid) => {
                   setSendOpportunitySchoolId(sid);
@@ -2289,13 +2410,18 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
                       View All Official Updates
                     </button>
                   )}
+                  {allPages.some(canManagePage) && (
                   <button
                     type="button"
-                    onClick={() => setComposerOpen(true)}
+                    onClick={() => {
+                      const page = allPages.find(canManagePage);
+                      if (page) openPostComposerForPage(page);
+                    }}
                     className="min-h-[42px] px-4 rounded-xl border border-slate-200 hover:border-[#0E1F3D] text-xs font-bold text-[#0E1F3D]"
                   >
                     Post First Update
                   </button>
+                  )}
                 </div>
               </div>
             ) : (
@@ -2311,6 +2437,7 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
               <h2 className="font-display font-bold text-sm uppercase tracking-wider text-slate-600">
                 Official Pages ({filteredDirectoryPages.length})
               </h2>
+              {canCreateOfficialPage && (
               <button
                 type="button"
                 onClick={() => setCreatePageOpen(true)}
@@ -2318,6 +2445,7 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
               >
                 + New Page
               </button>
+              )}
             </div>
             <div className="space-y-2.5">
               {filteredDirectoryPages.map((pg) => renderPageDirectoryCard(pg))}
@@ -2327,7 +2455,7 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
       )}
 
       {/* Create Official Page Modal */}
-      {createPageOpen && (
+      {createPageOpen && canCreateOfficialPage && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
           <div className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-3xl border border-slate-200 shadow-2xl max-h-[92vh] overflow-y-auto">
             <div className="sticky top-0 bg-white border-b border-slate-100 px-5 py-4 flex items-center justify-between">
@@ -2389,40 +2517,15 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
                 </span>
               </div>
 
-              <div>
-                <label className="block text-xs font-bold text-[#0E1F3D] mb-1.5">
-                  Create an Official School Page
-                </label>
-                <div className="grid grid-cols-2 gap-2">
-                  {(
-                    [
-                      { id: 'school', label: 'School / College' },
-                      { id: 'university_department', label: 'University Dept' },
-                    ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => {
-                        setNewPageCategory(opt.id);
-                        if (opt.id === 'university_department') {
-                          setNewPageInstitutionCategory('University');
-                        } else if (newPageInstitutionCategory === 'University') {
-                          setNewPageInstitutionCategory('High School');
-                        }
-                      }}
-                      className={`min-h-[42px] px-2.5 rounded-xl text-xs font-bold border transition-colors ${
-                        newPageCategory === opt.id
-                          ? 'bg-[#0E1F3D] text-[#D4AF37] border-[#0E1F3D]'
-                          : 'bg-[#F8FAFC] text-[#0E1F3D] border-slate-200'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
+              <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2.5">
+                <p className="text-xs text-slate-600">Official Page category</p>
+                <p className="font-bold text-sm text-[#0E1F3D]">{newPageCategory}</p>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Page category is assigned from your verified institutional account.
+                </p>
               </div>
 
+              {newPageCategory === 'School' && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-[#0E1F3D] mb-1">
@@ -2456,6 +2559,7 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
                   />
                 </div>
               </div>
+              )}
 
               <div>
                 <label className="block text-xs font-bold text-[#0E1F3D] mb-1">
@@ -2467,15 +2571,17 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
                   value={newPageName}
                   onChange={(e) => setNewPageName(e.target.value)}
                   placeholder={
-                    newPageCategory === 'university_department'
-                      ? 'e.g. UCT Computer Science & Engineering'
+                    newPageCategory === 'Department'
+                      ? 'e.g. UCT Computer Science'
+                      : newPageCategory === 'Company'
+                      ? 'e.g. Example Group Ltd'
                       : 'e.g. Orlando High School'
                   }
                   className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm focus:border-[#0E1F3D] focus:outline-none"
                 />
               </div>
 
-              {newPageCategory === 'university_department' && (
+              {newPageCategory === 'Department' && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-bold text-[#0E1F3D] mb-1">
@@ -2519,6 +2625,60 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
                   placeholder="e.g. Gauteng · Soweto, Johannesburg"
                   className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm focus:border-[#0E1F3D] focus:outline-none"
                 />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-[#0E1F3D] mb-1">
+                    Registration / EMIS number *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={newPageRegistration}
+                    onChange={(e) => setNewPageRegistration(e.target.value)}
+                    placeholder="Official institutional identifier"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm focus:border-[#0E1F3D] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-[#0E1F3D] mb-1">
+                    Verified institutional domain
+                  </label>
+                  <input
+                    type="text"
+                    readOnly
+                    value={verifiedDomain}
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 text-sm text-slate-600"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-[#0E1F3D] mb-1">
+                    Organization logo URL (optional)
+                  </label>
+                  <input
+                    type="url"
+                    value={newPageLogoUrl}
+                    onChange={(e) => setNewPageLogoUrl(e.target.value)}
+                    placeholder="https://..."
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm focus:border-[#0E1F3D] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-[#0E1F3D] mb-1">
+                    Cover photo URL (optional)
+                  </label>
+                  <input
+                    type="url"
+                    value={newPageCoverUrl}
+                    onChange={(e) => setNewPageCoverUrl(e.target.value)}
+                    placeholder="https://..."
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm focus:border-[#0E1F3D] focus:outline-none"
+                  />
+                </div>
               </div>
 
               <div>
@@ -2569,7 +2729,7 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
       )}
 
       {/* Publish Update / Opportunity Composer Modal */}
-      {composerOpen && (
+      {composerOpen && composerPage && canManagePage(composerPage) && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
           <div className="w-full sm:max-w-xl bg-white rounded-t-3xl sm:rounded-3xl border border-slate-200 shadow-2xl max-h-[92vh] overflow-y-auto">
             <div className="sticky top-0 bg-white border-b border-slate-100 px-5 py-4 flex items-center justify-between">
@@ -2599,7 +2759,17 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
                   </label>
                   <select
                     value={composerPageId}
-                    onChange={(e) => setComposerPageId(e.target.value)}
+                    onChange={(e) => {
+                      const selectedPage = pageById.get(e.target.value);
+                      setComposerPageId(e.target.value);
+                      if (selectedPage) {
+                        const tags =
+                          pageKind(selectedPage) === 'School'
+                            ? SCHOOL_POST_CATEGORIES
+                            : COMPANY_POST_CATEGORIES;
+                        setComposerTag(tags[0]);
+                      }
+                    }}
                     className="w-full min-h-[44px] px-3 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-[#0E1F3D] focus:border-[#0E1F3D] focus:outline-none"
                   >
                     {allPages.map((pg) => (
@@ -2619,7 +2789,7 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
                     onChange={(e) => setComposerTag(e.target.value as OpportunityPostTag)}
                     className="w-full min-h-[44px] px-3 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-[#0E1F3D] focus:border-[#0E1F3D] focus:outline-none"
                   >
-                    {OPPORTUNITY_POST_TAGS.map((tag) => (
+                    {composerCategories.map((tag) => (
                       <option key={tag} value={tag}>
                         {tag}
                       </option>
@@ -2627,6 +2797,18 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
                   </select>
                 </div>
               </div>
+
+              {composerRequiresVerification && !composerDetailsMatch && (
+                <div
+                  role="alert"
+                  className="rounded-xl border-2 border-red-600 bg-red-50 px-4 py-3 text-sm font-bold text-red-800"
+                >
+                  Red Scam-Protection Warning: No matching official company/department letterhead or registration details found on this post
+                  <p className="mt-1 text-xs font-medium">
+                    Add the registered organization name, identifier, or verified domain to the post text or uploaded letterhead file name before publishing.
+                  </p>
+                </div>
+              )}
 
               <div>
                 <label className="block text-xs font-bold text-[#0E1F3D] mb-1">
@@ -2782,7 +2964,11 @@ export const OfficialPagesTab: React.FC<OfficialPagesTabProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={publishingPost}
+                  disabled={
+                    publishingPost ||
+                    (composerRequiresVerification && !composerDetailsMatch) ||
+                    !canManagePage(composerPage!)
+                  }
                   className="min-h-[44px] px-5 rounded-xl bg-[#0E1F3D] text-[#D4AF37] text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50"
                 >
                   <Send className="w-3.5 h-3.5" />

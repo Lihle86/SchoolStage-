@@ -629,9 +629,11 @@ export function verifyAuthenticationAssertion(input: {
     : '';
 
   const credential = credentials.find(
-    (c) =>
-      (normalizedCredUrl && c.credentialId === normalizedCredUrl) ||
-      (normalizedRawB64 && c.rawIdBase64 === normalizedRawB64)
+    (c) => {
+      const credentialIdMatches = !normalizedCredUrl || c.credentialId === normalizedCredUrl;
+      const rawIdMatches = !normalizedRawB64 || c.rawIdBase64 === normalizedRawB64;
+      return credentialIdMatches && rawIdMatches;
+    }
   );
   if (!credential) {
     return { ok: false, error: 'Fingerprint credential is not recognized on this account.' };

@@ -728,6 +728,7 @@ export default function App() {
   );
   const matchedSyncAttemptedRef = useRef(false);
   const autoRequestedNotifRef = useRef(false);
+  const mediaReadinessRequestedForRef = useRef('');
   const [languageCode, setLanguageCode] = useState<string>('en');
   const [languagePickerOpen, setLanguagePickerOpen] = useState(false);
 
@@ -2026,6 +2027,7 @@ useEffect(() => {
             peerAvatarKey: String(data.fromAvatarKey || 'avatar-parent'),
             direction: 'incoming',
             status: 'ringing',
+            createdAtMs: Date.now(),
             remoteOffer: data.offer as RTCSessionDescriptionInit,
           });
           return;
@@ -2344,6 +2346,38 @@ useEffect(() => {
           setActiveTab('updates');
           navigate('/updates');
         }
+        return;
+      }
+      if (evt.kind === 'friend_request' || evt.url === '/find-friends') {
+        setActiveTab('find-friends');
+        navigate('/find-friends');
+        return;
+      }
+      if (evt.kind === 'call' && evt.callId) {
+        void fetchCloudCallSessionById(evt.callId).then((session) => {
+          if (!session || session.status !== 'ringing' || callSessionRef.current) return;
+          activeCloudCallIdRef.current = session.callId;
+          activeCloudCallRoleRef.current = 'callee';
+          setCallSession({
+            callId: session.callId,
+            callType: session.callType,
+            targetType: 'private',
+            targetId: session.threadId,
+            peerUserId: session.callerUid,
+            peerName: session.callerName,
+            peerAvatarKey: session.callerAvatarKey,
+            direction: 'incoming',
+            status: 'ringing',
+            remoteOffer: session.offer,
+            createdAtMs: session.createdAtMs,
+          });
+          setActiveTab('chats');
+          if (evt.action === 'answer') {
+            window.setTimeout(() => {
+              void handleAcceptCallRef.current?.(session.callType);
+            }, 0);
+          }
+        });
         return;
       }
       let targetThreadId = evt.threadId || '';
@@ -3873,6 +3907,7 @@ useEffect(() => {
           direction: 'incoming',
           status: 'ringing',
           remoteOffer: sig.sdp,
+          createdAtMs: Date.now(),
         });
       } else if (sig.signalType === 'answer') {
         const active = callSessionRef.current;
@@ -3921,6 +3956,7 @@ useEffect(() => {
         direction: 'incoming',
         status: 'ringing',
         remoteOffer: session.offer,
+        createdAtMs: session.createdAtMs,
       });
       void startIncomingCallRingtone();
       void dispatchSchoolStageNotification({
@@ -4037,8 +4073,10 @@ useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const callIdFromUrl = params.get('call');
     if (!callIdFromUrl) return;
+    const shouldAnswer = params.get('action') === 'answer';
     params.delete('call');
     params.delete('callType');
+    params.delete('action');
     const cleanSearch = params.toString();
     window.history.replaceState(
       {},
@@ -4060,8 +4098,14 @@ useEffect(() => {
         direction: 'incoming',
         status: 'ringing',
         remoteOffer: session.offer,
+        createdAtMs: session.createdAtMs,
       });
       void startIncomingCallRingtone();
+      if (shouldAnswer) {
+        window.setTimeout(() => {
+          void handleAcceptCallRef.current?.(session.callType);
+        }, 0);
+      }
     });
   }, [isAuthenticated, cloudAuthState.authReady, cloudAuthState.firebaseUser]);
 
@@ -4141,7 +4185,7 @@ useEffect(() => {
           title: notificationTitle,
           body: preview.slice(0, 160),
           pageId: newPost.pageId,
-          badgeLabel: newPost.categoryTag || 'School Update',
+          badgeLabel: newPost.categoryTag || 'Official Page Update',
         });
         void dispatchSchoolStageNotification({
           title: notificationTitle,
@@ -4388,6 +4432,24 @@ useEffect(() => {
     showInAppBanner,
   ]);
 
+  useEffect(() => {
+    if (!isAuthenticated || !currentUser.id || !navigator.mediaDevices?.getUserMedia) return;
+    if (mediaReadinessRequestedForRef.current === currentUser.id) return;
+    mediaReadinessRequestedForRef.current = currentUser.id;
+    let cancelled = false;
+    void navigator.mediaDevices
+      .getUserMedia({ audio: true, video: true })
+      .then((stream) => stream.getTracks().forEach((track) => track.stop()))
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          console.warn('Microphone/camera readiness permission was not granted:', error);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated, currentUser.id]);
+
   // Upgrade delivered -> read and clear thread status-bar notifications when an open chat regains focus
   useEffect(() => {
     const handleFocusOrVisible = () => {
@@ -4430,11 +4492,11 @@ useEffect(() => {
     }
   }, [cloudAuthState.authReady, cloudAuthState.firebaseUser, isAuthenticated, privateChats, openCloudThreadId, currentUser.id]);
 
-  // Call audio tones & 35-second unanswered caller timeout:
+  // Call audio tones & 30-second unanswered call timeout:
   // - Receiver: loops incoming ringtone ONLY while status === 'ringing', listens to Firestore
   //   call status if not already subscribed, and clears tones/notifications on missed/ended/declined.
   // - Caller: loops outgoing ringback ONLY while status === 'ringing' and runs the single
-  //   35-second (35000ms) unanswered call timeout, cleared immediately on Accept/Decline/cleanup.
+  //   30-second (30000ms) unanswered call timeout, cleared immediately on Accept/Decline/cleanup.
   useEffect(() => {
     if (callSession?.direction === 'incoming' && callSession.status === 'ringing') {
       const activeCallId = callSession.callId;
@@ -4442,6 +4504,10 @@ useEffect(() => {
       const peerName = callSession.peerName;
       const callType = callSession.callType;
       const threadId = callSession.targetType === 'private' ? callSession.targetId : undefined;
+      const timeoutMs = Math.max(
+        0,
+        30000 - (Date.now() - (callSession.createdAtMs || Date.now()))
+      );
 
       void startIncomingCallRingtone();
       void dispatchSchoolStageNotification({
@@ -4459,6 +4525,39 @@ useEffect(() => {
       });
 
       let fallbackUnsub: (() => void) | null = null;
+      const timerId = window.setTimeout(async () => {
+        const active = callSessionRef.current;
+        if (!active || active.callId !== activeCallId || active.status !== 'ringing') return;
+        stopAllCallTones();
+        stopIncomingCallRingtone();
+        void closeSchoolStageNotification(activeCallId);
+        void closeSchoolStageNotification('incoming-call');
+        const markedMissed = await updateCloudCallSessionStatus(activeCallId, 'missed');
+        if (!markedMissed && activeCloudCallIdRef.current === activeCallId) return;
+        if (markedMissed && threadId) {
+          await logCallOutcomeInThreadRef.current?.(
+            activeCallId,
+            threadId,
+            callType,
+            'missed',
+            0
+          );
+        }
+        cleanupCallMedia();
+        setCallSession(null);
+        recordMissedCallAndNotify({
+          id: activeCallId,
+          peerUserId,
+          peerName,
+          callType,
+          timestamp: new Date().toLocaleTimeString([], {
+            hour: '2-digit',
+            minute: '2-digit',
+          }),
+          threadId,
+          createdAtMs: Date.now(),
+        });
+      }, timeoutMs);
       if (
         !subscribedIncomingCallIdsRef.current.has(activeCallId) &&
         firebaseUidRef.current &&
@@ -4504,6 +4603,7 @@ useEffect(() => {
       }
 
       return () => {
+        window.clearTimeout(timerId);
         stopAllCallTones();
         stopIncomingCallRingtone();
       };
@@ -4519,13 +4619,21 @@ useEffect(() => {
       if (outgoingRingTimeoutRef.current) {
         window.clearTimeout(outgoingRingTimeoutRef.current);
       }
-      const timerId = window.setTimeout(() => {
+      const timeoutMs = Math.max(
+        0,
+        30000 - (Date.now() - (callSession.createdAtMs || Date.now()))
+      );
+      const timerId = window.setTimeout(async () => {
         outgoingRingTimeoutRef.current = null;
         const active = callSessionRef.current;
         if (!active || active.callId !== activeCallId || active.status !== 'ringing') return;
         stopAllCallTones();
-        void updateCloudCallSessionStatus(activeCallId, 'missed');
-        if (active.targetType === 'private') {
+        const markedMissed = await updateCloudCallSessionStatus(activeCallId, 'missed');
+        if (!markedMissed && activeCloudCallIdRef.current === activeCallId) return;
+        if (
+          active.targetType === 'private' &&
+          (markedMissed || activeCloudCallIdRef.current !== activeCallId)
+        ) {
           void logCallOutcomeInThreadRef.current?.(
             activeCallId,
             active.targetId,
@@ -4537,7 +4645,7 @@ useEffect(() => {
         cleanupCallMedia();
         setCallSession(null);
         showToast(`No answer from ${peerName} — missed call recorded.`);
-      }, 35000);
+      }, timeoutMs);
       outgoingRingTimeoutRef.current = timerId;
 
       return () => {
@@ -6795,6 +6903,7 @@ useEffect(() => {
       peerAvatarKey,
       direction: 'outgoing',
       status: 'ringing',
+      createdAtMs: Date.now(),
     });
 
     const stream = await acquireUserMedia(callType === 'video', 'user');

@@ -28,6 +28,7 @@ export type MainTab =
 export type OrganizationType = 'School' | 'University / College' | 'Company';
 
 export type OfficialPageCategory = 'school' | 'university_department' | 'company';
+export type OfficialPageKind = 'School' | 'Company' | 'Department';
 
 export type SchoolInstitutionCategory =
   | 'Primary'
@@ -138,7 +139,15 @@ export type OpportunityPostTag =
   | 'Student Achievement / Company Sponsorship'
   | 'Department Startup / Student-Led Venture'
   | 'Final-Year Graduate Hiring / Internships'
-  | 'Startup Equipment & Grant Support';
+  | 'Startup Equipment & Grant Support'
+  | 'Bursaries'
+  | 'Learnerships'
+  | 'Internships'
+  | 'Grants'
+  | 'Career Programs'
+  | 'School Events'
+  | 'Upcoming Developments'
+  | 'Approved Brand Partnerships';
 
 export const OPPORTUNITY_POST_TAGS: OpportunityPostTag[] = [
   'Upcoming School Event / Celebrity Visit',
@@ -146,6 +155,14 @@ export const OPPORTUNITY_POST_TAGS: OpportunityPostTag[] = [
   'Department Startup / Student-Led Venture',
   'Final-Year Graduate Hiring / Internships',
   'Startup Equipment & Grant Support',
+  'Bursaries',
+  'Learnerships',
+  'Internships',
+  'Grants',
+  'Career Programs',
+  'School Events',
+  'Upcoming Developments',
+  'Approved Brand Partnerships',
 ];
 
 export interface VerifiedOrganization {
@@ -353,6 +370,12 @@ export interface OfficialPagePost {
   mediaType?: 'none' | 'image' | 'video';
   mediaUrl?: string;
   mediaCaption?: string;
+  verifiedLocation?: {
+    latitude: number;
+    longitude: number;
+    timestamp: string;
+  };
+  verificationStatus?: 'verified' | 'unverified';
   likesCount: number;
   likedByCurrentUser: boolean;
   replies: OfficialPageReply[];
@@ -383,8 +406,10 @@ export interface OfficialPage {
   id: string;
   organizationCode: string;
   name: string;
+  officialName?: string;
   type: OrganizationType;
   pageType?: OfficialPageCategory;
+  category?: OfficialPageKind;
   institutionCategory?: SchoolInstitutionCategory;
   country?: string;
   provinceCity?: string;
@@ -392,6 +417,10 @@ export interface OfficialPage {
   departmentName?: string;
   location: string;
   registrationId: string;
+  registrationOrEmisNumber?: string;
+  verifiedDomain?: string;
+  logoUrl?: string;
+  coverUrl?: string;
   allowedDomains: string[];
   tagline: string;
   description: string;
@@ -669,6 +698,7 @@ export interface CallSessionState {
   direction: 'outgoing' | 'incoming';
   status: 'ringing' | 'connecting' | 'connected' | 'local-preview' | 'ended';
   remoteOffer?: RTCSessionDescriptionInit;
+  createdAtMs?: number;
 }
 
 export interface PrivateChatThread {

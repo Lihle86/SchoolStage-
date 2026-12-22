@@ -1759,7 +1759,7 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
                           }}
                           className="text-xs font-bold text-[#0E1F3D] hover:text-[#9A7814] underline"
                         >
-                          Forgot Password?
+                          Forgot your password?
                         </button>
                       </div>
                       <div className="relative">
