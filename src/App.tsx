@@ -193,6 +193,7 @@ import {
   deleteCloudStatus,
   ensureCloudPrivateThread,
   extractPeerUidFromChatId,
+  fetchActiveIncomingCloudCall,
   fetchCloudCallSessionById,
   fetchCloudMissedCalls,
   fetchCloudOwnAccountProfile,
@@ -771,6 +772,11 @@ export default function App() {
   directoryUsersRef.current = directoryUsers;
   const handleAcceptCallRef = useRef<((asType: CallType) => Promise<void>) | null>(null);
   const handleDeclineCallRef = useRef<(() => void) | null>(null);
+  const pendingAutoAnswerCallIdRef = useRef<string | null>(null);
+  const autoAnsweredCallIdsRef = useRef<Set<string>>(new Set());
+  const tryOpenAndAnswerIncomingCallRef = useRef<
+    ((callId?: string | null, autoAnswer?: boolean, fallbackCallType?: CallType) => Promise<void>) | null
+  >(null);
   const logCallOutcomeInThreadRef = useRef<
     ((
       callId: string,
@@ -2314,19 +2320,18 @@ useEffect(() => {
     });
 
     const unsubSwActions = subscribeServiceWorkerNotificationActions((evt) => {
-      if (evt.action === 'answer') {
-        const active = callSessionRef.current;
-        if (active && active.direction === 'incoming' && active.status === 'ringing') {
-          void handleAcceptCallRef.current?.(evt.callType || active.callType);
-          return;
-        }
-      }
-      if (evt.action === 'decline') {
+      const targetCallId = evt.incomingCallId || evt.callId || '';
+      const isCallEvt = evt.kind === 'call' || Boolean(targetCallId);
+      if (evt.action === 'decline' && isCallEvt) {
         const active = callSessionRef.current;
         if (active && active.direction === 'incoming') {
           handleDeclineCallRef.current?.();
-          return;
         }
+        return;
+      }
+      if (isCallEvt && (evt.action === 'answer' || evt.autoAnswer)) {
+        void tryOpenAndAnswerIncomingCallRef.current?.(targetCallId || null, true, evt.callType);
+        return;
       }
       if (
         evt.kind === 'page' ||
@@ -2354,31 +2359,8 @@ useEffect(() => {
         navigate('/find-friends');
         return;
       }
-      if (evt.kind === 'call' && evt.callId) {
-        void fetchCloudCallSessionById(evt.callId).then((session) => {
-          if (!session || session.status !== 'ringing' || callSessionRef.current) return;
-          activeCloudCallIdRef.current = session.callId;
-          activeCloudCallRoleRef.current = 'callee';
-          setCallSession({
-            callId: session.callId,
-            callType: session.callType,
-            targetType: 'private',
-            targetId: session.threadId,
-            peerUserId: session.callerUid,
-            peerName: session.callerName,
-            peerAvatarKey: session.callerAvatarKey,
-            direction: 'incoming',
-            status: 'ringing',
-            remoteOffer: session.offer,
-            createdAtMs: session.createdAtMs,
-          });
-          setActiveTab('chats');
-          if (evt.action === 'answer') {
-            window.setTimeout(() => {
-              void handleAcceptCallRef.current?.(session.callType);
-            }, 0);
-          }
-        });
+      if (isCallEvt && targetCallId) {
+        void tryOpenAndAnswerIncomingCallRef.current?.(targetCallId, Boolean(evt.autoAnswer), evt.callType);
         return;
       }
       let targetThreadId = evt.threadId || '';
@@ -3592,6 +3574,245 @@ useEffect(() => {
     };
   }, [cloudAuthState.authReady, cloudAuthState.firebaseUser, isAuthenticated, currentUser.id]);
 
+  // Live Firestore chat threads & delivered-tick sync (firestore.rules allows any signed-in participant)
+  useEffect(() => {
+    const fbUser = cloudAuthState.firebaseUser;
+    if (
+      !cloudAuthState.authReady ||
+      !fbUser ||
+      fbUser.isAnonymous ||
+      !isAuthenticated ||
+      !currentUser.id
+    ) {
+      return;
+    }
+    const myFbUid = fbUser.uid;
+    const myLocalId = currentUser.id;
+    const statusRank = (st?: string) =>
+      st === 'read' ? 3 : st === 'delivered' ? 2 : st === 'sent' ? 1 : 0;
+
+    const unsubThreads = subscribeCloudPrivateThreads((cloudThreads) => {
+      setPrivateChats((prev) => {
+        const next = [...prev];
+        for (const ct of cloudThreads) {
+          const translatedParticipants = ct.participantIds.map((pid) =>
+            pid === myFbUid ? myLocalId : pid
+          ) as [string, string];
+
+          const translatedTyping: Record<string, TypingActivityStatus> = {};
+          if (ct.typingStatus) {
+            for (const [uidKey, val] of Object.entries(ct.typingStatus)) {
+              translatedTyping[uidKey === myFbUid ? myLocalId : uidKey] = val;
+            }
+          }
+          const translatedTypingUpdatedAt: Record<string, number> = {};
+          if (ct.typingUpdatedAt) {
+            for (const [uidKey, val] of Object.entries(ct.typingUpdatedAt)) {
+              if (typeof val === 'number') {
+                translatedTypingUpdatedAt[uidKey === myFbUid ? myLocalId : uidKey] = val;
+              }
+            }
+          }
+          const translatedCleared: Record<string, number> = {};
+          if (ct.clearedAtByUserId) {
+            for (const [uidKey, val] of Object.entries(ct.clearedAtByUserId)) {
+              if (typeof val === 'number') {
+                translatedCleared[uidKey === myFbUid ? myLocalId : uidKey] = val;
+              }
+            }
+          }
+
+          const idx = next.findIndex((t) => t.id === ct.id);
+          if (idx >= 0) {
+            next[idx] = {
+              ...next[idx],
+              participantIds: translatedParticipants,
+              lastMessageText: ct.lastMessageText || next[idx].lastMessageText,
+              lastMessageAt: ct.lastMessageAt || next[idx].lastMessageAt,
+              updatedAtMs: Math.max(ct.updatedAtMs || 0, next[idx].updatedAtMs || 0),
+              typingStatus: { ...(next[idx].typingStatus || {}), ...translatedTyping },
+              typingUpdatedAt: { ...(next[idx].typingUpdatedAt || {}), ...translatedTypingUpdatedAt },
+              clearedAtByUserId: { ...(next[idx].clearedAtByUserId || {}), ...translatedCleared },
+            };
+          } else {
+            next.push({
+              id: ct.id,
+              participantIds: translatedParticipants,
+              messages: [],
+              unreadCount: 0,
+              lastMessageText: ct.lastMessageText,
+              lastMessageAt: ct.lastMessageAt,
+              updatedAtMs: ct.updatedAtMs || 0,
+              typingStatus: translatedTyping,
+              typingUpdatedAt: translatedTypingUpdatedAt,
+              clearedAtByUserId: translatedCleared,
+            });
+          }
+        }
+        return sortPrivateThreadsNewestFirst(next);
+      });
+
+      for (const ct of cloudThreads) {
+        const peerUid = ct.participantIds.find((pid) => pid !== myFbUid);
+        if (peerUid) {
+          recordSavedFriendRef.current?.({
+            id: peerUid,
+            lastMessage: ct.lastMessageText || '',
+            lastTimestamp: ct.updatedAtMs || 0,
+          });
+        }
+        if (peerUid && !requestedCloudPeerUidsRef.current.has(peerUid)) {
+          requestedCloudPeerUidsRef.current.add(peerUid);
+          void fetchCloudPublicProfileByUid(peerUid).then((peerProfile) => {
+            if (!peerProfile) return;
+            cloudDirectoryIdsRef.current.add(peerProfile.firebaseUid);
+            setDirectoryUsers((prev) => {
+              const existing = prev.find((u) => u.id === peerProfile.firebaseUid);
+              const mapped = discoveryToUserProfile(peerProfile, existing, myLocalId);
+              return existing
+                ? prev.map((u) => (u.id === peerProfile.firebaseUid ? mapped : u))
+                : [mapped, ...prev];
+            });
+            recordSavedFriendRef.current?.({
+              id: peerProfile.firebaseUid,
+              name: peerProfile.fullName || peerProfile.name,
+              school: peerProfile.schoolName || '',
+              avatar: peerProfile.avatarKey || 'avatar-parent',
+              lastMessage: ct.lastMessageText || '',
+              lastTimestamp: ct.updatedAtMs || 0,
+            });
+          });
+        }
+
+        if (ct.id !== openPrivateChatIdRef.current) {
+          const myClearedAt = Math.max(
+            ct.clearedAtByUserId?.[myFbUid] || 0,
+            ct.clearedAtByUserId?.[myLocalId] || 0
+          );
+          void markCloudThreadLatestDelivered(ct.id, myClearedAt).then((summary) => {
+            if (!summary) return;
+            const translatedPreviewMsgs = summary.latestMessages.map((m) => ({
+              ...m,
+              senderId: m.senderId === myFbUid ? myLocalId : m.senderId,
+            }));
+
+            const latestIncoming = [...translatedPreviewMsgs]
+              .reverse()
+              .find((m) => m.senderId !== myLocalId && m.status !== 'read');
+            const alreadyBootstrapped = initialCloudThreadSyncDoneRef.current.has(ct.id);
+            initialCloudThreadSyncDoneRef.current.add(ct.id);
+            if (latestIncoming) {
+              const prevNotifiedId = lastNotifiedCloudMsgByThreadRef.current[ct.id];
+              lastNotifiedCloudMsgByThreadRef.current[ct.id] = latestIncoming.id;
+              const msgMs =
+                typeof latestIncoming.createdAtMs === 'number' ? latestIncoming.createdAtMs : 0;
+              const isNewSinceLoad = alreadyBootstrapped
+                ? !msgMs || msgMs >= appLoadedAtMsRef.current - 2000
+                : msgMs >= appLoadedAtMsRef.current;
+              if (
+                isNewSinceLoad &&
+                prevNotifiedId !== latestIncoming.id &&
+                openPrivateChatIdRef.current !== ct.id &&
+                shouldProcessAlertKey(`msg:${latestIncoming.id}`)
+              ) {
+                const bodyPreview =
+                  latestIncoming.kind === 'voice'
+                    ? '🎤 Voice note'
+                    : latestIncoming.kind === 'image'
+                    ? 'Sent a photo'
+                    : latestIncoming.kind === 'video'
+                    ? 'Sent a video'
+                    : latestIncoming.kind === 'audio'
+                    ? `Shared song: ${latestIncoming.fileName || 'Audio track'}`
+                    : latestIncoming.text || 'New message';
+                const senderTitle = latestIncoming.senderName || 'New Message';
+                recordSavedFriendRef.current?.({
+                  id: latestIncoming.senderId,
+                  name: latestIncoming.senderName,
+                  avatar: latestIncoming.senderAvatarKey || 'avatar-parent',
+                  lastMessage: bodyPreview,
+                  lastTimestamp: msgMs || Date.now(),
+                });
+                stampForegroundPushDedup(
+                  `msg-fg:message:${ct.id}:${senderTitle}:${bodyPreview.slice(0, 60)}`
+                );
+                void playMessageAlert({ kind: 'message' });
+                const isTabVisible =
+                  typeof document === 'undefined' || document.visibilityState === 'visible';
+                if (isTabVisible) {
+                  showInAppBanner({
+                    id: `banner-cloud-msg-${latestIncoming.id}`,
+                    kind: 'message',
+                    title: senderTitle,
+                    body: bodyPreview.slice(0, 140),
+                    threadId: ct.id,
+                    badgeLabel: 'New Message',
+                  });
+                }
+                void dispatchSchoolStageNotification({
+                  title: latestIncoming.senderName || 'SchoolStage Message',
+                  body: bodyPreview.slice(0, 160),
+                  kind: 'message',
+                  threadId: ct.id,
+                  url: `/?chat=${encodeURIComponent(ct.id)}`,
+                  tag: `msg-${ct.id}`,
+                });
+              }
+            }
+
+            setPrivateChats((prev) =>
+              sortPrivateThreadsNewestFirst(
+                prev.map((c) => {
+                  if (c.id !== ct.id) return c;
+                  const isNowOpen = openPrivateChatIdRef.current === ct.id;
+                  let nextMessages = c.messages;
+                  if (c.messages.length === 0) {
+                    nextMessages = translatedPreviewMsgs;
+                  } else if (translatedPreviewMsgs.length > 0) {
+                    const previewById = new Map(translatedPreviewMsgs.map((m) => [m.id, m]));
+                    const existingIds = new Set(c.messages.map((m) => m.id));
+                    const updatedExisting = c.messages.map((m) => {
+                      const fresh = previewById.get(m.id);
+                      if (!fresh) return m;
+                      const mergedStatus =
+                        statusRank(fresh.status) > statusRank(m.status) ? fresh.status : m.status;
+                      const mergedReadBy = Array.from(
+                        new Set([...(m.readBy || []), ...(fresh.readBy || [])])
+                      );
+                      return mergedStatus !== m.status ||
+                        mergedReadBy.length !== (m.readBy?.length || 0)
+                        ? { ...m, status: mergedStatus, readBy: mergedReadBy, pendingOffline: false }
+                        : m;
+                    });
+                    const newcomers = translatedPreviewMsgs.filter((m) => !existingIds.has(m.id));
+                    nextMessages =
+                      newcomers.length > 0
+                        ? [...updatedExisting, ...newcomers].sort(
+                            (a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0)
+                          )
+                        : updatedExisting;
+                  }
+                  return {
+                    ...c,
+                    unreadCount: isNowOpen ? 0 : summary.unreadCount,
+                    lastMessageText: summary.lastMessageText ?? c.lastMessageText,
+                    lastMessageAt: summary.lastMessageAt ?? c.lastMessageAt,
+                    updatedAtMs: Math.max(summary.updatedAtMs || 0, c.updatedAtMs || 0),
+                    messages: nextMessages,
+                  };
+                })
+              )
+            );
+          });
+        }
+      }
+    });
+
+    return () => {
+      unsubThreads();
+    };
+  }, [cloudAuthState.authReady, cloudAuthState.firebaseUser, isAuthenticated, currentUser.id, showInAppBanner]);
+
   // Live Firestore subscriptions (strictly gated on authReady && emailVerified)
   useEffect(() => {
     const fbUser = cloudAuthState.firebaseUser;
@@ -3748,201 +3969,6 @@ useEffect(() => {
     const unsubDir = subscribeCloudPublicDirectory(mergeCloudProfiles);
     const unsubDirectUsers = subscribeAllCloudUsersDirect(mergeCloudProfiles);
 
-    const unsubThreads = subscribeCloudPrivateThreads((cloudThreads) => {
-      setPrivateChats((prev) => {
-        const next = [...prev];
-        for (const ct of cloudThreads) {
-          const translatedParticipants = ct.participantIds.map((pid) =>
-            pid === myFbUid ? myLocalId : pid
-          ) as [string, string];
-
-          const translatedTyping: Record<string, TypingActivityStatus> = {};
-          if (ct.typingStatus) {
-            for (const [uidKey, val] of Object.entries(ct.typingStatus)) {
-              translatedTyping[uidKey === myFbUid ? myLocalId : uidKey] = val;
-            }
-          }
-          const translatedTypingUpdatedAt: Record<string, number> = {};
-          if (ct.typingUpdatedAt) {
-            for (const [uidKey, val] of Object.entries(ct.typingUpdatedAt)) {
-              if (typeof val === 'number') {
-                translatedTypingUpdatedAt[uidKey === myFbUid ? myLocalId : uidKey] = val;
-              }
-            }
-          }
-          const translatedCleared: Record<string, number> = {};
-          if (ct.clearedAtByUserId) {
-            for (const [uidKey, val] of Object.entries(ct.clearedAtByUserId)) {
-              if (typeof val === 'number') {
-                translatedCleared[uidKey === myFbUid ? myLocalId : uidKey] = val;
-              }
-            }
-          }
-
-          const idx = next.findIndex((t) => t.id === ct.id);
-          if (idx >= 0) {
-            next[idx] = {
-              ...next[idx],
-              participantIds: translatedParticipants,
-              lastMessageText: ct.lastMessageText || next[idx].lastMessageText,
-              lastMessageAt: ct.lastMessageAt || next[idx].lastMessageAt,
-              updatedAtMs: Math.max(ct.updatedAtMs || 0, next[idx].updatedAtMs || 0),
-              typingStatus: { ...(next[idx].typingStatus || {}), ...translatedTyping },
-              typingUpdatedAt: { ...(next[idx].typingUpdatedAt || {}), ...translatedTypingUpdatedAt },
-              clearedAtByUserId: { ...(next[idx].clearedAtByUserId || {}), ...translatedCleared },
-            };
-          } else {
-            next.push({
-              id: ct.id,
-              participantIds: translatedParticipants,
-              messages: [],
-              unreadCount: 0,
-              lastMessageText: ct.lastMessageText,
-              lastMessageAt: ct.lastMessageAt,
-              updatedAtMs: ct.updatedAtMs || 0,
-              typingStatus: translatedTyping,
-              typingUpdatedAt: translatedTypingUpdatedAt,
-              clearedAtByUserId: translatedCleared,
-            });
-          }
-        }
-        return sortPrivateThreadsNewestFirst(next);
-      });
-
-      // Ensure every peer in a cloud conversation has their profile photo, name, and saved-friend row hydrated
-      for (const ct of cloudThreads) {
-        const peerUid = ct.participantIds.find((pid) => pid !== myFbUid);
-        if (peerUid) {
-          recordSavedFriendRef.current?.({
-            id: peerUid,
-            lastMessage: ct.lastMessageText || '',
-            lastTimestamp: ct.updatedAtMs || 0,
-          });
-        }
-        if (peerUid && !requestedCloudPeerUidsRef.current.has(peerUid)) {
-          requestedCloudPeerUidsRef.current.add(peerUid);
-          void fetchCloudPublicProfileByUid(peerUid).then((peerProfile) => {
-            if (!peerProfile) return;
-            cloudDirectoryIdsRef.current.add(peerProfile.firebaseUid);
-            setDirectoryUsers((prev) => {
-              const existing = prev.find((u) => u.id === peerProfile.firebaseUid);
-              const mapped = discoveryToUserProfile(peerProfile, existing, myLocalId);
-              if (existing) {
-                return prev.map((u) => (u.id === peerProfile.firebaseUid ? mapped : u));
-              }
-              return [mapped, ...prev];
-            });
-            recordSavedFriendRef.current?.({
-              id: peerProfile.firebaseUid,
-              name: peerProfile.fullName || peerProfile.name,
-              school: peerProfile.schoolName || '',
-              avatar: peerProfile.avatarKey || 'avatar-parent',
-              lastMessage: ct.lastMessageText || '',
-              lastTimestamp: ct.updatedAtMs || 0,
-            });
-          });
-        }
-
-        // Immediately mark incoming messages on closed cloud threads as delivered (2 grey ticks)
-        // and sync exact unread badge count + preview without marking them read
-        if (ct.id !== openPrivateChatIdRef.current) {
-          const myClearedAt = Math.max(
-            ct.clearedAtByUserId?.[myFbUid] || 0,
-            ct.clearedAtByUserId?.[myLocalId] || 0
-          );
-          void markCloudThreadLatestDelivered(ct.id, myClearedAt).then((summary) => {
-            if (!summary) return;
-            const translatedPreviewMsgs = summary.latestMessages.map((m) => ({
-              ...m,
-              senderId: m.senderId === myFbUid ? myLocalId : m.senderId,
-            }));
-
-            // Detect brand-new incoming cloud message on a closed thread to play custom tone & push alert
-            const latestIncoming = [...translatedPreviewMsgs]
-              .reverse()
-              .find((m) => m.senderId !== myLocalId && m.status !== 'read');
-            const alreadyBootstrapped = initialCloudThreadSyncDoneRef.current.has(ct.id);
-            initialCloudThreadSyncDoneRef.current.add(ct.id);
-            if (latestIncoming) {
-              const prevNotifiedId = lastNotifiedCloudMsgByThreadRef.current[ct.id];
-              lastNotifiedCloudMsgByThreadRef.current[ct.id] = latestIncoming.id;
-              const msgMs =
-                typeof latestIncoming.createdAtMs === 'number' ? latestIncoming.createdAtMs : 0;
-              const isNewSinceLoad = alreadyBootstrapped
-                ? !msgMs || msgMs >= appLoadedAtMsRef.current - 2000
-                : msgMs >= appLoadedAtMsRef.current;
-              if (
-                isNewSinceLoad &&
-                prevNotifiedId !== latestIncoming.id &&
-                openPrivateChatIdRef.current !== ct.id &&
-                shouldProcessAlertKey(`msg:${latestIncoming.id}`)
-              ) {
-                const bodyPreview =
-                  latestIncoming.kind === 'voice'
-                    ? '🎤 Voice note'
-                    : latestIncoming.kind === 'image'
-                    ? 'Sent a photo'
-                    : latestIncoming.kind === 'video'
-                    ? 'Sent a video'
-                    : latestIncoming.kind === 'audio'
-                    ? `Shared song: ${latestIncoming.fileName || 'Audio track'}`
-                    : latestIncoming.text || 'New message';
-                const senderTitle = latestIncoming.senderName || 'New Message';
-                recordSavedFriendRef.current?.({
-                  id: latestIncoming.senderId,
-                  name: latestIncoming.senderName,
-                  avatar: latestIncoming.senderAvatarKey || 'avatar-parent',
-                  lastMessage: bodyPreview,
-                  lastTimestamp: msgMs || Date.now(),
-                });
-                stampForegroundPushDedup(
-                  `msg-fg:message:${ct.id}:${senderTitle}:${bodyPreview.slice(0, 60)}`
-                );
-                void playMessageAlert({ kind: 'message' });
-                const isTabVisible =
-                  typeof document === 'undefined' || document.visibilityState === 'visible';
-                if (isTabVisible) {
-                  showInAppBanner({
-                    id: `banner-cloud-msg-${latestIncoming.id}`,
-                    kind: 'message',
-                    title: senderTitle,
-                    body: bodyPreview.slice(0, 140),
-                    threadId: ct.id,
-                    badgeLabel: 'New Message',
-                  });
-                }
-                void dispatchSchoolStageNotification({
-                  title: latestIncoming.senderName || 'SchoolStage Message',
-                  body: bodyPreview.slice(0, 160),
-                  kind: 'message',
-                  threadId: ct.id,
-                  url: `/?chat=${encodeURIComponent(ct.id)}`,
-                  tag: `msg-${ct.id}`,
-                });
-              }
-            }
-
-            setPrivateChats((prev) =>
-              sortPrivateThreadsNewestFirst(
-                prev.map((c) => {
-                  if (c.id !== ct.id) return c;
-                  const isNowOpen = openPrivateChatIdRef.current === ct.id;
-                  return {
-                    ...c,
-                    unreadCount: isNowOpen ? 0 : summary.unreadCount,
-                    lastMessageText: summary.lastMessageText ?? c.lastMessageText,
-                    lastMessageAt: summary.lastMessageAt ?? c.lastMessageAt,
-                    updatedAtMs: Math.max(summary.updatedAtMs || 0, c.updatedAtMs || 0),
-                    messages: c.messages.length > 0 ? c.messages : translatedPreviewMsgs,
-                  };
-                })
-              )
-            );
-          });
-        }
-      }
-    });
-
     const unsubStatuses = subscribeCloudStatuses((cloudStatuses) => {
       setStatuses((prev) => {
         const byId = new Map(prev.map((s) => [s.id, s]));
@@ -4011,9 +4037,7 @@ useEffect(() => {
 
     const unsubIncomingCloudCalls = subscribeIncomingCloudCalls((session) => {
       if (callSessionRef.current) return;
-      activeCloudCallIdRef.current = session.callId;
-      activeCloudCallRoleRef.current = 'callee';
-      setCallSession({
+      const nextSession: CallSessionState = {
         callId: session.callId,
         callType: session.callType,
         targetType: 'private',
@@ -4025,22 +4049,38 @@ useEffect(() => {
         status: 'ringing',
         remoteOffer: session.offer,
         createdAtMs: session.createdAtMs,
-      });
-      void startIncomingCallRingtone();
-      void dispatchSchoolStageNotification({
-        title: session.callerName || 'SchoolStage Contact',
-        body:
-          session.callType === 'video' ? 'Incoming Video Call' : 'Incoming Voice Call',
-        kind: 'call',
-        callId: session.callId,
-        callType: session.callType,
-        threadId: session.threadId,
-        tag: 'incoming-call',
-        url: `/?call=${encodeURIComponent(session.callId)}&callType=${encodeURIComponent(
-          session.callType
-        )}${session.threadId ? `&chat=${encodeURIComponent(session.threadId)}` : ''}`,
-        requireInteraction: true,
-      });
+      };
+      activeCloudCallIdRef.current = session.callId;
+      activeCloudCallRoleRef.current = 'callee';
+      callSessionRef.current = nextSession;
+      setCallSession(nextSession);
+
+      const pendingId = pendingAutoAnswerCallIdRef.current;
+      const shouldAutoAnswerNow =
+        !autoAnsweredCallIdsRef.current.has(session.callId) &&
+        (pendingId === '__any__' || pendingId === session.callId);
+
+      if (shouldAutoAnswerNow) {
+        pendingAutoAnswerCallIdRef.current = null;
+        autoAnsweredCallIdsRef.current.add(session.callId);
+        void handleAcceptCallRef.current?.(session.callType);
+      } else {
+        void startIncomingCallRingtone();
+        void dispatchSchoolStageNotification({
+          title: session.callerName || 'SchoolStage Contact',
+          body:
+            session.callType === 'video' ? 'Incoming Video Call' : 'Incoming Voice Call',
+          kind: 'call',
+          callId: session.callId,
+          callType: session.callType,
+          threadId: session.threadId,
+          tag: 'incoming-call',
+          url: `/?incomingCallId=${encodeURIComponent(session.callId)}&autoAnswer=1&callType=${encodeURIComponent(
+            session.callType
+          )}${session.threadId ? `&chat=${encodeURIComponent(session.threadId)}` : ''}`,
+          requireInteraction: true,
+        });
+      }
 
       subscribedIncomingCallIdsRef.current.add(session.callId);
       const unsubSession = subscribeCloudCallSession(session.callId, (updated) => {
@@ -4125,7 +4165,6 @@ useEffect(() => {
       unsubContacts();
       unsubDir();
       unsubDirectUsers();
-      unsubThreads();
       unsubStatuses();
       unsubYoungStars();
       unsubCalls();
@@ -4134,30 +4173,45 @@ useEffect(() => {
     };
   }, [cloudAuthState.authReady, cloudAuthState.firebaseUser, isAuthenticated, currentUser.id, currentUser.schoolName, recordMissedCallAndNotify]);
 
-  // Open the Incoming Call Answer/Decline screen when launched from a ?call= notification tap
-  useEffect(() => {
-    if (!isAuthenticated || !cloudAuthState.authReady || !cloudAuthState.firebaseUser) return;
-    if (typeof window === 'undefined') return;
-    const params = new URLSearchParams(window.location.search);
-    const callIdFromUrl = params.get('call');
-    if (!callIdFromUrl) return;
-    const shouldAnswer = params.get('action') === 'answer';
-    params.delete('call');
-    params.delete('callType');
-    params.delete('action');
-    const cleanSearch = params.toString();
-    window.history.replaceState(
-      {},
-      '',
-      `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}${window.location.hash}`
-    );
-    void fetchCloudCallSessionById(callIdFromUrl).then((session) => {
-      if (!session || session.status !== 'ringing' || callSessionRef.current) return;
-      activeCloudCallIdRef.current = session.callId;
-      activeCloudCallRoleRef.current = 'callee';
-      setCallSession({
+  // Unified handler to open and optionally auto-answer an incoming call from push/URL/visibility events
+  const tryOpenAndAnswerIncomingCall = useCallback(
+    async (
+      callId?: string | null,
+      autoAnswer = true,
+      fallbackCallType?: CallType
+    ): Promise<void> => {
+      const requestedId = (callId || '').trim();
+      const active = callSessionRef.current;
+      if (active && active.direction === 'incoming' && active.status === 'ringing') {
+        if (!requestedId || active.callId === requestedId) {
+          if (autoAnswer && !autoAnsweredCallIdsRef.current.has(active.callId)) {
+            autoAnsweredCallIdsRef.current.add(active.callId);
+            pendingAutoAnswerCallIdRef.current = null;
+            await handleAcceptCallRef.current?.(fallbackCallType || active.callType);
+          }
+          return;
+        }
+      }
+      if (autoAnswer) {
+        pendingAutoAnswerCallIdRef.current = requestedId || '__any__';
+      }
+      const session = requestedId
+        ? await fetchCloudCallSessionById(requestedId)
+        : await fetchActiveIncomingCloudCall();
+      if (!session || session.status !== 'ringing') return;
+
+      const currentAfterFetch = callSessionRef.current;
+      if (
+        currentAfterFetch &&
+        currentAfterFetch.callId === session.callId &&
+        currentAfterFetch.status === 'connected'
+      ) {
+        return;
+      }
+
+      const nextSession: CallSessionState = {
         callId: session.callId,
-        callType: session.callType,
+        callType: fallbackCallType || session.callType,
         targetType: 'private',
         targetId: session.threadId,
         peerUserId: session.callerUid,
@@ -4167,15 +4221,121 @@ useEffect(() => {
         status: 'ringing',
         remoteOffer: session.offer,
         createdAtMs: session.createdAtMs,
-      });
-      void startIncomingCallRingtone();
-      if (shouldAnswer) {
-        window.setTimeout(() => {
-          void handleAcceptCallRef.current?.(session.callType);
-        }, 0);
+      };
+      activeCloudCallIdRef.current = session.callId;
+      activeCloudCallRoleRef.current = 'callee';
+      callSessionRef.current = nextSession;
+      setCallSession(nextSession);
+      setActiveTab('chats');
+
+      if (!subscribedIncomingCallIdsRef.current.has(session.callId)) {
+        subscribedIncomingCallIdsRef.current.add(session.callId);
+        const unsubSession = subscribeCloudCallSession(session.callId, (updated) => {
+          const cur = callSessionRef.current;
+          if (!cur || cur.callId !== updated.callId) return;
+          if (
+            updated.status === 'ended' ||
+            updated.status === 'declined' ||
+            updated.status === 'missed'
+          ) {
+            stopAllCallTones();
+            stopIncomingCallRingtone();
+            void closeSchoolStageNotification(cur.callId);
+            void closeSchoolStageNotification('incoming-call');
+            cleanupCallMedia();
+            setCallSession(null);
+            showToast(updated.status === 'declined' ? 'Call declined.' : 'Call ended.');
+          }
+        });
+        const unsubCallerCands = subscribeCloudCallCandidates(
+          session.callId,
+          'caller',
+          (candidate) => {
+            const cur = callSessionRef.current;
+            if (!cur || cur.callId !== session.callId) return;
+            if (pcRef.current?.remoteDescription) {
+              pcRef.current.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+            } else {
+              pendingIceRef.current.push(candidate);
+            }
+          }
+        );
+        cloudCallUnsubsRef.current.push(unsubSession, unsubCallerCands);
       }
-    });
-  }, [isAuthenticated, cloudAuthState.authReady, cloudAuthState.firebaseUser]);
+
+      if (autoAnswer && !autoAnsweredCallIdsRef.current.has(session.callId)) {
+        autoAnsweredCallIdsRef.current.add(session.callId);
+        pendingAutoAnswerCallIdRef.current = null;
+        await handleAcceptCallRef.current?.(fallbackCallType || session.callType);
+      } else {
+        void startIncomingCallRingtone();
+      }
+    },
+    []
+  );
+  tryOpenAndAnswerIncomingCallRef.current = tryOpenAndAnswerIncomingCall;
+
+  // Open & auto-answer incoming call when launched/resumed via ?incomingCallId=...&autoAnswer=1 or ?call=...
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const inspectUrlForCall = () => {
+      const params = new URLSearchParams(window.location.search);
+      const callIdFromUrl = params.get('incomingCallId') || params.get('call');
+      const shouldAnswer =
+        params.get('autoAnswer') === '1' || params.get('action') === 'answer';
+      const callTypeParam: CallType | undefined =
+        params.get('callType') === 'video'
+          ? 'video'
+          : params.get('callType') === 'audio'
+          ? 'audio'
+          : undefined;
+      if (callIdFromUrl || shouldAnswer) {
+        if (shouldAnswer) {
+          pendingAutoAnswerCallIdRef.current = callIdFromUrl || '__any__';
+        }
+        if (isAuthenticated && cloudAuthState.authReady && cloudAuthState.firebaseUser) {
+          params.delete('incomingCallId');
+          params.delete('autoAnswer');
+          params.delete('call');
+          params.delete('callType');
+          params.delete('action');
+          const cleanSearch = params.toString();
+          window.history.replaceState(
+            {},
+            '',
+            `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}${window.location.hash}`
+          );
+          void tryOpenAndAnswerIncomingCall(callIdFromUrl, shouldAnswer, callTypeParam);
+        }
+        return;
+      }
+      if (
+        isAuthenticated &&
+        cloudAuthState.authReady &&
+        cloudAuthState.firebaseUser &&
+        pendingAutoAnswerCallIdRef.current
+      ) {
+        const pendingId =
+          pendingAutoAnswerCallIdRef.current === '__any__'
+            ? null
+            : pendingAutoAnswerCallIdRef.current;
+        void tryOpenAndAnswerIncomingCall(pendingId, true);
+      }
+    };
+
+    inspectUrlForCall();
+    const onVisOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        inspectUrlForCall();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisOrFocus);
+    window.addEventListener('focus', onVisOrFocus);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisOrFocus);
+      window.removeEventListener('focus', onVisOrFocus);
+    };
+  }, [isAuthenticated, cloudAuthState.authReady, cloudAuthState.firebaseUser, tryOpenAndAnswerIncomingCall]);
 
   // Real-time Official Pages & Followed-Page Post Notifications (works for BOTH Phone Auth and Email-Verified users)
   useEffect(() => {
@@ -4308,7 +4468,13 @@ useEffect(() => {
   // Live messages listener for the currently opened cloud private thread + read receipt sync
   useEffect(() => {
     const fbUser = cloudAuthState.firebaseUser;
-    if (!cloudAuthState.authReady || !fbUser || !openCloudThreadId || !currentUser.id) {
+    if (
+      !cloudAuthState.authReady ||
+      !fbUser ||
+      fbUser.isAnonymous ||
+      !openCloudThreadId ||
+      !currentUser.id
+    ) {
       return;
     }
     const myFbUid = fbUser.uid;
@@ -4348,8 +4514,24 @@ useEffect(() => {
         shouldNotifyNewIncoming = isNewSinceLoad && prevNotifiedId !== latestIncoming.id;
       }
 
-      setPrivateChats((prev) =>
-        prev.map((c) => {
+      setPrivateChats((prev) => {
+        const exists = prev.some((c) => c.id === openCloudThreadId);
+        if (!exists) {
+          const peerUid = extractPeerUidFromChatId(openCloudThreadId, myFbUid) || myLocalId;
+          const visible = translated;
+          const lastMsg = visible[visible.length - 1];
+          const created: PrivateChatThread = {
+            id: openCloudThreadId,
+            participantIds: [myLocalId, peerUid],
+            messages: visible,
+            unreadCount: isActivelyViewing ? 0 : shouldNotifyNewIncoming ? 1 : 0,
+            lastMessageText: lastMsg?.text || '',
+            lastMessageAt: lastMsg?.timestamp || '',
+            updatedAtMs: lastMsg?.createdAtMs || Date.now(),
+          };
+          return sortPrivateThreadsNewestFirst([created, ...prev]);
+        }
+        return prev.map((c) => {
           if (c.id !== openCloudThreadId) return c;
           const clearedAt = Math.max(
             c.clearedAtByUserId?.[myLocalId] || 0,
@@ -4369,8 +4551,8 @@ useEffect(() => {
             ? (c.unreadCount || 0) + 1
             : c.unreadCount;
           return { ...c, messages: mergedMessages, unreadCount: nextUnread };
-        })
-      );
+        });
+      });
       latestCloudThreadMsgsRef.current = { threadId: openCloudThreadId, msgs };
 
       if (

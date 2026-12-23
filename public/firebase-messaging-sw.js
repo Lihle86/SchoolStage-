@@ -53,7 +53,7 @@ function resolveNotificationTargetUrl(data, fcmLink) {
     return '/find-friends';
   }
   if (kind === 'call' && data.callId) {
-    return `/?call=${encodeURIComponent(data.callId)}&callType=${encodeURIComponent(
+    return `/?incomingCallId=${encodeURIComponent(data.callId)}&autoAnswer=1&callType=${encodeURIComponent(
       data.callType === 'video' ? 'video' : 'audio'
     )}${chatId ? `&chat=${encodeURIComponent(chatId)}` : ''}`;
   }
@@ -261,7 +261,16 @@ self.addEventListener('notificationclick', (event) => {
   const action = event.action || 'open';
   const data = (event.notification && event.notification.data) || {};
   const chatId = data.chatId || data.threadId || '';
-  const targetUrl = resolveNotificationTargetUrl(data);
+  const callId = data.callId || '';
+  const isCall = normalizePushKind(data) === 'call' || Boolean(callId);
+  const shouldAutoAnswer = isCall && action !== 'decline';
+  const baseTargetUrl = resolveNotificationTargetUrl(data);
+  const answerUrl = callId
+    ? `/?incomingCallId=${encodeURIComponent(callId)}&autoAnswer=1&callType=${encodeURIComponent(
+        data.callType === 'video' ? 'video' : 'audio'
+      )}${chatId ? `&chat=${encodeURIComponent(chatId)}` : ''}`
+    : baseTargetUrl;
+  const targetUrl = shouldAutoAnswer ? answerUrl : baseTargetUrl;
 
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientsList) => {
@@ -292,17 +301,19 @@ self.addEventListener('notificationclick', (event) => {
         };
         const legacyPayload = {
           type: 'SCHOOLSTAGE_NOTIFICATION_CLICK',
-          action,
+          action: shouldAutoAnswer ? 'answer' : action,
           url: targetUrl,
           threadId: chatId,
           chatId,
           pageId: data.pageId || '',
-          callId: data.callId || '',
+          callId,
+          incomingCallId: callId,
+          autoAnswer: shouldAutoAnswer,
           callType: data.callType || 'audio',
-          kind: data.kind || '',
+          kind: isCall ? 'call' : data.kind || '',
         };
         const sendMessages = () => {
-          if (chatId) preferred.postMessage(openChatPayload);
+          if (!isCall && chatId) preferred.postMessage(openChatPayload);
           preferred.postMessage(legacyPayload);
         };
         if (action !== 'decline' && 'focus' in preferred) {
@@ -314,12 +325,6 @@ self.addEventListener('notificationclick', (event) => {
 
       if (action === 'decline') return undefined;
       if (self.clients.openWindow) {
-        if (data.kind === 'call' && action === 'answer') {
-          const callUrl = resolveNotificationTargetUrl(data);
-          return self.clients.openWindow(
-            callUrl.includes('?') ? `${callUrl}&action=answer` : `${callUrl}?action=answer`
-          );
-        }
         return self.clients.openWindow(targetUrl);
       }
       return undefined;

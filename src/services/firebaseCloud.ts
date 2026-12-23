@@ -3908,12 +3908,14 @@ export async function sendCloudPrivateMessage(
 
   const payload: Record<string, unknown> = {
     senderUid: myUid,
-    senderName: clampStr(senderProfile.name || user.displayName || 'Member', 80),
-    senderAvatarKey: sanitizeAvatarKey(senderProfile.avatarKey),
+    senderName: clampStr(senderProfile.name || user.displayName || 'Member', 80) || 'Member',
+    senderAvatarKey: sanitizeAvatarKey(senderProfile.avatarKey) || 'avatar-parent',
     kind: msg.kind,
     status: 'sent',
     readAt: null,
-    timestampLabel: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    timestampLabel:
+      clampStr(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), 40) ||
+      'Now',
     readByPeer: false,
     deletedForEveryone: false,
     deletedForUids: [],
@@ -4129,7 +4131,7 @@ export function subscribeCloudPrivateThreads(
   onThreads: (threads: PrivateChatThread[]) => void
 ): Unsubscribe {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user) return () => {};
+  if (!isFirebaseConfigured || !user || user.isAnonymous) return () => {};
   const myUid = user.uid;
   const path = 'chats';
   const q = query(
@@ -4192,6 +4194,9 @@ export function subscribeCloudPrivateThreads(
       onThreads(threads);
     },
     (error) => {
+      if (user.isAnonymous || (!user.emailVerified && isFirestorePermissionError(error))) {
+        return;
+      }
       handleFirestoreError(error, OperationType.LIST, path);
     }
   );
@@ -4256,7 +4261,7 @@ export function subscribeCloudThreadMessages(
   onMessages: (messages: ChatMessage[]) => void
 ): Unsubscribe {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user || !threadId) return () => {};
+  if (!isFirebaseConfigured || !user || user.isAnonymous || !threadId) return () => {};
   const safeChatId = normalizeToCanonicalChatId(threadId, sanitizeSafeId(user.uid));
   if (!safeChatId) return () => {};
   const path = `chats/${safeChatId}/messages`;
@@ -4270,6 +4275,9 @@ export function subscribeCloudThreadMessages(
       onMessages(msgs);
     },
     (error) => {
+      if (user.isAnonymous || (!user.emailVerified && isFirestorePermissionError(error))) {
+        return;
+      }
       handleFirestoreError(error, OperationType.LIST, path);
     }
   );
@@ -4280,7 +4288,7 @@ export async function markCloudMessagesDelivered(
   messages: ChatMessage[]
 ): Promise<void> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user || !threadId) return;
+  if (!isFirebaseConfigured || !user || user.isAnonymous || !threadId) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   const safeChatId = normalizeToCanonicalChatId(threadId, sanitizeSafeId(user.uid));
   const candidates = messages.filter(
@@ -4311,7 +4319,7 @@ export async function markCloudThreadLatestDelivered(
   clearedAtMs = 0
 ): Promise<CloudThreadSummarySync | null> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user || !threadId) return null;
+  if (!isFirebaseConfigured || !user || user.isAnonymous || !threadId) return null;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
   const safeChatId = normalizeToCanonicalChatId(threadId, sanitizeSafeId(user.uid));
   const path = `chats/${safeChatId}/messages`;
@@ -4340,6 +4348,7 @@ export async function markCloudThreadLatestDelivered(
               status: 'delivered',
               updatedAt: serverTimestamp(),
             });
+            mapped.status = 'delivered';
           } catch {
             // ignore if already delivered/read
           }
@@ -4903,6 +4912,29 @@ export async function fetchCloudCallSessionById(callId: string): Promise<CloudCa
     const snap = await getDoc(doc(db, 'calls', safeCallId));
     if (!snap.exists()) return null;
     return mapCloudCallSession(snap.id, snap.data() as Record<string, unknown>);
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchActiveIncomingCloudCall(): Promise<CloudCallSession | null> {
+  const user = auth.currentUser;
+  if (!isFirebaseConfigured || !user?.emailVerified) return null;
+  try {
+    const q = query(collection(db, 'calls'), where('calleeUid', '==', user.uid), limit(15));
+    const snap = await getDocs(q);
+    const now = Date.now();
+    const ringing: CloudCallSession[] = [];
+    for (const d of snap.docs) {
+      const data = d.data() as Record<string, unknown>;
+      if (data.status !== 'ringing') continue;
+      const session = mapCloudCallSession(d.id, data);
+      if (!session) continue;
+      if (now - session.createdAtMs > 120_000) continue;
+      ringing.push(session);
+    }
+    ringing.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+    return ringing[0] || null;
   } catch {
     return null;
   }

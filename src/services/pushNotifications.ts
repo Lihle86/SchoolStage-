@@ -38,6 +38,8 @@ export interface SchoolStageNotificationActionEvent {
   threadId?: string;
   pageId?: string;
   callId?: string;
+  incomingCallId?: string;
+  autoAnswer?: boolean;
   callType?: 'audio' | 'video';
   kind?: string;
 }
@@ -443,6 +445,13 @@ export function subscribeServiceWorkerNotificationActions(
       threadId: typeof data.threadId === 'string' ? data.threadId : undefined,
       pageId: typeof data.pageId === 'string' ? data.pageId : undefined,
       callId: typeof data.callId === 'string' ? data.callId : undefined,
+      incomingCallId:
+        typeof data.incomingCallId === 'string'
+          ? data.incomingCallId
+          : typeof data.callId === 'string'
+          ? data.callId
+          : undefined,
+      autoAnswer: Boolean(data.autoAnswer || data.action === 'answer'),
       callType: data.callType === 'video' ? 'video' : 'audio',
       kind: typeof data.kind === 'string' ? data.kind : undefined,
     });
