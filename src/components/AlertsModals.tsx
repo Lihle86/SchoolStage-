@@ -11,12 +11,14 @@ import {
   Flag,
   HeartHandshake,
   Landmark,
+  Loader2,
   Megaphone,
   ShieldCheck,
   Sparkles,
   Star,
   Trash2,
   Tv,
+  UserCheck,
   UserX,
   X,
 } from 'lucide-react';
@@ -43,6 +45,11 @@ interface AlertsDrawerProps {
   onOpenPublishHeadline?: () => void;
   onMarkAllRead: () => void;
   onOpenSchool: (schoolId: string) => void;
+  onOpenFriendRequests?: () => void;
+  onRespondFriendRequest?: (
+    requestId: string,
+    decision: 'accepted' | 'declined'
+  ) => Promise<void> | void;
 }
 
 export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
@@ -54,9 +61,34 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
   onOpenPublishHeadline,
   onMarkAllRead,
   onOpenSchool,
+  onOpenFriendRequests,
+  onRespondFriendRequest,
 }) => {
   const [drawerTab, setDrawerTab] = useState<'headlines' | 'alerts'>('headlines');
   const [categoryFilter, setCategoryFilter] = useState<'All' | HeadlineNewsCategory>('All');
+  const [respondingRequestIds, setRespondingRequestIds] = useState<
+    Record<string, 'accepted' | 'declined'>
+  >({});
+
+  const handleFriendRequestAction = async (
+    e: React.MouseEvent,
+    requestId: string,
+    decision: 'accepted' | 'declined'
+  ) => {
+    e.stopPropagation();
+    if (!onRespondFriendRequest || !requestId || respondingRequestIds[requestId]) return;
+    setRespondingRequestIds((prev) => ({ ...prev, [requestId]: decision }));
+    try {
+      await onRespondFriendRequest(requestId, decision);
+    } finally {
+      setRespondingRequestIds((prev) => {
+        if (!prev[requestId]) return prev;
+        const next = { ...prev };
+        delete next[requestId];
+        return next;
+      });
+    }
+  };
 
   useEffect(() => {
     if (isOpen && alerts.some((a) => !a.read)) {
@@ -242,10 +274,40 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
             alerts.map((al) => {
               const isRefusalAlert =
                 al.title.includes('REFUSED') || al.title.includes('DECLINED');
+              const isFriendRequestAlert =
+                al.kind === 'invite' ||
+                al.title.toLowerCase().includes('sent a friend request');
+              const respondingDecision = al.requestId
+                ? respondingRequestIds[al.requestId]
+                : undefined;
+
+              const handleCardActivate = () => {
+                if (!isFriendRequestAlert) return;
+                onClose();
+                onOpenFriendRequests?.();
+              };
+
               return (
                 <div
                   key={al.id}
-                  className={`p-3.5 rounded-2xl border space-y-1.5 ${
+                  role={isFriendRequestAlert ? 'button' : undefined}
+                  tabIndex={isFriendRequestAlert ? 0 : undefined}
+                  onClick={isFriendRequestAlert ? handleCardActivate : undefined}
+                  onKeyDown={
+                    isFriendRequestAlert
+                      ? (e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            handleCardActivate();
+                          }
+                        }
+                      : undefined
+                  }
+                  className={`relative z-10 p-3.5 rounded-2xl border space-y-2 transition-colors ${
+                    isFriendRequestAlert
+                      ? 'cursor-pointer touch-manipulation active:scale-[0.99] hover:border-[#0E1F3D]/50 hover:bg-amber-50/40'
+                      : ''
+                  } ${
                     isRefusalAlert
                       ? 'bg-rose-50/70 border-rose-300'
                       : al.read
@@ -260,29 +322,77 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
                       }`}
                     >
                       {isRefusalAlert ? (
-                        <Ban className="w-3.5 h-3.5" />
+                        <Ban className="w-3.5 h-3.5 shrink-0" />
                       ) : al.kind === 'invite' ? (
-                        <HeartHandshake className="w-3.5 h-3.5" />
+                        <HeartHandshake className="w-3.5 h-3.5 shrink-0" />
                       ) : al.kind === 'headline' ? (
-                        <Megaphone className="w-3.5 h-3.5" />
+                        <Megaphone className="w-3.5 h-3.5 shrink-0" />
                       ) : al.kind === 'frontpage' ? (
-                        <Sparkles className="w-3.5 h-3.5" />
+                        <Sparkles className="w-3.5 h-3.5 shrink-0" />
                       ) : (
-                        <ShieldCheck className="w-3.5 h-3.5" />
+                        <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
                       )}
-                      {al.title}
+                      <span>{al.title}</span>
                     </span>
-                    <span className="text-[10px] text-slate-400">{al.timestamp}</span>
+                    <span className="text-[10px] text-slate-400 shrink-0">{al.timestamp}</span>
                   </div>
                   <p className="text-sm text-[#0E1F3D] leading-snug">{al.body}</p>
+
+                  {isFriendRequestAlert && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1 relative z-20">
+                      {al.requestId && onRespondFriendRequest ? (
+                        <div className="flex items-center gap-2 flex-1 min-w-[200px]">
+                          <button
+                            type="button"
+                            disabled={Boolean(respondingDecision)}
+                            onClick={(e) =>
+                              void handleFriendRequestAction(e, al.requestId!, 'accepted')
+                            }
+                            className="flex-1 min-h-[42px] px-3.5 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] disabled:opacity-60 text-[#D4AF37] text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap touch-manipulation cursor-pointer active:scale-95 transition-transform"
+                          >
+                            {respondingDecision === 'accepted' ? (
+                              <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                            ) : (
+                              <UserCheck className="w-4 h-4 shrink-0" />
+                            )}
+                            <span>
+                              {respondingDecision === 'accepted' ? 'Accepting...' : 'Accept'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={Boolean(respondingDecision)}
+                            onClick={(e) =>
+                              void handleFriendRequestAction(e, al.requestId!, 'declined')
+                            }
+                            className="flex-1 min-h-[42px] px-3.5 rounded-xl bg-slate-100 hover:bg-slate-200 disabled:opacity-60 border border-slate-200 text-slate-700 text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap touch-manipulation cursor-pointer active:scale-95 transition-transform"
+                          >
+                            {respondingDecision === 'declined' ? (
+                              <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                            ) : (
+                              <X className="w-4 h-4 shrink-0" />
+                            )}
+                            <span>
+                              {respondingDecision === 'declined' ? 'Declining...' : 'Decline'}
+                            </span>
+                          </button>
+                        </div>
+                      ) : null}
+                      <span className="text-[11px] font-bold text-[#0E1F3D] underline underline-offset-2 whitespace-nowrap">
+                        View in Find Friends →
+                      </span>
+                    </div>
+                  )}
+
                   {al.schoolId && (
                     <button
                       type="button"
-                      onClick={() => {
+                      onClick={(e) => {
+                        e.stopPropagation();
                         onClose();
                         onOpenSchool(al.schoolId!);
                       }}
-                      className="text-xs font-bold text-[#0E1F3D] underline underline-offset-2 pt-1"
+                      className="text-xs font-bold text-[#0E1F3D] underline underline-offset-2 pt-1 relative z-20 touch-manipulation"
                     >
                       Open School Page
                     </button>

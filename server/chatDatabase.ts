@@ -938,6 +938,31 @@ export function getOrCreatePrivateThread(userA: string, userB: string): PrivateC
   return serializePrivateThreadForViewer(created, userA);
 }
 
+export function ensurePrivateThreadById(
+  threadId: string,
+  userA: string,
+  userB: string
+): StoredPrivateChatThread | null {
+  const cleanId = (threadId || '').trim();
+  const cleanA = (userA || '').trim();
+  const cleanB = (userB || '').trim();
+  if (!cleanId || !cleanA || !cleanB || cleanA === cleanB) return null;
+  const db = ensureSocialDbLoaded();
+  const existing = db.privateThreads.find((t) => t.id === cleanId);
+  if (existing) return existing;
+  const created: StoredPrivateChatThread = {
+    id: cleanId,
+    participantIds: [cleanA, cleanB],
+    messages: [],
+    unreadCount: 0,
+    unreadByUserId: { [cleanA]: 0, [cleanB]: 0 },
+    updatedAtMs: Date.now(),
+  };
+  db.privateThreads.unshift(created);
+  saveSocialDatabase(db);
+  return created;
+}
+
 export function appendPrivateMessage(
   threadId: string,
   message: ChatMessage

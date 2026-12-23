@@ -159,6 +159,7 @@ interface ChatsTabProps {
   sectionMode?: 'chats' | 'find-friends' | 'people' | 'contacts' | 'same-school';
   isVisible?: boolean;
   chatResetSignal?: number;
+  focusFriendRequestsSignal?: number;
   requestedChatId?: string | null;
   onClearRequestedChat?: () => void;
   requestedGroupId?: string | null;
@@ -644,6 +645,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   sectionMode = 'chats',
   isVisible = true,
   chatResetSignal = 0,
+  focusFriendRequestsSignal = 0,
   requestedChatId,
   onClearRequestedChat,
   requestedGroupId,
@@ -733,7 +735,11 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   const [loadingDirectUsers, setLoadingDirectUsers] = useState(false);
   const [usersPermissionError, setUsersPermissionError] = useState<string | null>(null);
   const [sendingFriendIds, setSendingFriendIds] = useState<Record<string, boolean>>({});
-  const [respondingRequestIds, setRespondingRequestIds] = useState<Record<string, boolean>>({});
+  const [respondingRequestIds, setRespondingRequestIds] = useState<
+    Record<string, 'accepted' | 'declined'>
+  >({});
+  const [highlightIncomingRequests, setHighlightIncomingRequests] = useState(false);
+  const incomingRequestsSectionRef = useRef<HTMLElement | null>(null);
   const [syncingContacts, setSyncingContacts] = useState(false);
   const [hasSyncedContacts, setHasSyncedContacts] = useState(matchedPhoneContacts.length > 0);
   const [friendsOnSchoolStage, setFriendsOnSchoolStage] = useState<MatchedSchoolStageContact[]>(
@@ -894,6 +900,24 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
       window.setTimeout(() => sameSchoolSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60);
     }
   }, [sectionMode, chatResetSignal, requestedChatId, requestedGroupId]);
+
+  useEffect(() => {
+    if (!focusFriendRequestsSignal || !isVisible) return;
+    setHighlightIncomingRequests(true);
+    const scrollTimer = window.setTimeout(() => {
+      const target =
+        incomingRequestsSectionRef.current ||
+        document.getElementById('incoming-friend-requests-section');
+      target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 80);
+    const clearTimer = window.setTimeout(() => {
+      setHighlightIncomingRequests(false);
+    }, 2600);
+    return () => {
+      window.clearTimeout(scrollTimer);
+      window.clearTimeout(clearTimer);
+    };
+  }, [focusFriendRequestsSignal, isVisible, sectionMode]);
 
   useEffect(() => {
     if (!requestedChatId) return;
@@ -2795,12 +2819,15 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     }
   };
 
-  const handleAcceptRequestTap = async (requestId: string) => {
+  const handleRespondRequestTap = async (
+    requestId: string,
+    decision: 'accepted' | 'declined'
+  ) => {
     if (!requestId || respondingRequestIds[requestId]) return;
     triggerHaptic(20);
-    setRespondingRequestIds((prev) => ({ ...prev, [requestId]: true }));
+    setRespondingRequestIds((prev) => ({ ...prev, [requestId]: decision }));
     try {
-      await onRespondContactRequest(requestId, 'accepted');
+      await onRespondContactRequest(requestId, decision);
     } finally {
       setRespondingRequestIds((prev) => {
         if (!prev[requestId]) return prev;
@@ -2809,6 +2836,10 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
         return next;
       });
     }
+  };
+
+  const handleAcceptRequestTap = async (requestId: string) => {
+    await handleRespondRequestTap(requestId, 'accepted');
   };
 
   const isExistingFriend = (userId: string) =>
@@ -6368,8 +6399,11 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                                     <button
                                       type="button"
                                       disabled={Boolean(respondingRequestIds[incoming.id])}
-                                      onClick={() => void handleAcceptRequestTap(incoming.id)}
-                                      className="min-h-[44px] px-3 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] disabled:opacity-60 text-[#0E1F3D] text-xs font-bold inline-flex items-center justify-center gap-1 whitespace-nowrap transition-transform duration-100 active:scale-95"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void handleAcceptRequestTap(incoming.id);
+                                      }}
+                                      className="relative z-20 pointer-events-auto touch-manipulation cursor-pointer min-h-[44px] px-3 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] disabled:opacity-60 text-[#0E1F3D] text-xs font-bold inline-flex items-center justify-center gap-1 whitespace-nowrap transition-transform duration-100 active:scale-95"
                                     >
                                       {respondingRequestIds[incoming.id] ? (
                                         <Loader2 className="w-4 h-4 animate-spin shrink-0" />
@@ -6599,8 +6633,11 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                                   <button
                                     type="button"
                                     disabled={Boolean(respondingRequestIds[incoming.id])}
-                                    onClick={() => void handleAcceptRequestTap(incoming.id)}
-                                    className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] disabled:opacity-60 text-[#0E1F3D] text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap transition-transform duration-100 active:scale-95"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleAcceptRequestTap(incoming.id);
+                                    }}
+                                    className="relative z-20 pointer-events-auto touch-manipulation cursor-pointer flex-1 min-h-[44px] px-3 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] disabled:opacity-60 text-[#0E1F3D] text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap transition-transform duration-100 active:scale-95"
                                   >
                                     {respondingRequestIds[incoming.id] ? (
                                       <Loader2 className="w-4 h-4 animate-spin shrink-0" />
@@ -6815,7 +6852,12 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
             pendingIncomingRequests.length > 0 ? (
               <section
                 id="incoming-friend-requests-section"
-                className="bg-white rounded-2xl border-2 border-[#D4AF37]/60 p-4 sm:p-5 shadow-sm space-y-3"
+                ref={incomingRequestsSectionRef}
+                className={`relative z-20 pointer-events-auto scroll-mt-20 bg-white rounded-2xl border-2 p-4 sm:p-5 shadow-sm space-y-3 transition-all duration-300 ${
+                  highlightIncomingRequests
+                    ? 'border-[#D4AF37] ring-4 ring-[#D4AF37]/40 bg-amber-50/30'
+                    : 'border-[#D4AF37]/60'
+                }`}
               >
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
@@ -6838,10 +6880,11 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                     const senderDisplayName =
                       req.senderName || sender?.name || 'SchoolStage Member';
                     const senderDisplaySchool = req.senderSchool || sender?.schoolName || '';
+                    const activeDecision = respondingRequestIds[req.id];
                     return (
                       <div
                         key={req.id}
-                        className="py-3 first:pt-1 last:pb-0 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                        className="relative z-10 py-3 first:pt-1 last:pb-0 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                       >
                         <div className="flex items-center gap-3 min-w-0">
                           <UserAvatar
@@ -6859,30 +6902,38 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                             </p>
                           </div>
                         </div>
-                        <div className="flex items-center gap-2 shrink-0">
+                        <div className="relative z-30 pointer-events-auto flex items-center gap-2 shrink-0">
                           <button
                             type="button"
-                            disabled={Boolean(respondingRequestIds[req.id])}
-                            onClick={() => void handleAcceptRequestTap(req.id)}
-                            className="min-h-[44px] px-4 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] disabled:opacity-60 text-[#D4AF37] text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-transform duration-100 active:scale-95"
+                            disabled={Boolean(activeDecision)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleRespondRequestTap(req.id, 'accepted');
+                            }}
+                            className="relative z-30 pointer-events-auto touch-manipulation cursor-pointer flex-1 sm:flex-none min-h-[44px] px-4 rounded-xl bg-[#0E1F3D] hover:bg-[#17305C] disabled:opacity-60 disabled:cursor-wait text-[#D4AF37] text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-transform duration-100 active:scale-95"
                           >
-                            {respondingRequestIds[req.id] ? (
+                            {activeDecision === 'accepted' ? (
                               <Loader2 className="w-4 h-4 animate-spin shrink-0" />
                             ) : (
                               <UserCheck className="w-4 h-4 shrink-0" />
                             )}
-                            <span>{respondingRequestIds[req.id] ? 'Accepting...' : 'Accept'}</span>
+                            <span>{activeDecision === 'accepted' ? 'Accepting...' : 'Accept'}</span>
                           </button>
                           <button
                             type="button"
-                            onClick={() => {
-                              triggerHaptic(20);
-                              onRespondContactRequest(req.id, 'declined');
+                            disabled={Boolean(activeDecision)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleRespondRequestTap(req.id, 'declined');
                             }}
-                            className="min-h-[44px] px-4 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-transform duration-100 active:scale-95"
+                            className="relative z-30 pointer-events-auto touch-manipulation cursor-pointer flex-1 sm:flex-none min-h-[44px] px-4 rounded-xl bg-slate-100 hover:bg-slate-200 disabled:opacity-60 disabled:cursor-wait border border-slate-200 text-slate-700 text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-transform duration-100 active:scale-95"
                           >
-                            <X className="w-4 h-4 shrink-0" />
-                            <span>Decline</span>
+                            {activeDecision === 'declined' ? (
+                              <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                            ) : (
+                              <X className="w-4 h-4 shrink-0" />
+                            )}
+                            <span>{activeDecision === 'declined' ? 'Declining...' : 'Decline'}</span>
                           </button>
                         </div>
                       </div>

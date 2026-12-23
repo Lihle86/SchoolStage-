@@ -799,6 +799,7 @@ export interface AppAlert {
   read: boolean;
   schoolId?: string;
   actorUserId?: string;
+  requestId?: string;
 }
 
 export type HeadlineNewsCategory =

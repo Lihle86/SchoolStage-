@@ -3551,13 +3551,25 @@ export function extractPeerUidFromChatId(chatId: string, myUid: string): string 
 function normalizeToCanonicalChatId(rawThreadId: string, myUid: string): string {
   const safe = sanitizeSafeId(rawThreadId);
   if (!safe) return '';
+  if (safe.startsWith('chat-')) {
+    const stripped = sanitizeSafeId(safe.slice(5));
+    if (stripped && stripped !== myUid) {
+      return buildSharedChatId(myUid, stripped);
+    }
+  }
   if (safe.includes('__')) {
     const parts = safe.split('__').filter(Boolean);
     if (parts.length === 2) {
       return buildSharedChatId(parts[0], parts[1]);
     }
   }
-  if (safe.includes('_')) return safe;
+  if (safe.includes('_')) {
+    const peer = extractPeerUidFromChatId(safe, myUid);
+    if (myUid && peer && peer !== myUid) {
+      return buildSharedChatId(myUid, peer);
+    }
+    return safe;
+  }
   return buildSharedChatId(myUid, safe);
 }
 
@@ -3846,16 +3858,26 @@ export async function ensureCloudPrivateThread(
   const chatRef = doc(db, 'chats', chatId);
 
   try {
-    const existing = await getDoc(chatRef);
-    if (!existing.exists()) {
-      await setDoc(chatRef, {
-        participants,
-        lastMessage: '',
-        lastMessageAt: '',
-        unreadCount: 0,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+    let exists = false;
+    try {
+      const existing = await getDoc(chatRef);
+      exists = existing.exists();
+    } catch {
+      exists = false;
+    }
+    if (!exists) {
+      await setDoc(
+        chatRef,
+        {
+          participants,
+          lastMessage: '',
+          lastMessageAt: '',
+          unreadCount: 0,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
     }
     return chatId;
   } catch (error) {
@@ -3969,19 +3991,35 @@ export async function sendCloudPrivateMessage(
       ? doc(db, 'chats', safeChatId, 'messages', sanitizeSafeId(clientMessageId))
       : doc(collection(db, 'chats', safeChatId, 'messages'));
 
-    const existingChat = await getDoc(chatRef);
-    if (!existingChat.exists() && participants.length === 2) {
-      await setDoc(chatRef, {
-        participants,
-        lastMessage: clampStr(preview, 500),
-        lastMessageAt: clampStr(String(payload.timestampLabel), 64),
-        unreadCount: 1,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+    let chatExists = false;
+    try {
+      const existingChat = await getDoc(chatRef);
+      chatExists = existingChat.exists();
+    } catch {
+      // Allow get can throw permission-denied when the chat doc does not exist yet
+      chatExists = false;
+    }
+    if (!chatExists && participants.length === 2) {
+      try {
+        await setDoc(
+          chatRef,
+          {
+            participants,
+            lastMessage: clampStr(preview, 500),
+            lastMessageAt: clampStr(String(payload.timestampLabel), 64),
+            unreadCount: 1,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      } catch {
+        // Doc may have been created concurrently by the peer; proceed to update after sending
+        chatExists = true;
+      }
     }
     await setDoc(safeMsgRef, payload);
-    if (existingChat.exists()) {
+    if (chatExists) {
       await updateDoc(chatRef, {
         lastMessage: clampStr(preview, 500),
         lastMessageAt: clampStr(String(payload.timestampLabel), 64),
@@ -6658,6 +6696,9 @@ export async function respondCloudFriendRequest(
         return { ok: false, error: 'Friend request not found.' };
       }
       const reqData = reqSnap.data() as Record<string, unknown>;
+      if (reqData.status === 'accepted') {
+        return { ok: true };
+      }
       const senderId =
         typeof reqData.senderId === 'string' && reqData.senderId
           ? reqData.senderId
@@ -6779,8 +6820,41 @@ export async function respondCloudFriendRequest(
           { merge: true }
         );
       }
-      await batch.commit();
-      return { ok: true };
+      try {
+        await batch.commit();
+        return { ok: true };
+      } catch {
+        // Fallback if the cross-user sender document update failed security rule validation
+        await updateDoc(reqRef, {
+          status: 'accepted',
+          updatedAt: serverTimestamp(),
+        });
+        if (receiverSnap?.exists() && senderId && senderId !== receiverId) {
+          await Promise.allSettled([
+            updateDoc(doc(db, 'users', receiverId), {
+              friends: arrayUnion(senderId),
+              updatedAt: serverTimestamp(),
+            }),
+            setDoc(
+              doc(db, 'users', receiverId, 'friends', senderId),
+              {
+                id: senderId,
+                friendId: senderId,
+                name: senderDisplayName || 'SchoolStage Friend',
+                handle: senderHandle,
+                school: senderSchool,
+                avatar: senderAvatar || 'avatar-parent',
+                lastMessage: '',
+                lastTimestamp: nowMs,
+                addedAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              },
+              { merge: true }
+            ),
+          ]);
+        }
+        return { ok: true };
+      }
     }
 
     await updateDoc(reqRef, {

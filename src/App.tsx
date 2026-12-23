@@ -477,6 +477,7 @@ export default function App() {
     return pathToTab(readLocationState().pathname) || 'chats';
   });
   const [chatResetSignal, setChatResetSignal] = useState(0);
+  const [focusFriendRequestsSignal, setFocusFriendRequestsSignal] = useState(0);
   const pwaInstall = usePWAInstall();
   const [installGuideOpen, setInstallGuideOpen] = useState(false);
   const [extrasMenuOpen, setExtrasMenuOpen] = useState(false);
@@ -6019,7 +6020,7 @@ useEffect(() => {
           if (typeof navigator !== 'undefined' && !navigator.onLine) break;
 
           if (item.scope === 'private') {
-            if (cloudConnected && isSharedCloudChatId(item.targetId)) {
+            if (isSharedCloudChatId(item.targetId)) {
               try {
                 const { pendingOffline: _po, ...cleanMsg } = item.message;
                 await sendCloudPrivateMessage(
@@ -6176,7 +6177,7 @@ useEffect(() => {
         flushingOutboxRef.current = false;
       }
     },
-    [cloudConnected, currentUser]
+    [currentUser]
   );
 
   const flushOfflineOutboxRef = useRef(flushOfflineOutbox);
@@ -6261,31 +6262,57 @@ useEffect(() => {
         ? 'Video'
         : msg.text || '';
 
-    setPrivateChats((prev) => {
-      const target = prev.find((c) => c.id === chatId);
-      if (!target) return prev;
-      const updated: PrivateChatThread = {
-        ...target,
-        unreadCount: 0,
-        lastMessageText: previewText,
-        lastMessageAt: nowTimeLabel,
-        updatedAtMs: nowMs,
-        messages: [...target.messages, optimisticMsg],
-      };
-      return sortPrivateThreadsNewestFirst([updated, ...prev.filter((c) => c.id !== chatId)]);
-    });
-
+    const myCloudUid = cloudAuthState.firebaseUser?.uid || firebaseUidRef.current || currentUser.id;
     const targetThread = privateChats.find((c) => c.id === chatId);
     const peerIdForSave =
       targetThread?.participantIds.find(
-        (id) => id !== currentUser.id && id !== firebaseUidRef.current
+        (id) => id !== currentUser.id && id !== firebaseUidRef.current && id !== myCloudUid
       ) ||
-      (isSharedCloudChatId(chatId)
-        ? extractPeerUidFromChatId(chatId, firebaseUidRef.current || currentUser.id)
-        : '');
+      (isSharedCloudChatId(chatId) ? extractPeerUidFromChatId(chatId, myCloudUid) : '') ||
+      (chatId.startsWith('chat-') ? chatId.slice(5) : '');
+    const peerDirForSave = peerIdForSave
+      ? directoryUsersRef.current.find((u) => u.id === peerIdForSave)
+      : undefined;
+    const peerSavedForSave = peerIdForSave
+      ? readSavedFriends(currentUser.id).find(
+          (sf) => sf.id === peerIdForSave || sf.friendId === peerIdForSave
+        )
+      : undefined;
+
+    setPrivateChats((prev) => {
+      const target = prev.find((c) => c.id === chatId);
+      const updated: PrivateChatThread = target
+        ? {
+            ...target,
+            unreadCount: 0,
+            lastMessageText: previewText,
+            lastMessageAt: nowTimeLabel,
+            updatedAtMs: nowMs,
+            messages: [...target.messages, optimisticMsg],
+          }
+        : {
+            id: chatId,
+            participantIds: [currentUser.id, peerIdForSave || currentUser.id],
+            unreadCount: 0,
+            lastMessageText: previewText,
+            lastMessageAt: nowTimeLabel,
+            updatedAtMs: nowMs,
+            messages: [optimisticMsg],
+          };
+      return sortPrivateThreadsNewestFirst([updated, ...prev.filter((c) => c.id !== chatId)]);
+    });
+
     if (peerIdForSave) {
       recordSavedFriend({
         id: peerIdForSave,
+        friendId: peerIdForSave,
+        name:
+          peerDirForSave?.fullName ||
+          peerDirForSave?.name ||
+          peerSavedForSave?.name ||
+          'SchoolStage Friend',
+        school: peerDirForSave?.schoolName || peerSavedForSave?.school || '',
+        avatar: peerDirForSave?.avatarKey || peerSavedForSave?.avatar || 'avatar-parent',
         lastMessage: previewText,
         lastTimestamp: nowMs,
       });
@@ -6304,57 +6331,81 @@ useEffect(() => {
       return;
     }
 
-    if (cloudConnected && isSharedCloudChatId(chatId)) {
+    const effectiveCloudChatId = isSharedCloudChatId(chatId)
+      ? chatId
+      : peerIdForSave && myCloudUid && peerIdForSave !== myCloudUid
+      ? buildSharedChatId(myCloudUid, peerIdForSave)
+      : '';
+
+    const tryCloudSend = async (targetCloudChatId: string): Promise<boolean> => {
+      const sentId = await sendCloudPrivateMessage(
+        targetCloudChatId,
+        msg,
+        currentUser,
+        clientMsgId
+      );
+      if (!sentId) return false;
+      setPrivateChats((prev) =>
+        prev.map((c) =>
+          c.id === chatId
+            ? {
+                ...c,
+                messages: c.messages.map((m) =>
+                  m.id === clientMsgId && m.status === 'sending'
+                    ? { ...m, status: 'sent', pendingOffline: false }
+                    : m
+                ),
+              }
+            : c
+        )
+      );
+      const peerFbUid = extractPeerUidFromChatId(targetCloudChatId, myCloudUid);
+      if (peerFbUid && authSessionToken) {
+        void dispatchPushAlertViaBackend({
+          authSessionToken,
+          recipientUid: peerFbUid,
+          title: currentUser.name || 'SchoolStage Message',
+          body: previewText || 'New message on SchoolStage',
+          kind: 'message',
+          threadId: targetCloudChatId,
+          tag: `msg-${targetCloudChatId}`,
+          url: `/?chat=${encodeURIComponent(targetCloudChatId)}`,
+        });
+      }
+      return true;
+    };
+
+    const queueFailedCloudSend = async (toastMsg: string) => {
+      const queuedMsg: ChatMessage = { ...optimisticMsg, status: 'sending', pendingOffline: true };
+      setPrivateChats((prev) =>
+        prev.map((c) =>
+          c.id === chatId
+            ? { ...c, messages: c.messages.map((m) => (m.id === clientMsgId ? queuedMsg : m)) }
+            : c
+        )
+      );
+      await enqueueOfflineOutboxMessage({
+        clientMsgId,
+        ownerUserId: currentUser.id,
+        scope: 'private',
+        targetId: effectiveCloudChatId || chatId,
+        message: queuedMsg,
+        queuedAtMs: nowMs,
+      });
+      showToast(toastMsg);
+    };
+
+    if (
+      isSharedCloudChatId(chatId) ||
+      (effectiveCloudChatId && Boolean(cloudAuthState.firebaseUser))
+    ) {
       try {
-        await sendCloudPrivateMessage(chatId, msg, currentUser, clientMsgId);
-        setPrivateChats((prev) =>
-          prev.map((c) =>
-            c.id === chatId
-              ? {
-                  ...c,
-                  messages: c.messages.map((m) =>
-                    m.id === clientMsgId && m.status === 'sending'
-                      ? { ...m, status: 'sent', pendingOffline: false }
-                      : m
-                  ),
-                }
-              : c
-          )
-        );
-        const peerFbUid = extractPeerUidFromChatId(
-          chatId,
-          firebaseUidRef.current || currentUser.id
-        );
-        if (peerFbUid && authSessionToken) {
-          void dispatchPushAlertViaBackend({
-            authSessionToken,
-            recipientUid: peerFbUid,
-            title: currentUser.name || 'SchoolStage Message',
-            body: previewText || 'New message on SchoolStage',
-            kind: 'message',
-            threadId: chatId,
-            tag: `msg-${chatId}`,
-            url: `/?chat=${encodeURIComponent(chatId)}`,
-          });
+        const sent = await tryCloudSend(effectiveCloudChatId || chatId);
+        if (!sent) {
+          await queueFailedCloudSend('Message queued and will retry automatically.');
         }
       } catch {
-        const queuedMsg: ChatMessage = { ...optimisticMsg, status: 'sending', pendingOffline: true };
-        setPrivateChats((prev) =>
-          prev.map((c) =>
-            c.id === chatId
-              ? { ...c, messages: c.messages.map((m) => (m.id === clientMsgId ? queuedMsg : m)) }
-              : c
-          )
-        );
-        await enqueueOfflineOutboxMessage({
-          clientMsgId,
-          ownerUserId: currentUser.id,
-          scope: 'private',
-          targetId: chatId,
-          message: queuedMsg,
-          queuedAtMs: nowMs,
-        });
-        showToast('Network interrupted — message queued and will retry automatically.');
+        await queueFailedCloudSend('Network interrupted — message queued and will retry automatically.');
       }
       return;
     }
@@ -6386,7 +6437,10 @@ useEffect(() => {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authSessionToken}`,
         },
-        body: JSON.stringify(optimisticMsg),
+        body: JSON.stringify({
+          ...optimisticMsg,
+          ...(peerIdForSave ? { peerId: peerIdForSave } : {}),
+        }),
       });
       const data = (await res.json().catch(() => ({}))) as {
         error?: string;
@@ -6411,6 +6465,21 @@ useEffect(() => {
             queuedAtMs: nowMs,
           });
           showToast('Server busy — message queued and will retry automatically.');
+          return;
+        }
+        if (
+          res.status === 404 ||
+          (data.error || '').toLowerCase().includes('chat thread not found')
+        ) {
+          if (effectiveCloudChatId) {
+            try {
+              const sent = await tryCloudSend(effectiveCloudChatId);
+              if (sent) return;
+            } catch {
+              // Fall through to queue offline rather than dropping the message
+            }
+          }
+          await queueFailedCloudSend('Message queued and will retry automatically.');
           return;
         }
         setPrivateChats((prev) =>
@@ -7438,6 +7507,30 @@ useEffect(() => {
             lastTimestamp: Date.now(),
           });
         });
+        const myCloudUid =
+          cloudAuthState.firebaseUser?.uid || firebaseUidRef.current || currentUser.id;
+        const acceptedChatId =
+          buildSharedChatId(myCloudUid, req.fromUserId) || `chat-${req.fromUserId}`;
+        setPrivateChats((prev) => {
+          const exists = prev.some(
+            (c) =>
+              c.id === acceptedChatId ||
+              (c.participantIds.includes(currentUser.id) &&
+                c.participantIds.includes(req.fromUserId))
+          );
+          if (exists) return prev;
+          const newThread: PrivateChatThread = {
+            id: acceptedChatId,
+            participantIds: [currentUser.id, req.fromUserId],
+            messages: [],
+            unreadCount: 0,
+            updatedAtMs: Date.now(),
+          };
+          return sortPrivateThreadsNewestFirst([newThread, ...prev]);
+        });
+        void ensureCloudPrivateThread(req.fromUserId, {
+          displayName: req.senderName || undefined,
+        }).catch(() => {});
         if (cloudConnected) {
           syncCloudContactEdge(req.fromUserId, 'accepted').catch(() => {});
         }
@@ -8602,6 +8695,7 @@ useEffect(() => {
       timestamp: req.createdAt || 'Just now',
       read: false,
       actorUserId: req.fromUserId,
+      requestId: req.id,
     };
   });
 
@@ -9130,6 +9224,7 @@ useEffect(() => {
             }
             isVisible={isChatsSectionTab}
             chatResetSignal={chatResetSignal}
+            focusFriendRequestsSignal={focusFriendRequestsSignal}
             requestedChatId={requestedChatId}
             onClearRequestedChat={() => setRequestedChatId(null)}
             requestedGroupId={requestedGroupId}
@@ -9620,6 +9715,15 @@ useEffect(() => {
           setRequestedPageId(schoolId || null);
           setActiveTab('pages');
           navigate(schoolId ? `/school/${encodeURIComponent(schoolId)}` : '/pages');
+        }}
+        onOpenFriendRequests={() => {
+          setAlertsOpen(false);
+          setActiveTab('find-friends');
+          navigate('/find-friends');
+          setFocusFriendRequestsSignal((n) => n + 1);
+        }}
+        onRespondFriendRequest={async (requestId, decision) => {
+          await handleRespondContactRequest(requestId, decision);
         }}
       />
 
