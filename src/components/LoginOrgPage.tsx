@@ -31,7 +31,7 @@ import {
   syncMemberProfileToCloud,
   updateCloudMemberNameFields,
 } from '../services/firebaseCloud';
-import type { EducationEntry, EducationLevel, UserProfile } from '../types';
+import type { EducationEntry, EducationLevel, SchoolAttendedEntry, UserProfile } from '../types';
 import {
   findLocalMemberAccount,
   saveLocalMemberAccount,
@@ -105,6 +105,24 @@ function isValidRealFullNameParts(
     .split(/\s+/)
     .filter(Boolean);
   return allWords.length >= 2 && allWords.every((w) => REAL_NAME_WORD_REGEX.test(w));
+}
+
+function hasUsableMemberName(val: string | undefined | null): boolean {
+  const clean = (val || '').trim();
+  return Boolean(clean && !clean.includes('@') && !isPlaceholderMemberText(clean));
+}
+
+function splitMemberFullName(fullName: string | undefined | null): {
+  firstName: string;
+  surname: string;
+} {
+  const clean = (fullName || '').trim();
+  if (!hasUsableMemberName(clean)) return { firstName: '', surname: '' };
+  const parts = clean.split(/\s+/).filter(Boolean);
+  return {
+    firstName: parts[0] || '',
+    surname: parts.length > 1 ? parts.slice(1).join(' ') : '',
+  };
 }
 
 function isIncompleteProfileName(
@@ -514,11 +532,47 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
       }
 
       const pd = res.profileData || {};
-      const loadedFirst = String(pd.firstName || pendingVerification.payload.user.firstName || '').trim();
-      const loadedSurname = String(pd.surname || pendingVerification.payload.user.surname || '').trim();
-      const loadedSchool = String(pd.schoolName || pendingVerification.payload.user.schoolName || '').trim();
+      const authDisplay = hasUsableMemberName(res.user?.displayName)
+        ? String(res.user?.displayName || '').trim()
+        : '';
+      const rawFullCandidate =
+        (hasUsableMemberName(String(pd.fullName || '')) && String(pd.fullName || '').trim()) ||
+        (hasUsableMemberName(String(pd.displayName || '')) && String(pd.displayName || '').trim()) ||
+        (hasUsableMemberName(String(pd.name || '')) && String(pd.name || '').trim()) ||
+        authDisplay ||
+        `${pendingVerification.payload.user.firstName || ''} ${pendingVerification.payload.user.surname || ''}`.trim() ||
+        pendingVerification.payload.user.fullName ||
+        pendingVerification.payload.user.name ||
+        '';
+      const splitFromFull = splitMemberFullName(rawFullCandidate);
+      const loadedFirst =
+        (hasUsableMemberName(String(pd.firstName || '')) && String(pd.firstName || '').trim()) ||
+        (hasUsableMemberName(pendingVerification.payload.user.firstName) &&
+          pendingVerification.payload.user.firstName.trim()) ||
+        splitFromFull.firstName;
+      const loadedSurname =
+        (hasUsableMemberName(String(pd.surname || pd.lastName || '')) &&
+          String(pd.surname || pd.lastName || '').trim()) ||
+        (hasUsableMemberName(pendingVerification.payload.user.surname) &&
+          pendingVerification.payload.user.surname.trim()) ||
+        splitFromFull.surname;
+      const loadedSchool =
+        String(pd.schoolName || pendingVerification.payload.user.schoolName || '').trim();
+      const loadedEducationLevel =
+        (pd.educationLevel as EducationLevel | undefined) ||
+        pendingVerification.payload.user.educationLevel;
+      const loadedGradYear =
+        typeof pd.graduationYear === 'string' && pd.graduationYear.trim()
+          ? pd.graduationYear.trim()
+          : pendingVerification.payload.user.graduationYear;
+      const loadedEducationHistory =
+        Array.isArray(pd.educationHistory) && pd.educationHistory.length > 0
+          ? (pd.educationHistory as EducationEntry[])
+          : pendingVerification.payload.user.educationHistory;
+      const loadedAvatarKey =
+        String(pd.photoUrl || pd.avatarKey || pendingVerification.payload.user.avatarKey || 'avatar-parent');
       const fullName =
-        String(pd.fullName || '').trim() ||
+        (hasUsableMemberName(rawFullCandidate) && rawFullCandidate.trim()) ||
         `${loadedFirst} ${loadedSurname}`.trim() ||
         pendingVerification.payload.user.name;
 
@@ -530,7 +584,31 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
           surname: loadedSurname,
           name: fullName,
           fullName,
+          username:
+            typeof pd.username === 'string' && pd.username.trim() && !pd.username.includes('@')
+              ? pd.username.trim()
+              : pendingVerification.payload.user.username,
           schoolName: loadedSchool || pendingVerification.payload.user.schoolName,
+          educationLevel: loadedEducationLevel,
+          graduationYear: loadedGradYear,
+          educationHistory: loadedEducationHistory,
+          schoolsAttended:
+            Array.isArray(pd.schoolsAttended) && pd.schoolsAttended.length > 0
+              ? (pd.schoolsAttended as SchoolAttendedEntry[])
+              : pendingVerification.payload.user.schoolsAttended,
+          avatarKey: loadedAvatarKey,
+          photoUrl:
+            typeof pd.photoUrl === 'string' && pd.photoUrl.trim()
+              ? pd.photoUrl.trim()
+              : pendingVerification.payload.user.photoUrl,
+          coverPhotoUrl:
+            typeof pd.coverPhotoUrl === 'string' && pd.coverPhotoUrl.trim()
+              ? pd.coverPhotoUrl.trim()
+              : pendingVerification.payload.user.coverPhotoUrl,
+          bio:
+            typeof pd.bio === 'string'
+              ? pd.bio
+              : pendingVerification.payload.user.bio,
           verified: true,
         },
       };
@@ -555,7 +633,7 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
             phone: verifiedPayload.user.phone,
             normalizedPhone: verifiedPayload.user.phone,
             phoneNumber: verifiedPayload.user.phoneNumber || verifiedPayload.user.phone,
-            phoneVerified: false,
+            phoneVerified: Boolean(verifiedPayload.user.phoneVerified),
             verified: true,
             email: verifiedPayload.user.recoveryEmail || verifiedPayload.user.email || undefined,
             authEmail: verifiedPayload.user.authEmail,
@@ -564,20 +642,23 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
             educationLevel: verifiedPayload.user.educationLevel,
             graduationYear: verifiedPayload.user.graduationYear,
             educationHistory: verifiedPayload.user.educationHistory,
-            avatarKey: 'avatar-parent',
+            avatarKey: verifiedPayload.user.avatarKey || 'avatar-parent',
+            photoUrl: verifiedPayload.user.photoUrl,
+            coverPhotoUrl: verifiedPayload.user.coverPhotoUrl,
+            bio: verifiedPayload.user.bio,
             isOnline: true,
             hideOnlineStatus: false,
             followedSchoolIds: [],
             followedPartnerIds: [],
             acceptedContactIds: [],
             blockedUserIds: [],
-            inviteCode: `SS-${(verifiedPayload.user.firstName || 'USER').toUpperCase().slice(0, 5)}`,
+            inviteCode: `SS-${(verifiedPayload.user.firstName || fullName || 'USER').toUpperCase().slice(0, 5)}`,
           },
           res.user
         ).catch(() => {});
       }
 
-      if (isIncompleteProfileName(loadedFirst, loadedSurname)) {
+      if (!hasUsableMemberName(fullName) && isIncompleteProfileName(loadedFirst, loadedSurname)) {
         setPendingVerification(null);
         setPendingProfileCompletion({
           payload: verifiedPayload,
@@ -733,15 +814,30 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
 
     const finalizeExistingAccount = async (
       payload: PublicAuthSessionPayload,
-      options?: { requireEmailCheck?: boolean; realEmail?: string; emailVerified?: boolean }
+      options?: {
+        requireEmailCheck?: boolean;
+        realEmail?: string;
+        emailVerified?: boolean;
+        isReturningSignIn?: boolean;
+        hasSavedCloudProfile?: boolean;
+      }
     ) => {
-      const f = (payload.user.firstName || '').trim();
-      const s = (payload.user.surname || '').trim();
+      const rawFull =
+        (hasUsableMemberName(payload.user.fullName) && payload.user.fullName?.trim()) ||
+        (hasUsableMemberName(payload.user.name) && payload.user.name.trim()) ||
+        `${payload.user.firstName || ''} ${payload.user.surname || ''}`.trim();
+      const splitName = splitMemberFullName(rawFull);
+      const f =
+        (hasUsableMemberName(payload.user.firstName) && payload.user.firstName.trim()) ||
+        splitName.firstName;
+      const s =
+        (hasUsableMemberName(payload.user.surname) && payload.user.surname.trim()) ||
+        splitName.surname;
       const sch = (payload.user.schoolName || '').trim();
       const fullName =
-        (payload.user.fullName || '').trim() ||
+        (hasUsableMemberName(rawFull) && rawFull) ||
         `${f} ${s}`.trim() ||
-        (payload.user.name && !payload.user.name.includes('@') ? payload.user.name.trim() : '');
+        payload.user.name;
 
       const normalizedPayload: PublicAuthSessionPayload = {
         ...payload,
@@ -770,7 +866,17 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
         return;
       }
 
-      if (isIncompleteProfileName(normalizedPayload.user.firstName, normalizedPayload.user.surname)) {
+      // Returning members signing in (not signing up) go straight to Chats — never back to Complete Your Profile
+      const hasUsableName =
+        hasUsableMemberName(normalizedPayload.user.fullName) ||
+        hasUsableMemberName(normalizedPayload.user.name) ||
+        hasUsableMemberName(normalizedPayload.user.firstName);
+      const shouldSkipProfileCompletion =
+        Boolean(options?.isReturningSignIn) ||
+        Boolean(options?.hasSavedCloudProfile) ||
+        hasUsableName;
+
+      if (!shouldSkipProfileCompletion && isIncompleteProfileName(normalizedPayload.user.firstName, normalizedPayload.user.surname)) {
         setPendingProfileCompletion({
           payload: normalizedPayload,
           password: passwordValue,
@@ -788,7 +894,7 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
 
     setSubmitting(true);
     try {
-      // 1. Authenticate against Firebase Auth + read real profile from doc(db, 'users', uid)
+      // 1. Authenticate against Firebase Auth + read real profile from users/{uid} or public_profiles/{uid}
       const cloudRes = await signInCloudWithPhoneOrEmail(rawIdentifier, passwordValue);
       if (cloudRes.ok) {
         const pd = cloudRes.profileData || {};
@@ -799,13 +905,27 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
         const safeRealEmail =
           realEmail && !realEmail.endsWith('@schoolstages.org') ? realEmail : '';
 
-        const loadedFirst = String(pd.firstName || '').trim();
-        const loadedSurname = String(pd.surname || pd.lastName || '').trim();
-        const loadedSchool = String(pd.schoolName || '').trim();
+        const authDisplayName = hasUsableMemberName(cloudRes.user.displayName)
+          ? String(cloudRes.user.displayName || '').trim()
+          : '';
+        const rawLoadedFirst = String(pd.firstName || '').trim();
+        const rawLoadedSurname = String(pd.surname || pd.lastName || '').trim();
         const loadedFullName =
-          String(pd.fullName || pd.displayName || '').trim() ||
-          `${loadedFirst} ${loadedSurname}`.trim() ||
-          String(pd.name || '').trim();
+          (hasUsableMemberName(String(pd.fullName || '')) && String(pd.fullName || '').trim()) ||
+          (hasUsableMemberName(String(pd.displayName || '')) && String(pd.displayName || '').trim()) ||
+          (hasUsableMemberName(`${rawLoadedFirst} ${rawLoadedSurname}`) &&
+            `${rawLoadedFirst} ${rawLoadedSurname}`.trim()) ||
+          (hasUsableMemberName(String(pd.name || '')) && String(pd.name || '').trim()) ||
+          authDisplayName ||
+          '';
+        const splitLoaded = splitMemberFullName(loadedFullName);
+        const loadedFirst = hasUsableMemberName(rawLoadedFirst)
+          ? rawLoadedFirst
+          : splitLoaded.firstName;
+        const loadedSurname = hasUsableMemberName(rawLoadedSurname)
+          ? rawLoadedSurname
+          : splitLoaded.surname;
+        const loadedSchool = String(pd.schoolName || '').trim();
         const resolvedPhone =
           cloudRes.normalizedPhone ||
           String(pd.normalizedPhone || pd.phoneNumber || pd.phone || '').trim();
@@ -817,8 +937,8 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
             accountKind: 'public',
             firstName: loadedFirst,
             surname: loadedSurname,
-            name: loadedFullName,
-            fullName: loadedFullName,
+            name: loadedFullName || 'SchoolStage Member',
+            fullName: loadedFullName || 'SchoolStage Member',
             username:
               typeof pd.username === 'string' && !pd.username.includes('@')
                 ? pd.username
@@ -836,6 +956,10 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
             educationHistory: Array.isArray(pd.educationHistory)
               ? (pd.educationHistory as EducationEntry[])
               : undefined,
+            schoolsAttended:
+              Array.isArray(pd.schoolsAttended) && pd.schoolsAttended.length > 0
+                ? (pd.schoolsAttended as SchoolAttendedEntry[])
+                : undefined,
             avatarKey: String(pd.photoUrl || pd.avatarKey || 'avatar-parent'),
             photoUrl: typeof pd.photoUrl === 'string' ? pd.photoUrl : undefined,
             coverPhotoUrl: typeof pd.coverPhotoUrl === 'string' ? pd.coverPhotoUrl : undefined,
@@ -849,6 +973,10 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
           requireEmailCheck: Boolean(safeRealEmail),
           realEmail: safeRealEmail,
           emailVerified: Boolean(cloudRes.user.emailVerified),
+          isReturningSignIn: true,
+          hasSavedCloudProfile: Boolean(
+            cloudRes.hasSavedProfile || hasUsableMemberName(loadedFullName)
+          ),
         });
         return;
       }

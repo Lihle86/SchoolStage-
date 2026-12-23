@@ -1438,14 +1438,14 @@ service cloud.firestore {
     match /public_profiles/{profileId} {
       allow read: if isSignedIn();
 
-      allow create: if isVerifiedSignedIn()
+      allow create: if request.auth != null
         && isValidId(profileId)
         && profileId == request.auth.uid
         && isValidPublicProfile(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if isVerifiedSignedIn()
+      allow update: if request.auth != null
         && isValidId(profileId)
         && profileId == request.auth.uid
         && isValidPublicProfile(incoming())

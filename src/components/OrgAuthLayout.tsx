@@ -1,6 +1,6 @@
 import React from 'react';
 import { Globe, LockKeyhole, QrCode, ShieldCheck, UserCheck } from 'lucide-react';
-import { CommunityStats, EducationEntry, EducationLevel } from '../types';
+import { CommunityStats, EducationEntry, EducationLevel, SchoolAttendedEntry } from '../types';
 import { CommunityCounterBadge } from './CommunityCounterBadge';
 import { CircularTalentEmblem } from './MissionPillarsShowcase';
 
@@ -52,6 +52,7 @@ export interface PublicAuthSessionPayload {
     educationLevel?: EducationLevel;
     graduationYear?: string;
     educationHistory?: EducationEntry[];
+    schoolsAttended?: SchoolAttendedEntry[];
     avatarKey?: string;
     photoUrl?: string;
     coverPhotoUrl?: string;

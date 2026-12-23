@@ -70,27 +70,29 @@ export async function autoConnectUserCloudSync(localProfile?: {
 
   const uid = firebaseUser.uid;
 
-  try {
-    const userRef = doc(db, 'users', uid);
-    const snap = await getDoc(userRef);
-    if (snap.exists()) {
-      const existingData = snap.data() as Record<string, unknown>;
-      const patch: Record<string, unknown> = {};
-      const nextName = localProfile?.name ? clampStr(localProfile.name, 80) : '';
-      const nextHandle = localProfile?.handle ? clampStr(localProfile.handle, 80) : '';
-      if (nextName && nextName !== existingData.name) {
-        patch.name = nextName;
+  if (!firebaseUser.isAnonymous) {
+    try {
+      const userRef = doc(db, 'users', uid);
+      const snap = await getDoc(userRef);
+      if (snap.exists()) {
+        const existingData = snap.data() as Record<string, unknown>;
+        const patch: Record<string, unknown> = {};
+        const nextName = localProfile?.name ? clampStr(localProfile.name, 80) : '';
+        const nextHandle = localProfile?.handle ? clampStr(localProfile.handle, 80) : '';
+        if (nextName && nextName !== existingData.name) {
+          patch.name = nextName;
+        }
+        if (nextHandle && nextHandle !== existingData.handle) {
+          patch.handle = nextHandle;
+        }
+        if (Object.keys(patch).length > 0) {
+          patch.updatedAt = serverTimestamp();
+          await updateDoc(userRef, patch);
+        }
       }
-      if (nextHandle && nextHandle !== existingData.handle) {
-        patch.handle = nextHandle;
-      }
-      if (Object.keys(patch).length > 0) {
-        patch.updatedAt = serverTimestamp();
-        await updateDoc(userRef, patch);
-      }
+    } catch {
+      // Skip profile auto-update when doc is missing or rules require verified fields
     }
-  } catch {
-    // Skip profile auto-update when doc is missing or rules require verified fields
   }
 
   try {
@@ -1056,6 +1058,268 @@ async function checkDuplicateAccountInUsers(
   return false;
 }
 
+const PENDING_PROFILE_KEY_PREFIX = 'schoolstage_pending_profile_';
+
+function stripUndefinedFields<T extends Record<string, unknown>>(obj: T): T {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value !== undefined) {
+      out[key] = value;
+    }
+  }
+  return out as T;
+}
+
+function mergeCloudProfileDocs(
+  priv: Record<string, unknown> | null,
+  pub: Record<string, unknown> | null,
+  pending: UserProfile | null,
+  fbUser: User,
+  uid: string
+): { profileData: Record<string, unknown> | null; hasSavedProfile: boolean } {
+  const hasCloudDoc = Boolean(priv || pub);
+  const pickStr = (...vals: unknown[]): string => {
+    for (const v of vals) {
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return '';
+  };
+  const pickRealName = (...vals: unknown[]): string => {
+    for (const v of vals) {
+      if (typeof v === 'string') {
+        const clean = v.trim();
+        if (clean && !isEmailLike(clean) && !isPlaceholderMemberValue(clean)) {
+          return clean;
+        }
+      }
+    }
+    return '';
+  };
+  const hasAuthDisplayName = Boolean(
+    fbUser.displayName &&
+      fbUser.displayName.trim() &&
+      !isEmailLike(fbUser.displayName) &&
+      !isPlaceholderMemberValue(fbUser.displayName)
+  );
+
+  if (!hasCloudDoc && !pending && !hasAuthDisplayName) {
+    return { profileData: null, hasSavedProfile: false };
+  }
+
+  const base: Record<string, unknown> = {
+    ...(pub || {}),
+    ...(priv || {}),
+  };
+  const combinedFromParts = [
+    pickRealName(priv?.firstName, pub?.firstName, pending?.firstName),
+    pickRealName(priv?.surname, priv?.lastName, pub?.surname, pending?.surname),
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .trim();
+  const fullName =
+    pickRealName(
+      priv?.fullName,
+      priv?.displayName,
+      priv?.name,
+      pub?.fullName,
+      pub?.name,
+      combinedFromParts,
+      pending?.fullName,
+      pending?.name,
+      fbUser.displayName
+    ) ||
+    pickStr(
+      priv?.fullName,
+      priv?.name,
+      pub?.fullName,
+      pub?.name,
+      pending?.fullName,
+      pending?.name,
+      fbUser.displayName
+    );
+  const nameParts = fullName && !isEmailLike(fullName) ? fullName.split(/\s+/).filter(Boolean) : [];
+  const firstName =
+    pickRealName(priv?.firstName, pub?.firstName, pending?.firstName) ||
+    (nameParts.length > 0 ? nameParts[0] : '');
+  const surname =
+    pickRealName(priv?.surname, priv?.lastName, pub?.surname, pending?.surname) ||
+    (nameParts.length > 1 ? nameParts.slice(1).join(' ') : '');
+
+  const rawEduHistory =
+    Array.isArray(priv?.educationHistory) && priv.educationHistory.length > 0
+      ? priv.educationHistory
+      : Array.isArray(pub?.educationHistory) && pub.educationHistory.length > 0
+      ? pub.educationHistory
+      : pending?.educationHistory || [];
+  const rawSchoolsAttended =
+    Array.isArray(priv?.schoolsAttended) && priv.schoolsAttended.length > 0
+      ? priv.schoolsAttended
+      : Array.isArray(pub?.schoolsAttended) && pub.schoolsAttended.length > 0
+      ? pub.schoolsAttended
+      : pending?.schoolsAttended || [];
+  const schoolName = pickStr(priv?.schoolName, pub?.schoolName, pending?.schoolName);
+  const educationLevel = pickStr(
+    priv?.educationLevel,
+    pub?.educationLevel,
+    pending?.educationLevel
+  );
+  const graduationYear = pickStr(
+    priv?.graduationYear,
+    pub?.graduationYear,
+    pending?.graduationYear
+  );
+  const phone = pickStr(
+    priv?.normalizedPhone,
+    priv?.phoneNumber,
+    priv?.phone,
+    pending?.normalizedPhone,
+    pending?.phoneNumber,
+    pending?.phone
+  );
+  const email = pickStr(priv?.recoveryEmail, priv?.email, pending?.recoveryEmail, pending?.email);
+  const username = pickStr(priv?.username, pub?.username, pending?.username);
+  const avatarKey = pickStr(priv?.photoUrl, pub?.photoUrl, priv?.avatarKey, pub?.avatarKey, pending?.avatarKey) || 'avatar-parent';
+  const photoUrl = pickStr(priv?.photoUrl, pub?.photoUrl, pending?.photoUrl);
+  const coverPhotoUrl = pickStr(priv?.coverPhotoUrl, pub?.coverPhotoUrl, pending?.coverPhotoUrl);
+  const bio =
+    typeof priv?.bio === 'string'
+      ? priv.bio
+      : typeof pub?.bio === 'string'
+      ? pub.bio
+      : typeof pending?.bio === 'string'
+      ? pending.bio
+      : '';
+
+  const merged: Record<string, unknown> = {
+    ...base,
+    uid,
+    firstName,
+    surname,
+    name: fullName || pickStr(base.name),
+    fullName: fullName || pickStr(base.fullName, base.name),
+    displayName: fullName || pickStr(base.displayName, base.name),
+    schoolName,
+    ...(educationLevel ? { educationLevel } : {}),
+    ...(graduationYear ? { graduationYear } : {}),
+    educationHistory: rawEduHistory,
+    schoolsAttended: rawSchoolsAttended,
+    phone,
+    normalizedPhone: phone,
+    phoneNumber: phone,
+    email,
+    ...(username ? { username } : {}),
+    avatarKey,
+    ...(photoUrl ? { photoUrl } : {}),
+    ...(coverPhotoUrl ? { coverPhotoUrl } : {}),
+    ...(bio ? { bio } : {}),
+    verified: Boolean(fbUser.emailVerified || priv?.verified === true),
+  };
+
+  const hasSavedProfile = Boolean(hasCloudDoc || hasAuthDisplayName);
+  return { profileData: merged, hasSavedProfile };
+}
+
+function savePendingCloudProfile(uid: string, profile: Partial<UserProfile>): void {
+  if (typeof window === 'undefined' || !uid) return;
+  try {
+    const clean = stripUndefinedFields(profile as Record<string, unknown>);
+    window.localStorage.setItem(
+      `${PENDING_PROFILE_KEY_PREFIX}${sanitizeSafeId(uid)}`,
+      JSON.stringify(clean)
+    );
+  } catch {
+    // Ignore storage quota or private-mode restrictions
+  }
+}
+
+function readPendingCloudProfile(uid: string): UserProfile | null {
+  if (typeof window === 'undefined' || !uid) return null;
+  try {
+    const raw = window.localStorage.getItem(
+      `${PENDING_PROFILE_KEY_PREFIX}${sanitizeSafeId(uid)}`
+    );
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<UserProfile>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const firstName = typeof parsed.firstName === 'string' ? parsed.firstName.trim() : '';
+    const surname = typeof parsed.surname === 'string' ? parsed.surname.trim() : '';
+    const fullName =
+      typeof parsed.fullName === 'string' && parsed.fullName.trim()
+        ? parsed.fullName.trim()
+        : typeof parsed.name === 'string' && parsed.name.trim()
+        ? parsed.name.trim()
+        : `${firstName} ${surname}`.trim() || 'SchoolStage Member';
+    return {
+      id: typeof parsed.id === 'string' && parsed.id.trim() ? parsed.id.trim() : uid,
+      name: fullName,
+      fullName,
+      displayName: fullName,
+      firstName,
+      surname,
+      username: typeof parsed.username === 'string' ? parsed.username.trim() : undefined,
+      accountKind: parsed.accountKind === 'org' ? 'org' : 'public',
+      role: parsed.role === 'Verified Learner' ? 'Verified Learner' : 'Public / Parent / Elder',
+      phone: typeof parsed.phone === 'string' ? parsed.phone.trim() : '',
+      normalizedPhone:
+        typeof parsed.normalizedPhone === 'string' ? parsed.normalizedPhone.trim() : undefined,
+      phoneNumber: typeof parsed.phoneNumber === 'string' ? parsed.phoneNumber.trim() : undefined,
+      phoneVerified: Boolean(parsed.phoneVerified),
+      verified: Boolean(parsed.verified),
+      email: typeof parsed.email === 'string' ? parsed.email.trim() : undefined,
+      authEmail: typeof parsed.authEmail === 'string' ? parsed.authEmail.trim() : undefined,
+      recoveryEmail:
+        typeof parsed.recoveryEmail === 'string' ? parsed.recoveryEmail.trim() : undefined,
+      verifiedOrgEmail:
+        typeof parsed.verifiedOrgEmail === 'string' ? parsed.verifiedOrgEmail.trim() : undefined,
+      organizationCode:
+        typeof parsed.organizationCode === 'string' ? parsed.organizationCode.trim() : undefined,
+      organizationName:
+        typeof parsed.organizationName === 'string' ? parsed.organizationName.trim() : undefined,
+      organizationType: parsed.organizationType,
+      schoolName: typeof parsed.schoolName === 'string' ? parsed.schoolName.trim() : '',
+      educationLevel: normalizeEduLevel(parsed.educationLevel) || undefined,
+      graduationYear:
+        typeof parsed.graduationYear === 'string' ? parsed.graduationYear.trim() : undefined,
+      educationHistory: sanitizeEducationHistory(parsed.educationHistory),
+      schoolsAttended: sanitizeSchoolsAttended(
+        sanitizeEducationHistory(parsed.educationHistory),
+        parsed.schoolsAttended,
+        typeof parsed.schoolName === 'string' ? parsed.schoolName : '',
+        normalizeEduLevel(parsed.educationLevel) || '',
+        typeof parsed.graduationYear === 'string' ? parsed.graduationYear : ''
+      ),
+      avatarKey: sanitizeAvatarKey(parsed.avatarKey),
+      photoUrl: typeof parsed.photoUrl === 'string' ? parsed.photoUrl.trim() : undefined,
+      coverPhotoUrl:
+        typeof parsed.coverPhotoUrl === 'string' ? parsed.coverPhotoUrl.trim() : undefined,
+      bio: typeof parsed.bio === 'string' ? parsed.bio : undefined,
+      isOnline: parsed.isOnline !== false,
+      lastSeen: typeof parsed.lastSeen === 'string' ? parsed.lastSeen : 'Online',
+      hideOnlineStatus: Boolean(parsed.hideOnlineStatus),
+      followedSchoolIds: Array.isArray(parsed.followedSchoolIds) ? parsed.followedSchoolIds : [],
+      followedPartnerIds: Array.isArray(parsed.followedPartnerIds) ? parsed.followedPartnerIds : [],
+      acceptedContactIds: Array.isArray(parsed.acceptedContactIds) ? parsed.acceptedContactIds : [],
+      blockedUserIds: Array.isArray(parsed.blockedUserIds) ? parsed.blockedUserIds : [],
+      inviteCode:
+        typeof parsed.inviteCode === 'string' && parsed.inviteCode.trim()
+          ? parsed.inviteCode.trim()
+          : `SS-${(firstName || 'USER').toUpperCase().slice(0, 5)}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function clearPendingCloudProfile(uid: string): void {
+  if (typeof window === 'undefined' || !uid) return;
+  try {
+    window.localStorage.removeItem(`${PENDING_PROFILE_KEY_PREFIX}${sanitizeSafeId(uid)}`);
+  } catch {
+    // Ignore storage removal errors
+  }
+}
+
 export async function registerCloudAccountWithPhoneAndPassword(input: {
   firstName: string;
   surname: string;
@@ -1209,76 +1473,70 @@ export async function registerCloudAccountWithPhoneAndPassword(input: {
       }
     }
 
-    // 4. Immediately write profile doc to doc(db, 'users', fbUser.uid) with verified: false
+    // 4. Always save pending profile locally first so nothing is lost before email verification
     const uid = sanitizeSafeId(fbUser.uid);
     const fullName = clampStr(`${trimmedFirst} ${trimmedSurname}`.trim(), 80);
     const educationHistory = sanitizeEducationHistory(input.educationHistory);
     const primaryEdu = educationHistory[0];
-    const educationLevel = normalizeEduLevel(input.educationLevel || primaryEdu?.level) || '';
-    const graduationYear = clampStr(input.graduationYear || primaryEdu?.endYear || primaryEdu?.year || '', 8);
+    const educationLevel = normalizeEduLevel(input.educationLevel || primaryEdu?.level) || undefined;
+    const graduationYear = clampStr(
+      input.graduationYear || primaryEdu?.endYear || primaryEdu?.year || '',
+      8
+    );
     const schoolsAttended = sanitizeSchoolsAttended(
       educationHistory,
       undefined,
       trimmedSchool,
-      educationLevel,
+      educationLevel || '',
       graduationYear
     );
-    try {
-      const batch = writeBatch(db);
-      const userDocRef = doc(db, 'users', uid);
-      batch.set(
-        userDocRef,
-        {
-          uid,
-          schoolStageId: uid,
-          firstName: trimmedFirst,
-          surname: trimmedSurname,
-          lastName: trimmedSurname,
-          name: fullName,
-          fullName,
-          displayName: fullName,
-          searchName: fullName.toLowerCase(),
-          searchFirstName: trimmedFirst.toLowerCase(),
-          searchSurname: trimmedSurname.toLowerCase(),
-          fullNameLowercase: fullName.toLowerCase().slice(0, 120),
-          phone: hasValidPhone ? normalizedPhone : '',
-          normalizedPhone: hasValidPhone ? normalizedPhone : '',
-          phoneNumber: hasValidPhone ? normalizedPhone : '',
-          phoneVerified: false,
-          verified: false,
-          email: clampStr(realRecoveryEmail || authEmail, 120),
-          authEmail: clampStr(authEmail, 160),
-          recoveryEmail: clampStr(realRecoveryEmail, 160),
-          schoolName: trimmedSchool,
-          educationLevel,
-          graduationYear,
-          educationHistory,
-          schoolsAttended,
-          avatarKey: 'avatar-parent',
-          ...(input.username && input.username.trim()
-            ? { username: clampStr(input.username.trim(), 60) }
-            : {}),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
-      if (hasValidPhone) {
-        const regRef = doc(db, 'phoneRegistry', normalizedPhone);
-        batch.set(
-          regRef,
-          {
-            uid,
-            authEmail: clampStr(authEmail, 160),
-            recoveryEmail: clampStr(realRecoveryEmail, 160),
-            createdAt: serverTimestamp(),
-          },
-          { merge: true }
-        );
+    const cleanUsername =
+      input.username && input.username.trim()
+        ? clampStr(input.username.trim(), 60)
+        : clampStr(`${trimmedFirst}${trimmedSurname}`.replace(/[^a-zA-Z0-9]/g, '').toLowerCase(), 60) ||
+          uid.slice(0, 12);
+
+    const pendingProfile: UserProfile = {
+      id: uid,
+      firstName: trimmedFirst,
+      surname: trimmedSurname,
+      name: fullName,
+      fullName,
+      displayName: fullName,
+      username: cleanUsername,
+      accountKind: 'public',
+      role: 'Public / Parent / Elder',
+      phone: hasValidPhone ? normalizedPhone : '',
+      normalizedPhone: hasValidPhone ? normalizedPhone : '',
+      phoneNumber: hasValidPhone ? normalizedPhone : '',
+      phoneVerified: false,
+      verified: Boolean(fbUser.emailVerified),
+      email: clampStr(realRecoveryEmail || authEmail, 120),
+      authEmail: clampStr(authEmail, 160),
+      recoveryEmail: clampStr(realRecoveryEmail, 160),
+      schoolName: trimmedSchool,
+      educationLevel,
+      graduationYear: graduationYear || undefined,
+      educationHistory,
+      schoolsAttended,
+      avatarKey: 'avatar-parent',
+      isOnline: true,
+      lastSeen: 'Online',
+      hideOnlineStatus: false,
+      followedSchoolIds: [],
+      followedPartnerIds: [],
+      acceptedContactIds: [],
+      blockedUserIds: [],
+      inviteCode: `SS-${(trimmedFirst || 'USER').toUpperCase().slice(0, 5)}`,
+    };
+    savePendingCloudProfile(uid, pendingProfile);
+
+    // Only write to Firestore once email_verified is true (live rules require email_verified == true)
+    if (fbUser.emailVerified) {
+      const syncRes = await syncMemberProfileToCloud(pendingProfile, fbUser);
+      if (!syncRes.error && !syncRes.phoneConflict) {
+        clearPendingCloudProfile(uid);
       }
-      await batch.commit();
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `users/${uid}`);
     }
 
     const idToken = await fbUser.getIdToken(true);
@@ -1328,29 +1586,59 @@ export async function refreshCloudEmailVerificationStatus(): Promise<{
     const fbUser = auth.currentUser;
     const idToken = await fbUser.getIdToken(true);
     const uid = sanitizeSafeId(fbUser.uid);
-    let profileData: Record<string, unknown> | null = null;
-    if (fbUser.emailVerified) {
-      try {
-        await setDoc(
-          doc(db, 'users', uid),
-          {
+    let privData: Record<string, unknown> | null = null;
+    let pubData: Record<string, unknown> | null = null;
+    const pendingProfile = readPendingCloudProfile(uid);
+
+    if (fbUser.emailVerified && !fbUser.isAnonymous) {
+      const [initialPrivSnap, initialPubSnap] = await Promise.all([
+        getDoc(doc(db, 'users', uid)).catch(() => null),
+        getDoc(doc(db, 'public_profiles', uid)).catch(() => null),
+      ]);
+      privData = initialPrivSnap?.exists() ? (initialPrivSnap.data() as Record<string, unknown>) : null;
+      pubData = initialPubSnap?.exists() ? (initialPubSnap.data() as Record<string, unknown>) : null;
+
+      if (pendingProfile) {
+        const shouldSyncPending =
+          !privData ||
+          !pubData ||
+          (!String(privData.schoolName || '').trim() && Boolean(pendingProfile.schoolName)) ||
+          pendingProfile.id === uid;
+        if (shouldSyncPending) {
+          const syncRes = await syncMemberProfileToCloud(
+            { ...pendingProfile, verified: true },
+            fbUser
+          );
+          if (!syncRes.error && !syncRes.phoneConflict && !syncRes.deferred) {
+            clearPendingCloudProfile(uid);
+          }
+          const [refreshedPrivSnap, refreshedPubSnap] = await Promise.all([
+            getDoc(doc(db, 'users', uid)).catch(() => null),
+            getDoc(doc(db, 'public_profiles', uid)).catch(() => null),
+          ]);
+          if (refreshedPrivSnap?.exists()) {
+            privData = refreshedPrivSnap.data() as Record<string, unknown>;
+          }
+          if (refreshedPubSnap?.exists()) {
+            pubData = refreshedPubSnap.data() as Record<string, unknown>;
+          }
+        } else {
+          clearPendingCloudProfile(uid);
+        }
+      } else if (privData && privData.verified !== true) {
+        try {
+          await updateDoc(doc(db, 'users', uid), {
             verified: true,
             updatedAt: serverTimestamp(),
-          },
-          { merge: true }
-        );
-      } catch {
-        // ignore if doc hasn't propagated yet; caller may follow up with syncMemberProfileToCloud
+          });
+          privData = { ...privData, verified: true };
+        } catch {
+          // ignore if doc hasn't propagated yet; App sync effect will retry cleanly
+        }
       }
     }
-    try {
-      const snap = await getDoc(doc(db, 'users', uid));
-      if (snap.exists()) {
-        profileData = snap.data() as Record<string, unknown>;
-      }
-    } catch {
-      // ignore transient read error
-    }
+
+    const { profileData } = mergeCloudProfileDocs(privData, pubData, pendingProfile, fbUser, uid);
     return {
       ok: true,
       emailVerified: Boolean(fbUser.emailVerified),
@@ -1409,29 +1697,97 @@ export async function updateCloudMemberNameFields(input: {
   if (!isFirebaseConfigured || !auth.currentUser) {
     return { ok: true, fullName };
   }
-  const uid = sanitizeSafeId(auth.currentUser.uid);
   try {
-    await setDoc(
-      doc(db, 'users', uid),
-      {
-        firstName: trimmedFirst,
-        surname: trimmedSurname,
-        lastName: trimmedSurname,
-        name: fullName,
-        fullName,
-        displayName: fullName,
-        searchName: fullName.toLowerCase(),
-        searchFirstName: trimmedFirst.toLowerCase(),
-        searchSurname: trimmedSurname.toLowerCase(),
-        fullNameLowercase: fullName.toLowerCase().slice(0, 120),
-        ...(trimmedSchool ? { schoolName: trimmedSchool } : {}),
-        updatedAt: serverTimestamp(),
-      },
-      { merge: true }
-    );
+    await auth.currentUser.reload();
+  } catch {
+    // proceed with current auth state if reload fails transiently
+  }
+  const activeUser = auth.currentUser;
+  const uid = sanitizeSafeId(activeUser.uid);
+
+  // Always update local pending profile so Complete Your Profile succeeds cleanly before email verification
+  const existingPending = readPendingCloudProfile(uid);
+  const mergedPending: Partial<UserProfile> = {
+    ...(existingPending || { id: uid, role: 'Public / Parent / Elder', phone: '' }),
+    firstName: trimmedFirst,
+    surname: trimmedSurname,
+    name: fullName,
+    fullName,
+    displayName: fullName,
+    ...(trimmedSchool ? { schoolName: trimmedSchool } : {}),
+  };
+  savePendingCloudProfile(uid, mergedPending);
+
+  if (activeUser.isAnonymous || !activeUser.emailVerified) {
+    return { ok: true, fullName };
+  }
+
+  const userRef = doc(db, 'users', uid);
+  try {
+    const existingSnap = await getDoc(userRef);
+    const namePatch: Record<string, unknown> = {
+      firstName: trimmedFirst,
+      surname: trimmedSurname,
+      lastName: trimmedSurname,
+      name: fullName,
+      fullName,
+      displayName: fullName,
+      searchName: fullName.toLowerCase(),
+      searchFirstName: trimmedFirst.toLowerCase(),
+      searchSurname: trimmedSurname.toLowerCase(),
+      fullNameLowercase: fullName.toLowerCase().slice(0, 120),
+      ...(trimmedSchool ? { schoolName: trimmedSchool } : {}),
+      updatedAt: serverTimestamp(),
+    };
+    if (!existingSnap.exists()) {
+      await setDoc(
+        userRef,
+        stripUndefinedFields({
+          uid,
+          schoolStageId: uid,
+          email: clampStr(activeUser.email || '', 120),
+          schoolName: trimmedSchool,
+          phone: '',
+          normalizedPhone: '',
+          phoneNumber: '',
+          phoneVerified: false,
+          verified: true,
+          avatarKey: 'avatar-parent',
+          ...namePatch,
+          createdAt: serverTimestamp(),
+        })
+      );
+    } else {
+      await setDoc(userRef, stripUndefinedFields(namePatch), { merge: true });
+    }
+    const pubRef = doc(db, 'public_profiles', uid);
+    const pubSnap = await getDoc(pubRef).catch(() => null);
+    if (pubSnap?.exists()) {
+      await updateDoc(
+        pubRef,
+        stripUndefinedFields({
+          name: fullName,
+          fullName,
+          firstName: trimmedFirst,
+          surname: trimmedSurname,
+          nameLower: fullName.toLowerCase(),
+          searchName: fullName.toLowerCase(),
+          searchFirstName: trimmedFirst.toLowerCase(),
+          searchSurname: trimmedSurname.toLowerCase(),
+          ...(trimmedSchool
+            ? {
+                schoolName: trimmedSchool,
+                schoolLower: normalizeSchoolToken(trimmedSchool).slice(0, 120),
+              }
+            : {}),
+          updatedAt: serverTimestamp(),
+        })
+      ).catch(() => {});
+    }
+    clearPendingCloudProfile(uid);
     return { ok: true, fullName };
   } catch {
-    return { ok: false, error: 'Could not save your name to the cloud. Please try again.' };
+    return { ok: false, error: 'Could not save your profile right now. Please try again.' };
   }
 }
 
@@ -1446,6 +1802,7 @@ export async function signInCloudWithPhoneOrEmail(
       authEmail: string;
       normalizedPhone: string;
       profileData: Record<string, unknown> | null;
+      hasSavedProfile?: boolean;
     }
   | {
       ok: false;
@@ -1485,22 +1842,72 @@ export async function signInCloudWithPhoneOrEmail(
   try {
     await setPersistence(auth, browserLocalPersistence).catch(() => {});
     const cred = await signInWithEmailAndPassword(auth, authEmail, cleanPass);
-    const fbUser = cred.user;
-    const idToken = await fbUser.getIdToken(true);
-    let profileData: Record<string, unknown> | null = null;
+    let fbUser = cred.user;
     try {
-      const userSnap = await getDoc(doc(db, 'users', fbUser.uid));
-      if (userSnap.exists()) {
-        profileData = userSnap.data() as Record<string, unknown>;
-        if (!normalizedPhone) {
-          const pRaw = String(
-            profileData.normalizedPhone || profileData.phoneNumber || profileData.phone || ''
+      await fbUser.reload();
+      fbUser = auth.currentUser || cred.user;
+    } catch {
+      // continue with existing user object
+    }
+    const idToken = await fbUser.getIdToken(true);
+    const uid = sanitizeSafeId(fbUser.uid);
+    const pendingProfile = readPendingCloudProfile(uid);
+    let privData: Record<string, unknown> | null = null;
+    let pubData: Record<string, unknown> | null = null;
+
+    if (fbUser.emailVerified && !fbUser.isAnonymous) {
+      // Read both users/{uid} and public_profiles/{uid} first so existing returning profiles are never overwritten
+      const [userSnap, pubSnap] = await Promise.all([
+        getDoc(doc(db, 'users', uid)).catch(() => null),
+        getDoc(doc(db, 'public_profiles', uid)).catch(() => null),
+      ]);
+      privData = userSnap?.exists() ? (userSnap.data() as Record<string, unknown>) : null;
+      pubData = pubSnap?.exists() ? (pubSnap.data() as Record<string, unknown>) : null;
+
+      if (pendingProfile) {
+        const shouldSyncPending =
+          !privData ||
+          !pubData ||
+          (!String(privData.schoolName || '').trim() && Boolean(pendingProfile.schoolName));
+        if (shouldSyncPending) {
+          const syncRes = await syncMemberProfileToCloud(
+            { ...pendingProfile, verified: true },
+            fbUser
           );
-          normalizedPhone = normalizePhonePlus27(pRaw) || pRaw;
+          if (!syncRes.error && !syncRes.phoneConflict && !syncRes.deferred) {
+            clearPendingCloudProfile(uid);
+          }
+          const [refreshedUserSnap, refreshedPubSnap] = await Promise.all([
+            getDoc(doc(db, 'users', uid)).catch(() => null),
+            getDoc(doc(db, 'public_profiles', uid)).catch(() => null),
+          ]);
+          if (refreshedUserSnap?.exists()) {
+            privData = refreshedUserSnap.data() as Record<string, unknown>;
+          }
+          if (refreshedPubSnap?.exists()) {
+            pubData = refreshedPubSnap.data() as Record<string, unknown>;
+          }
+        } else {
+          // Existing verified cloud profile already present; discard stale local pending profile
+          clearPendingCloudProfile(uid);
         }
       }
-    } catch {
-      // ignore read failure and hydrate from session
+    }
+
+    const { profileData, hasSavedProfile } = mergeCloudProfileDocs(
+      privData,
+      pubData,
+      pendingProfile,
+      fbUser,
+      uid
+    );
+    if (!normalizedPhone && profileData) {
+      const pRaw = String(
+        profileData.normalizedPhone || profileData.phoneNumber || profileData.phone || ''
+      );
+      if (pRaw) {
+        normalizedPhone = normalizePhonePlus27(pRaw) || pRaw;
+      }
     }
     return {
       ok: true,
@@ -1509,6 +1916,7 @@ export async function signInCloudWithPhoneOrEmail(
       authEmail,
       normalizedPhone,
       profileData,
+      hasSavedProfile,
     };
   } catch (err) {
     const code =
@@ -1638,7 +2046,7 @@ export async function saveCloudSecurityPinHash(
 export async function syncMemberProfileToCloud(
   profile: UserProfile,
   firebaseUser: User
-): Promise<{ phoneConflict?: boolean }> {
+): Promise<{ phoneConflict?: boolean; deferred?: boolean; error?: string }> {
   if (!isFirebaseConfigured || !firebaseUser) return {};
 
   // Reload auth user so request.auth.token.email_verified is up to date before saving
@@ -1652,6 +2060,15 @@ export async function syncMemberProfileToCloud(
     }
   } catch {
     // Continue with existing auth state if reload fails transiently (e.g., offline)
+  }
+
+  // Never write member profiles or claim phoneRegistry under anonymous push-token sessions
+  if (activeAuthUser.isAnonymous) return {};
+
+  // Wait for email verification before writing users/{uid}, public_profiles/{uid}, or phoneRegistry
+  if (!activeAuthUser.emailVerified) {
+    savePendingCloudProfile(activeAuthUser.uid, profile);
+    return { deferred: true };
   }
 
   const uid = sanitizeSafeId(activeAuthUser.uid);
@@ -1739,23 +2156,28 @@ export async function syncMemberProfileToCloud(
       60
     ) || 'Online';
 
-  const publicPath = `public_profiles/${uid}`;
   const publicRef = doc(db, 'public_profiles', uid);
-  const privatePath = `users/${uid}`;
   const privateRef = doc(db, 'users', uid);
 
+  const canWritePublicProfile = !activeAuthUser.isAnonymous && Boolean(activeAuthUser.emailVerified);
   const canWriteVerifiedCollections = Boolean(activeAuthUser.emailVerified);
   let existingPublic = false;
-  if (canWriteVerifiedCollections) {
+  let existingPublicData: Record<string, unknown> | null = null;
+  if (canWritePublicProfile) {
     try {
       const snap = await getDoc(publicRef);
       existingPublic = snap.exists();
+      if (snap.exists()) {
+        existingPublicData = snap.data() as Record<string, unknown>;
+      }
     } catch (error) {
-      handleFirestoreError(error, OperationType.GET, publicPath);
+      console.warn('Could not read public profile before sync:', error);
+      return { error: 'Could not reach Cloud Firestore right now. Please try again.' };
     }
   }
 
   let existingPrivate = false;
+  let existingPrivateData: Record<string, unknown> | null = null;
   let previousPhone = '';
   let existingPhoneVerified = false;
   let existingPhoneNumber = '';
@@ -1763,7 +2185,8 @@ export async function syncMemberProfileToCloud(
     const snap = await getDoc(privateRef);
     existingPrivate = snap.exists();
     if (snap.exists()) {
-      const prevData = snap.data();
+      const prevData = snap.data() as Record<string, unknown>;
+      existingPrivateData = prevData;
       const prevRaw = prevData?.phoneNumber || prevData?.normalizedPhone || prevData?.phone;
       if (typeof prevRaw === 'string') {
         previousPhone = normalizePhonePlus27(prevRaw) || prevRaw.trim();
@@ -1773,14 +2196,121 @@ export async function syncMemberProfileToCloud(
         typeof prevData?.phoneNumber === 'string' ? prevData.phoneNumber.trim() : '';
     }
   } catch (error) {
-    handleFirestoreError(error, OperationType.GET, privatePath);
+    console.warn('Could not read private user profile before sync:', error);
+    return { error: 'Could not reach Cloud Firestore right now. Please try again.' };
   }
 
-  const normalizedPhone = normalizePhonePlus27(profile.phone || profile.normalizedPhone || '');
+  // Preserve existing saved cloud profile values if incoming fields are blank/placeholder
+  // (prevents new-device sign-in from overwriting saved schools or names before hydration)
+  const existingCombinedName =
+    typeof existingPrivateData?.fullName === 'string' && existingPrivateData.fullName.trim()
+      ? existingPrivateData.fullName.trim()
+      : typeof existingPrivateData?.name === 'string' && existingPrivateData.name.trim()
+      ? existingPrivateData.name.trim()
+      : typeof existingPublicData?.fullName === 'string' && existingPublicData.fullName.trim()
+      ? existingPublicData.fullName.trim()
+      : typeof existingPublicData?.name === 'string' && existingPublicData.name.trim()
+      ? existingPublicData.name.trim()
+      : '';
+  const effectiveNameMeta =
+    isPlaceholderMemberValue(name) && existingCombinedName && !isPlaceholderMemberValue(existingCombinedName)
+      ? resolveNameParts(
+          existingCombinedName,
+          typeof (existingPrivateData?.firstName ?? existingPublicData?.firstName) === 'string'
+            ? String(existingPrivateData?.firstName ?? existingPublicData?.firstName)
+            : undefined,
+          typeof (existingPrivateData?.surname ?? existingPublicData?.surname) === 'string'
+            ? String(existingPrivateData?.surname ?? existingPublicData?.surname)
+            : undefined,
+          activeAuthUser.displayName
+        )
+      : nameMeta;
+  const effectiveName = effectiveNameMeta.fullName;
+  const effectiveNameLower = effectiveNameMeta.searchName;
+  const existingEduHistory = sanitizeEducationHistory(
+    (existingPrivateData?.educationHistory || existingPublicData?.educationHistory) as
+      | EducationEntry[]
+      | undefined
+  );
+  const effectiveEducationHistory =
+    educationHistory.length > 0 ? educationHistory : existingEduHistory;
+  const effectivePrimaryEdu = effectiveEducationHistory[0];
+  const existingSchoolName = clampStr(
+    String(existingPrivateData?.schoolName || existingPublicData?.schoolName || ''),
+    120
+  );
+  const effectiveSchoolName =
+    schoolName ||
+    existingSchoolName ||
+    clampStr(effectivePrimaryEdu?.schoolName || '', 120);
+  const effectiveSchoolLower = normalizeSchoolToken(effectiveSchoolName).slice(0, 120);
+  const effectiveEducationLevel =
+    educationLevel ||
+    normalizeEduLevel(
+      String(existingPrivateData?.educationLevel || existingPublicData?.educationLevel || effectivePrimaryEdu?.level || '')
+    ) ||
+    '';
+  const effectiveGraduationYear =
+    graduationYear ||
+    clampStr(
+      String(
+        existingPrivateData?.graduationYear ||
+          existingPublicData?.graduationYear ||
+          effectivePrimaryEdu?.endYear ||
+          effectivePrimaryEdu?.year ||
+          ''
+      ),
+      8
+    );
+  const existingSchoolsAttended = sanitizeSchoolsAttended(
+    existingEduHistory,
+    (existingPrivateData?.schoolsAttended || existingPublicData?.schoolsAttended) as
+      | SchoolAttendedEntry[]
+      | undefined,
+    existingSchoolName,
+    effectiveEducationLevel,
+    effectiveGraduationYear
+  );
+  const effectiveSchoolsAttended =
+    schoolsAttended.length > 0 ? schoolsAttended : existingSchoolsAttended;
+  const effectiveInstitutionLowers = Array.from(
+    new Set([
+      ...buildInstitutionLowers(effectiveSchoolName, effectiveEducationHistory),
+      ...effectiveSchoolsAttended.map((s) => s.schoolNameLower),
+    ])
+  ).slice(0, 10);
+  const effectiveUsername =
+    clampStr(
+      profile.username ||
+        String(existingPrivateData?.username || existingPublicData?.username || '') ||
+        effectiveName.toLowerCase().replace(/[^a-z0-9_]/g, '') ||
+        uid.slice(0, 12),
+      60
+    ) || uid.slice(0, 12);
+  const effectiveVerified = Boolean(
+    profile.verified === true ||
+      existingPrivateData?.verified === true ||
+      activeAuthUser.emailVerified
+  );
+  const effectiveAvatarKey =
+    profile.avatarKey && profile.avatarKey !== 'avatar-parent'
+      ? avatarKey
+      : sanitizeAvatarKey(
+          typeof (existingPublicData?.avatarKey || existingPrivateData?.avatarKey) === 'string'
+            ? String(existingPublicData?.avatarKey || existingPrivateData?.avatarKey)
+            : avatarKey
+        );
+
+  const normalizedPhone = normalizePhonePlus27(
+    profile.phone || profile.normalizedPhone || previousPhone || ''
+  );
   const hasValidPhone = isValidStrictE164(normalizedPhone);
   const rawRecoveryVal = clampStr(
     profile.recoveryEmail ||
       (profile.email && !profile.email.endsWith('@schoolstages.org') ? profile.email : '') ||
+      (typeof existingPrivateData?.recoveryEmail === 'string'
+        ? existingPrivateData.recoveryEmail
+        : '') ||
       '',
     160
   ).toLowerCase();
@@ -1798,71 +2328,77 @@ export async function syncMemberProfileToCloud(
 
   const batch = writeBatch(db);
 
-  if (canWriteVerifiedCollections && !existingPublic) {
-    batch.set(publicRef, {
-      uid,
-      schoolStageId,
-      name,
-      fullName: nameMeta.fullName,
-      firstName: nameMeta.firstName,
-      surname: nameMeta.surname,
-      nameLower,
-      searchName: nameMeta.searchName,
-      searchFirstName: nameMeta.searchFirstName,
-      searchSurname: nameMeta.searchSurname,
-      username,
-      schoolName,
-      schoolLower,
-      institutionLowers,
-      educationLevel,
-      graduationYear,
-      educationHistory,
-      schoolsAttended,
-      avatarKey,
-      ...(sanitizedPhotoUrl ? { photoUrl: sanitizedPhotoUrl } : {}),
-      ...(sanitizedCoverPhotoUrl ? { coverPhotoUrl: sanitizedCoverPhotoUrl } : {}),
-      ...(sanitizedBio !== undefined ? { bio: sanitizedBio } : {}),
-      role: cloudRole,
-      accountKind,
-      ...(accountKind === 'org'
-        ? {
-            organizationCode: rawOrgCode,
-            organizationType: validOrgType,
-            organizationName: rawOrgName,
-            verifiedDomain: rawVerifiedDomain,
-          }
-        : {}),
-      isOnline: Boolean(profile.isOnline),
-      lastSeen,
-      hideOnlineStatus: Boolean(profile.hideOnlineStatus),
-      visibility: 'directory',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } else if (canWriteVerifiedCollections) {
-    batch.update(publicRef, {
-      name,
-      fullName: nameMeta.fullName,
-      firstName: nameMeta.firstName,
-      surname: nameMeta.surname,
-      nameLower,
-      searchName: nameMeta.searchName,
-      searchFirstName: nameMeta.searchFirstName,
-      searchSurname: nameMeta.searchSurname,
-      username,
-      schoolName,
-      schoolLower,
-      institutionLowers,
-      educationLevel,
-      graduationYear,
-      educationHistory,
-      schoolsAttended,
-      avatarKey,
-      ...(sanitizedPhotoUrl ? { photoUrl: sanitizedPhotoUrl } : {}),
-      ...(sanitizedCoverPhotoUrl ? { coverPhotoUrl: sanitizedCoverPhotoUrl } : {}),
-      ...(sanitizedBio !== undefined ? { bio: sanitizedBio } : {}),
-      updatedAt: serverTimestamp(),
-    });
+  if (canWritePublicProfile && !existingPublic) {
+    batch.set(
+      publicRef,
+      stripUndefinedFields({
+        uid,
+        schoolStageId,
+        name: effectiveName,
+        fullName: effectiveNameMeta.fullName,
+        firstName: effectiveNameMeta.firstName,
+        surname: effectiveNameMeta.surname,
+        nameLower: effectiveNameLower,
+        searchName: effectiveNameMeta.searchName,
+        searchFirstName: effectiveNameMeta.searchFirstName,
+        searchSurname: effectiveNameMeta.searchSurname,
+        username: effectiveUsername,
+        schoolName: effectiveSchoolName,
+        schoolLower: effectiveSchoolLower,
+        institutionLowers: effectiveInstitutionLowers,
+        educationLevel: effectiveEducationLevel,
+        graduationYear: effectiveGraduationYear,
+        educationHistory: effectiveEducationHistory,
+        schoolsAttended: effectiveSchoolsAttended,
+        avatarKey: effectiveAvatarKey,
+        ...(sanitizedPhotoUrl ? { photoUrl: sanitizedPhotoUrl } : {}),
+        ...(sanitizedCoverPhotoUrl ? { coverPhotoUrl: sanitizedCoverPhotoUrl } : {}),
+        ...(sanitizedBio !== undefined ? { bio: sanitizedBio } : {}),
+        role: cloudRole,
+        accountKind,
+        ...(accountKind === 'org'
+          ? {
+              organizationCode: rawOrgCode,
+              organizationType: validOrgType,
+              organizationName: rawOrgName,
+              verifiedDomain: rawVerifiedDomain,
+            }
+          : {}),
+        isOnline: Boolean(profile.isOnline),
+        lastSeen,
+        hideOnlineStatus: Boolean(profile.hideOnlineStatus),
+        visibility: 'directory',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+  } else if (canWritePublicProfile) {
+    batch.update(
+      publicRef,
+      stripUndefinedFields({
+        name: effectiveName,
+        fullName: effectiveNameMeta.fullName,
+        firstName: effectiveNameMeta.firstName,
+        surname: effectiveNameMeta.surname,
+        nameLower: effectiveNameLower,
+        searchName: effectiveNameMeta.searchName,
+        searchFirstName: effectiveNameMeta.searchFirstName,
+        searchSurname: effectiveNameMeta.searchSurname,
+        username: effectiveUsername,
+        schoolName: effectiveSchoolName,
+        schoolLower: effectiveSchoolLower,
+        institutionLowers: effectiveInstitutionLowers,
+        educationLevel: effectiveEducationLevel,
+        graduationYear: effectiveGraduationYear,
+        educationHistory: effectiveEducationHistory,
+        schoolsAttended: effectiveSchoolsAttended,
+        avatarKey: effectiveAvatarKey,
+        ...(sanitizedPhotoUrl ? { photoUrl: sanitizedPhotoUrl } : {}),
+        ...(sanitizedCoverPhotoUrl ? { coverPhotoUrl: sanitizedCoverPhotoUrl } : {}),
+        ...(sanitizedBio !== undefined ? { bio: sanitizedBio } : {}),
+        updatedAt: serverTimestamp(),
+      })
+    );
   }
 
   let phoneConflict = false;
@@ -1879,7 +2415,7 @@ export async function syncMemberProfileToCloud(
         existingRegistryOwnerUid = String(regSnap.data()?.uid || '');
       }
     } catch (error) {
-      handleFirestoreError(error, OperationType.GET, `phoneRegistry/${normalizedPhone}`);
+      console.warn('Could not check phoneRegistry during sync:', error);
     }
 
     let ownedByOtherInUsers = false;
@@ -1897,7 +2433,7 @@ export async function syncMemberProfileToCloud(
         }
       }
     } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, 'users');
+      console.warn('Could not verify phone uniqueness during sync:', error);
     }
 
     let existingRegExists = false;
@@ -1916,7 +2452,7 @@ export async function syncMemberProfileToCloud(
           existingRegOwnerUid = String(rSnap.data()?.ownerUid || '');
         }
       } catch (error) {
-        handleFirestoreError(error, OperationType.GET, `registeredPhones/${normalizedPhone}`);
+        console.warn('Could not check registeredPhones during sync:', error);
       }
 
       try {
@@ -1926,7 +2462,7 @@ export async function syncMemberProfileToCloud(
           existingLookupOwnerUid = String(lSnap.data()?.uid || '');
         }
       } catch (error) {
-        handleFirestoreError(error, OperationType.GET, `phone_lookup/${phoneHash}`);
+        console.warn('Could not check phone_lookup during sync:', error);
       }
     }
 
@@ -1956,34 +2492,34 @@ export async function syncMemberProfileToCloud(
         }
         batch.set(
           privateRef,
-          {
+          stripUndefinedFields({
             uid,
             schoolStageId,
-            name,
-            fullName: nameMeta.fullName,
-            displayName: nameMeta.fullName,
-            firstName: nameMeta.firstName,
-            surname: nameMeta.surname,
-            lastName: nameMeta.surname,
-            searchName: nameMeta.searchName,
-            searchFirstName: nameMeta.searchFirstName,
-            searchSurname: nameMeta.searchSurname,
-            fullNameLowercase: nameMeta.searchName.slice(0, 120),
+            name: effectiveName,
+            fullName: effectiveNameMeta.fullName,
+            displayName: effectiveNameMeta.fullName,
+            firstName: effectiveNameMeta.firstName,
+            surname: effectiveNameMeta.surname,
+            lastName: effectiveNameMeta.surname,
+            searchName: effectiveNameMeta.searchName,
+            searchFirstName: effectiveNameMeta.searchFirstName,
+            searchSurname: effectiveNameMeta.searchSurname,
+            fullNameLowercase: effectiveNameMeta.searchName.slice(0, 120),
             phone: normalizedPhone,
             normalizedPhone,
             phoneNumber: normalizedPhone,
             phoneVerified: isPhoneVerifiedForDoc,
-            ...(typeof profile.verified === 'boolean' ? { verified: profile.verified } : {}),
+            verified: effectiveVerified,
             email: emailVal,
             authEmail: authEmailVal,
             recoveryEmail: rawRecoveryVal,
-            schoolName,
-            educationLevel,
-            graduationYear,
-            educationHistory,
-            schoolsAttended,
-            avatarKey,
-            username,
+            schoolName: effectiveSchoolName,
+            educationLevel: effectiveEducationLevel,
+            graduationYear: effectiveGraduationYear,
+            educationHistory: effectiveEducationHistory,
+            schoolsAttended: effectiveSchoolsAttended,
+            avatarKey: effectiveAvatarKey,
+            username: effectiveUsername,
             ...(sanitizedPhotoUrl ? { photoUrl: sanitizedPhotoUrl } : {}),
             ...(sanitizedCoverPhotoUrl ? { coverPhotoUrl: sanitizedCoverPhotoUrl } : {}),
             ...(sanitizedBio !== undefined ? { bio: sanitizedBio } : {}),
@@ -1992,43 +2528,43 @@ export async function syncMemberProfileToCloud(
               : {}),
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
-          },
+          }),
           { merge: true }
         );
       } else {
         batch.set(
           privateRef,
-          {
-            name,
-            fullName: nameMeta.fullName,
-            displayName: nameMeta.fullName,
-            firstName: nameMeta.firstName,
-            surname: nameMeta.surname,
-            lastName: nameMeta.surname,
-            searchName: nameMeta.searchName,
-            searchFirstName: nameMeta.searchFirstName,
-            searchSurname: nameMeta.searchSurname,
-            fullNameLowercase: nameMeta.searchName.slice(0, 120),
+          stripUndefinedFields({
+            name: effectiveName,
+            fullName: effectiveNameMeta.fullName,
+            displayName: effectiveNameMeta.fullName,
+            firstName: effectiveNameMeta.firstName,
+            surname: effectiveNameMeta.surname,
+            lastName: effectiveNameMeta.surname,
+            searchName: effectiveNameMeta.searchName,
+            searchFirstName: effectiveNameMeta.searchFirstName,
+            searchSurname: effectiveNameMeta.searchSurname,
+            fullNameLowercase: effectiveNameMeta.searchName.slice(0, 120),
             phone: normalizedPhone,
             normalizedPhone,
             phoneNumber: normalizedPhone,
             phoneVerified: isPhoneVerifiedForDoc,
-            ...(typeof profile.verified === 'boolean' ? { verified: profile.verified } : {}),
+            verified: effectiveVerified,
             email: emailVal,
             authEmail: authEmailVal,
             recoveryEmail: rawRecoveryVal,
-            schoolName,
-            educationLevel,
-            graduationYear,
-            educationHistory,
-            schoolsAttended,
-            avatarKey,
-            username,
+            schoolName: effectiveSchoolName,
+            educationLevel: effectiveEducationLevel,
+            graduationYear: effectiveGraduationYear,
+            educationHistory: effectiveEducationHistory,
+            schoolsAttended: effectiveSchoolsAttended,
+            avatarKey: effectiveAvatarKey,
+            username: effectiveUsername,
             ...(sanitizedPhotoUrl ? { photoUrl: sanitizedPhotoUrl } : {}),
             ...(sanitizedCoverPhotoUrl ? { coverPhotoUrl: sanitizedCoverPhotoUrl } : {}),
             ...(sanitizedBio !== undefined ? { bio: sanitizedBio } : {}),
             updatedAt: serverTimestamp(),
-          },
+          }),
           { merge: true }
         );
       }
@@ -2068,47 +2604,62 @@ export async function syncMemberProfileToCloud(
       }
 
       if (!existingRegistryExists) {
-        batch.set(phoneRegistryRef, {
-          uid,
-          authEmail: authEmailVal,
-          recoveryEmail: rawRecoveryVal,
-          createdAt: serverTimestamp(),
-        });
+        batch.set(
+          phoneRegistryRef,
+          stripUndefinedFields({
+            uid,
+            authEmail: authEmailVal,
+            recoveryEmail: rawRecoveryVal,
+            createdAt: serverTimestamp(),
+          })
+        );
       } else if (existingRegistryOwnerUid === uid) {
-        batch.update(phoneRegistryRef, {
-          authEmail: authEmailVal,
-          recoveryEmail: rawRecoveryVal,
-        });
+        batch.update(
+          phoneRegistryRef,
+          stripUndefinedFields({
+            authEmail: authEmailVal,
+            recoveryEmail: rawRecoveryVal,
+          })
+        );
       }
 
       if (canWriteVerifiedCollections && regPhoneRef && lookupRef) {
         if (!existingRegExists) {
-          batch.set(regPhoneRef, {
-            ownerUid: uid,
-            schoolStageId,
-            claimed: true,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
+          batch.set(
+            regPhoneRef,
+            stripUndefinedFields({
+              ownerUid: uid,
+              schoolStageId,
+              claimed: true,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            })
+          );
         }
 
         if (!existingLookupExists) {
-          batch.set(lookupRef, {
-            uid,
-            schoolStageId,
-            name,
-            schoolName,
-            avatarKey,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
+          batch.set(
+            lookupRef,
+            stripUndefinedFields({
+              uid,
+              schoolStageId,
+              name: effectiveName,
+              schoolName: effectiveSchoolName,
+              avatarKey: effectiveAvatarKey,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            })
+          );
         } else {
-          batch.update(lookupRef, {
-            name,
-            schoolName,
-            avatarKey,
-            updatedAt: serverTimestamp(),
-          });
+          batch.update(
+            lookupRef,
+            stripUndefinedFields({
+              name: effectiveName,
+              schoolName: effectiveSchoolName,
+              avatarKey: effectiveAvatarKey,
+              updatedAt: serverTimestamp(),
+            })
+          );
         }
       }
     }
@@ -2119,32 +2670,32 @@ export async function syncMemberProfileToCloud(
     if (!existingPrivate) {
       batch.set(
         privateRef,
-        {
+        stripUndefinedFields({
           uid,
           schoolStageId,
-          name,
-          fullName: nameMeta.fullName,
-          displayName: nameMeta.fullName,
-          firstName: nameMeta.firstName,
-          surname: nameMeta.surname,
-          lastName: nameMeta.surname,
-          searchName: nameMeta.searchName,
-          searchFirstName: nameMeta.searchFirstName,
-          searchSurname: nameMeta.searchSurname,
-          fullNameLowercase: nameMeta.searchName.slice(0, 120),
+          name: effectiveName,
+          fullName: effectiveNameMeta.fullName,
+          displayName: effectiveNameMeta.fullName,
+          firstName: effectiveNameMeta.firstName,
+          surname: effectiveNameMeta.surname,
+          lastName: effectiveNameMeta.surname,
+          searchName: effectiveNameMeta.searchName,
+          searchFirstName: effectiveNameMeta.searchFirstName,
+          searchSurname: effectiveNameMeta.searchSurname,
+          fullNameLowercase: effectiveNameMeta.searchName.slice(0, 120),
           phone: '',
           normalizedPhone: '',
           phoneNumber: '',
           phoneVerified: false,
-          ...(typeof profile.verified === 'boolean' ? { verified: profile.verified } : {}),
+          verified: effectiveVerified,
           email: emailVal,
-          schoolName,
-          educationLevel,
-          graduationYear,
-          educationHistory,
-          schoolsAttended,
-          avatarKey,
-          username,
+          schoolName: effectiveSchoolName,
+          educationLevel: effectiveEducationLevel,
+          graduationYear: effectiveGraduationYear,
+          educationHistory: effectiveEducationHistory,
+          schoolsAttended: effectiveSchoolsAttended,
+          avatarKey: effectiveAvatarKey,
+          username: effectiveUsername,
           ...(sanitizedPhotoUrl ? { photoUrl: sanitizedPhotoUrl } : {}),
           ...(sanitizedCoverPhotoUrl ? { coverPhotoUrl: sanitizedCoverPhotoUrl } : {}),
           ...(sanitizedBio !== undefined ? { bio: sanitizedBio } : {}),
@@ -2165,37 +2716,37 @@ export async function syncMemberProfileToCloud(
             : {}),
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
-        },
+        }),
         { merge: true }
       );
     } else {
       batch.set(
         privateRef,
-        {
-          name,
-          fullName: nameMeta.fullName,
-          displayName: nameMeta.fullName,
-          firstName: nameMeta.firstName,
-          surname: nameMeta.surname,
-          lastName: nameMeta.surname,
-          searchName: nameMeta.searchName,
-          searchFirstName: nameMeta.searchFirstName,
-          searchSurname: nameMeta.searchSurname,
-          fullNameLowercase: nameMeta.searchName.slice(0, 120),
-          ...(typeof profile.verified === 'boolean' ? { verified: profile.verified } : {}),
+        stripUndefinedFields({
+          name: effectiveName,
+          fullName: effectiveNameMeta.fullName,
+          displayName: effectiveNameMeta.fullName,
+          firstName: effectiveNameMeta.firstName,
+          surname: effectiveNameMeta.surname,
+          lastName: effectiveNameMeta.surname,
+          searchName: effectiveNameMeta.searchName,
+          searchFirstName: effectiveNameMeta.searchFirstName,
+          searchSurname: effectiveNameMeta.searchSurname,
+          fullNameLowercase: effectiveNameMeta.searchName.slice(0, 120),
+          verified: effectiveVerified,
           email: emailVal,
-          schoolName,
-          educationLevel,
-          graduationYear,
-          educationHistory,
-          schoolsAttended,
-          avatarKey,
-          username,
+          schoolName: effectiveSchoolName,
+          educationLevel: effectiveEducationLevel,
+          graduationYear: effectiveGraduationYear,
+          educationHistory: effectiveEducationHistory,
+          schoolsAttended: effectiveSchoolsAttended,
+          avatarKey: effectiveAvatarKey,
+          username: effectiveUsername,
           ...(sanitizedPhotoUrl ? { photoUrl: sanitizedPhotoUrl } : {}),
           ...(sanitizedCoverPhotoUrl ? { coverPhotoUrl: sanitizedCoverPhotoUrl } : {}),
           ...(sanitizedBio !== undefined ? { bio: sanitizedBio } : {}),
           updatedAt: serverTimestamp(),
-        },
+        }),
         { merge: true }
       );
     }
@@ -2203,8 +2754,13 @@ export async function syncMemberProfileToCloud(
 
   try {
     await batch.commit();
+    clearPendingCloudProfile(uid);
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, publicPath);
+    console.warn('Cloud profile sync deferred:', error);
+    return {
+      phoneConflict,
+      error: 'Could not save your profile details to Cloud Firestore right now. Please try again.',
+    };
   }
 
   return { phoneConflict };
@@ -3035,12 +3591,20 @@ export async function resolveActiveFriendAccount(friend: {
     profile: mapDocToCloudPublicProfile(snapId, data),
   });
 
-  // 1. Verify recipient uid exists directly in Firestore users collection
+  // 1. Verify recipient uid exists directly in Firestore users or public_profiles collection
   if (candidateUid) {
     try {
       const userSnap = await getDoc(doc(db, 'users', candidateUid));
       if (userSnap.exists()) {
         return toResolved(userSnap.id, userSnap.data() as Record<string, unknown>);
+      }
+    } catch {
+      // Fall through to public_profiles / email / phone / display name lookup
+    }
+    try {
+      const pubSnap = await getDoc(doc(db, 'public_profiles', candidateUid));
+      if (pubSnap.exists()) {
+        return toResolved(pubSnap.id, pubSnap.data() as Record<string, unknown>);
       }
     } catch {
       // Fall through to email / phone / display name lookup

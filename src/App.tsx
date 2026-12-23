@@ -3092,13 +3092,22 @@ useEffect(() => {
   const currentEducationSignature = JSON.stringify(currentUser.educationHistory || []);
   useEffect(() => {
     const fbUser = cloudAuthState.firebaseUser;
-    if (!cloudAuthState.authReady || !fbUser || !isAuthenticated || !currentUser.id) {
+    if (
+      !cloudAuthState.authReady ||
+      !fbUser ||
+      fbUser.isAnonymous ||
+      !fbUser.emailVerified ||
+      !isAuthenticated ||
+      !currentUser.id
+    ) {
       return;
     }
     syncMemberProfileToCloud(currentUser, fbUser)
       .then((res) => {
         if (res.phoneConflict) {
           showToast(DUPLICATE_PHONE_SIGNUP_ERROR);
+        } else if (res.error) {
+          showToast(res.error);
         }
       })
       .catch(() => {
@@ -3107,6 +3116,7 @@ useEffect(() => {
   }, [
     cloudAuthState.authReady,
     cloudAuthState.firebaseUser,
+    cloudAuthState.firebaseUser?.emailVerified,
     isAuthenticated,
     currentUser.id,
     currentUser.name,
@@ -3621,7 +3631,14 @@ useEffect(() => {
               u.schoolsAttended && u.schoolsAttended.length > 0
                 ? u.schoolsAttended
                 : cloudOwn.schoolsAttended,
-            avatarKey: u.avatarKey || cloudOwn.avatarKey || 'avatar-parent',
+            avatarKey:
+              u.avatarKey && u.avatarKey !== 'avatar-parent'
+                ? u.avatarKey
+                : cloudOwn.photoUrl || cloudOwn.avatarKey || u.avatarKey || 'avatar-parent',
+            photoUrl: u.photoUrl || cloudOwn.photoUrl,
+            coverPhotoUrl: u.coverPhotoUrl || cloudOwn.coverPhotoUrl,
+            bio: u.bio || cloudOwn.bio,
+            verified: Boolean(u.verified || fbUser.emailVerified),
           };
           saveProfileSnapshot(merged);
           return merged;
@@ -4796,12 +4813,15 @@ useEffect(() => {
       educationLevel: payload.user.educationLevel,
       graduationYear: payload.user.graduationYear,
       educationHistory: payload.user.educationHistory,
-      schoolsAttended: buildSchoolsAttendedList(
-        payload.user.educationHistory,
-        payload.user.schoolName,
-        payload.user.educationLevel,
-        payload.user.graduationYear
-      ),
+      schoolsAttended:
+        payload.user.schoolsAttended && payload.user.schoolsAttended.length > 0
+          ? payload.user.schoolsAttended
+          : buildSchoolsAttendedList(
+              payload.user.educationHistory,
+              payload.user.schoolName,
+              payload.user.educationLevel,
+              payload.user.graduationYear
+            ),
       avatarKey: payload.user.photoUrl || payload.user.avatarKey || 'avatar-parent',
       photoUrl: payload.user.photoUrl,
       coverPhotoUrl: payload.user.coverPhotoUrl,
@@ -4817,7 +4837,7 @@ useEffect(() => {
       followedPartnerIds: [],
       acceptedContactIds: [],
       blockedUserIds: [],
-      inviteCode: `SS-${payload.user.firstName.toUpperCase().slice(0, 5)}`,
+      inviteCode: `SS-${(payload.user.firstName || fullName || 'USER').toUpperCase().slice(0, 5)}`,
       bio: payload.user.bio ?? 'SchoolStage Member · Chats, Calls & 24h Status.',
     };
 
@@ -4829,7 +4849,11 @@ useEffect(() => {
             ? {
                 ...u,
                 ...newProfile,
-                avatarKey: existing.avatarKey || newProfile.avatarKey,
+                avatarKey:
+                  newProfile.photoUrl ||
+                  (newProfile.avatarKey && newProfile.avatarKey !== 'avatar-parent'
+                    ? newProfile.avatarKey
+                    : existing.avatarKey || newProfile.avatarKey),
                 acceptedContactIds: existing.acceptedContactIds,
                 blockedUserIds: existing.blockedUserIds,
               }
@@ -7660,178 +7684,247 @@ useEffect(() => {
 
     if (openChat && !popiaBlocked) {
       const peerDir = directoryUsersRef.current.find((d) => d.id === user.id);
-      const displayName = user.fullName || user.displayName || user.name;
+      const savedMatch = readSavedFriends(currentUser.id).find(
+        (sf) => sf.id === user.id || sf.friendId === user.id
+      );
+      const isRealLabel = (val?: string | null) => {
+        const clean = (val || '').trim();
+        return Boolean(
+          clean &&
+            clean !== 'SchoolStage Friend' &&
+            clean !== 'SchoolStage Member' &&
+            !clean.includes('@')
+        );
+      };
+      const displayName =
+        (isRealLabel(user.fullName) && user.fullName!.trim()) ||
+        (isRealLabel(user.displayName) && user.displayName!.trim()) ||
+        (isRealLabel(user.name) && user.name.trim()) ||
+        (isRealLabel(peerDir?.fullName) && peerDir!.fullName!.trim()) ||
+        (isRealLabel(peerDir?.name) && peerDir!.name.trim()) ||
+        (isRealLabel(savedMatch?.name) && savedMatch!.name.trim()) ||
+        user.fullName ||
+        user.displayName ||
+        user.name ||
+        savedMatch?.name ||
+        'SchoolStage Friend';
+      const resolvedSchool = user.schoolName || peerDir?.schoolName || savedMatch?.school || '';
+      const resolvedAvatar =
+        (user.avatarKey && user.avatarKey !== 'avatar-parent' ? user.avatarKey : '') ||
+        (peerDir?.avatarKey && peerDir.avatarKey !== 'avatar-parent' ? peerDir.avatarKey : '') ||
+        savedMatch?.avatar ||
+        user.avatarKey ||
+        peerDir?.avatarKey ||
+        'avatar-parent';
       const lookupEmail = peerDir?.email;
       const lookupPhone = user.phone || peerDir?.phone;
 
-      // 1. Smart Firestore lookup: ID -> email -> phone -> display name
-      const resolved = await resolveActiveFriendAccount({
-        uid: user.id,
-        email: lookupEmail,
-        phone: lookupPhone,
-        displayName,
+      // 1. Immediately open the deterministic 1-on-1 chat thread so mobile taps never hang or fail
+      const myCloudUid = cloudAuthState.firebaseUser?.uid || currentUser.id;
+      const existingLocalThread = privateChats.find(
+        (c) => c.participantIds.includes(currentUser.id) && c.participantIds.includes(user.id)
+      );
+      const immediateChatId =
+        existingLocalThread?.id || buildSharedChatId(myCloudUid, user.id) || `chat-${user.id}`;
+      const immediateThread: PrivateChatThread = existingLocalThread || {
+        id: immediateChatId,
+        participantIds: [currentUser.id, user.id],
+        messages: [],
+        unreadCount: 0,
+        updatedAtMs: Date.now(),
+      };
+
+      setDirectoryUsers((prev) => {
+        const existing = prev.find((u) => u.id === user.id);
+        const hydrated = discoveryToUserProfile(
+          {
+            ...user,
+            name: displayName,
+            fullName: displayName,
+            displayName,
+            schoolName: resolvedSchool,
+            avatarKey: resolvedAvatar,
+          },
+          existing,
+          currentUser.id
+        );
+        return existing
+          ? prev.map((u) => (u.id === user.id ? hydrated : u))
+          : [hydrated, ...prev];
       });
 
-      if (resolved.matched && resolved.uid) {
-        const activePeerUid = resolved.uid;
-        const activeProfile = resolved.profile;
-        const cloudThreadId = await repairCloudChatLink({
-          oldPeerId: user.id,
-          activePeerUid,
-          activeProfile,
-          localProfile: {
-            id: currentUser.id,
-            name: currentUser.name,
-            fullName: currentUser.fullName,
-            displayName: currentUser.displayName,
-            firstName: currentUser.firstName,
-            surname: currentUser.surname,
-            email: currentUser.email,
-            schoolName: currentUser.schoolName,
-            phone: currentUser.phone,
-          },
-        });
+      setPrivateChats((prev) =>
+        prev.some((c) => c.id === immediateChatId)
+          ? prev
+          : sortPrivateThreadsNewestFirst([immediateThread, ...prev])
+      );
+      openPrivateChatIdRef.current = immediateChatId;
+      setOpenCloudThreadId(isSharedCloudChatId(immediateChatId) ? immediateChatId : null);
+      setActiveTab('chats');
+      setRequestedChatId(immediateChatId);
+      navigate('/chats', true);
 
-        if (cloudThreadId) {
+      // 2. Ensure/repair the Firestore thread & friend record in the background
+      void (async () => {
+        try {
+          const resolved = await resolveActiveFriendAccount({
+            uid: user.id,
+            email: lookupEmail,
+            phone: lookupPhone,
+            displayName,
+          });
+          const activePeerUid = resolved.matched && resolved.uid ? resolved.uid : user.id;
+          const activeProfile = resolved.matched ? resolved.profile : undefined;
+          const cloudThreadId =
+            (await repairCloudChatLink({
+              oldPeerId: user.id,
+              activePeerUid,
+              activeProfile,
+              localProfile: {
+                id: currentUser.id,
+                name: currentUser.name,
+                fullName: currentUser.fullName,
+                displayName: currentUser.displayName,
+                firstName: currentUser.firstName,
+                surname: currentUser.surname,
+                email: currentUser.email,
+                schoolName: currentUser.schoolName,
+                phone: currentUser.phone,
+              },
+            }).catch(() => null)) ||
+            (await ensureCloudPrivateThread(activePeerUid, {
+              email: undefined,
+              phone: activeProfile?.phone || lookupPhone,
+            }).catch(() => null));
+
           const resolvedName =
             activeProfile?.fullName || activeProfile?.displayName || activeProfile?.name || displayName;
-          const repairedPeerProfile = discoveryToUserProfile(
-            {
-              ...user,
-              id: activePeerUid,
-              uid: activePeerUid,
-              name: resolvedName,
-              fullName: resolvedName,
-              displayName: resolvedName,
-              schoolName: activeProfile?.schoolName || user.schoolName,
-              avatarKey: activeProfile?.photoUrl || activeProfile?.avatarKey || user.avatarKey,
-              phone: activeProfile?.phone || user.phone,
-              isCloudUser: true,
-            },
-            directoryUsersRef.current.find((d) => d.id === activePeerUid) || peerDir,
-            currentUser.id
-          );
+          const resolvedPeerAvatar =
+            activeProfile?.photoUrl || activeProfile?.avatarKey || resolvedAvatar;
 
-          setDirectoryUsers((prev) => {
-            const withoutOld =
-              activePeerUid !== user.id ? prev.filter((u) => u.id !== user.id) : prev;
-            return withoutOld.some((u) => u.id === activePeerUid)
-              ? withoutOld.map((u) => (u.id === activePeerUid ? repairedPeerProfile : u))
-              : [repairedPeerProfile, ...withoutOld];
-          });
+          if (resolved.matched && activePeerUid) {
+            const repairedPeerProfile = discoveryToUserProfile(
+              {
+                ...user,
+                id: activePeerUid,
+                uid: activePeerUid,
+                name: resolvedName,
+                fullName: resolvedName,
+                displayName: resolvedName,
+                schoolName: activeProfile?.schoolName || resolvedSchool,
+                avatarKey: resolvedPeerAvatar,
+                phone: activeProfile?.phone || user.phone,
+                isCloudUser: true,
+              },
+              directoryUsersRef.current.find((d) => d.id === activePeerUid) || peerDir,
+              currentUser.id
+            );
 
-          if (activePeerUid !== user.id) {
-            setSavedFriends((prev) => {
-              const filtered = prev.filter((f) => f.id !== user.id && f.id !== activePeerUid);
-              const existingOld = prev.find((f) => f.id === user.id || f.id === activePeerUid);
-              const nextList = [
-                {
-                  id: activePeerUid,
-                  name: resolvedName,
-                  school: activeProfile?.schoolName || existingOld?.school || '',
-                  avatar:
-                    activeProfile?.photoUrl ||
-                    activeProfile?.avatarKey ||
-                    existingOld?.avatar ||
-                    'avatar-parent',
-                  lastMessage: existingOld?.lastMessage || '',
-                  lastTimestamp: existingOld?.lastTimestamp || Date.now(),
-                },
-                ...filtered,
-              ];
-              writeSavedFriends(currentUser.id, nextList);
-              return nextList;
+            setDirectoryUsers((prev) => {
+              const withoutOld =
+                activePeerUid !== user.id ? prev.filter((u) => u.id !== user.id) : prev;
+              return withoutOld.some((u) => u.id === activePeerUid)
+                ? withoutOld.map((u) => (u.id === activePeerUid ? repairedPeerProfile : u))
+                : [repairedPeerProfile, ...withoutOld];
             });
-          }
 
-          const cloudThread: PrivateChatThread = {
-            id: cloudThreadId,
-            participantIds: [currentUser.id, activePeerUid],
-            messages: [],
-            unreadCount: 0,
-            updatedAtMs: Date.now(),
-          };
-          updateCurrentUser((u) => ({
-            ...u,
-            acceptedContactIds: Array.from(
-              new Set([
-                ...u.acceptedContactIds.filter((id) => id !== user.id || id === activePeerUid),
-                activePeerUid,
-              ])
-            ),
-          }));
-          recordSavedFriend({
-            id: activePeerUid,
-            friendId: activePeerUid,
-            name: resolvedName,
-            handle: activeProfile?.username || user.username || '',
-            school: activeProfile?.schoolName || user.schoolName || '',
-            avatar:
-              activeProfile?.photoUrl || activeProfile?.avatarKey || user.avatarKey || 'avatar-parent',
-            lastTimestamp: Date.now(),
-          });
-          syncCloudContactEdge(activePeerUid, 'accepted').catch(() => {});
-          setPrivateChats((prev) => {
-            const updated = prev.some((c) => c.id === cloudThreadId)
-              ? prev
-              : sortPrivateThreadsNewestFirst([cloudThread, ...prev]);
-            return updated;
-          });
-          setActiveTab('chats');
-          setRequestedChatId(cloudThreadId);
-          setOpenCloudThreadId(cloudThreadId);
-          navigate('/chats', true);
-          return;
-        }
-      }
+            if (activePeerUid !== user.id) {
+              setSavedFriends((prev) => {
+                const filtered = prev.filter((f) => f.id !== user.id && f.id !== activePeerUid);
+                const existingOld = prev.find((f) => f.id === user.id || f.id === activePeerUid);
+                const nextList = [
+                  {
+                    id: activePeerUid,
+                    friendId: activePeerUid,
+                    name: resolvedName,
+                    handle: activeProfile?.username || existingOld?.handle || '',
+                    school: activeProfile?.schoolName || existingOld?.school || resolvedSchool,
+                    avatar: resolvedPeerAvatar,
+                    lastMessage: existingOld?.lastMessage || '',
+                    lastTimestamp: existingOld?.lastTimestamp || Date.now(),
+                  },
+                  ...filtered,
+                ];
+                writeSavedFriends(currentUser.id, nextList);
+                return nextList;
+              });
+            }
 
-      // 2. Fallback to legacy server thread API only if an active session token exists
-      if (authSessionToken) {
-        try {
-          const res = await fetch('/api/chats/thread', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${authSessionToken}`,
-            },
-            body: JSON.stringify({ peerUserId: user.id }),
-          });
-          const data = (await res.json().catch(() => ({}))) as {
-            error?: string;
-            thread?: PrivateChatThread;
-          };
-          if (res.ok && data.thread) {
             updateCurrentUser((u) => ({
               ...u,
-              acceptedContactIds: Array.from(new Set([...u.acceptedContactIds, user.id])),
+              acceptedContactIds: Array.from(
+                new Set([
+                  ...u.acceptedContactIds.filter((id) => id !== user.id || id === activePeerUid),
+                  activePeerUid,
+                ])
+              ),
             }));
+            recordSavedFriend({
+              id: activePeerUid,
+              friendId: activePeerUid,
+              name: resolvedName,
+              handle: activeProfile?.username || user.username || '',
+              school: activeProfile?.schoolName || resolvedSchool,
+              avatar: resolvedPeerAvatar,
+              lastTimestamp: Date.now(),
+            });
+            syncCloudContactEdge(activePeerUid, 'accepted').catch(() => {});
+          }
+
+          if (cloudThreadId && cloudThreadId !== immediateChatId) {
+            const repairedThread: PrivateChatThread = {
+              id: cloudThreadId,
+              participantIds: [currentUser.id, activePeerUid],
+              messages: [],
+              unreadCount: 0,
+              updatedAtMs: Date.now(),
+            };
             setPrivateChats((prev) =>
-              prev.some((c) => c.id === data.thread!.id) ? prev : [data.thread!, ...prev]
+              prev.some((c) => c.id === cloudThreadId)
+                ? prev
+                : sortPrivateThreadsNewestFirst([repairedThread, ...prev])
             );
-            setActiveTab('chats');
-            setRequestedChatId(data.thread.id);
-            navigate('/chats', true);
+            // Switch active view only if user is still viewing the initial thread we just opened
+            if (openPrivateChatIdRef.current === immediateChatId) {
+              openPrivateChatIdRef.current = cloudThreadId;
+              setRequestedChatId(cloudThreadId);
+              setOpenCloudThreadId(cloudThreadId);
+            }
             return;
           }
-          if (res.status !== 404 && !String(data.error || '').toLowerCase().includes('not found')) {
-            showToast(data.error || 'Could not open chat.');
+
+          if (cloudThreadId && isSharedCloudChatId(cloudThreadId)) {
+            setOpenCloudThreadId(cloudThreadId);
             return;
+          }
+
+          // Fallback to legacy server thread API only if cloud thread creation didn't succeed
+          if (authSessionToken) {
+            const res = await fetch('/api/chats/thread', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${authSessionToken}`,
+              },
+              body: JSON.stringify({ peerUserId: activePeerUid }),
+            });
+            const data = (await res.json().catch(() => ({}))) as {
+              thread?: PrivateChatThread;
+            };
+            if (res.ok && data.thread) {
+              setPrivateChats((prev) =>
+                prev.some((c) => c.id === data.thread!.id) ? prev : [data.thread!, ...prev]
+              );
+              if (openPrivateChatIdRef.current === immediateChatId) {
+                openPrivateChatIdRef.current = data.thread.id;
+                setRequestedChatId(data.thread.id);
+              }
+            }
           }
         } catch {
-          showToast('Could not reach server. Please check your connection.');
-          return;
+          // Chat is already open locally; ignore transient background sync errors
         }
-      }
-
-      // 3. No active account matched by ID, email, phone, or display name
-      const staleThread = privateChats.find(
-        (c) => c.participantIds.includes(user.id) && c.participantIds.includes(currentUser.id)
-      );
-      setStaleAccountPrompt({
-        peerId: user.id,
-        chatId: staleThread?.id,
-        displayName,
-      });
+      })();
       return;
     }
 

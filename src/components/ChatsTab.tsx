@@ -96,6 +96,7 @@ import { onAuthStateChanged } from 'firebase/auth';
 import { deleteDoc, doc } from 'firebase/firestore';
 import { auth, db } from '../firebase';
 import {
+  buildSharedChatId,
   fetchAllCloudUsersDirect,
   fetchCloudSameSchoolProfiles,
   matchCloudContactsByPhone,
@@ -525,7 +526,10 @@ const SwipeableChatListRow: React.FC<SwipeableChatListRowProps> = ({
     horizontalLockedRef.current = false;
     setDragOffsetX(null);
 
-    if (!hadHorizontalSwipe) return;
+    if (!hadHorizontalSwipe) {
+      didSwipeRef.current = false;
+      return;
+    }
 
     if (startOffset === 0) {
       if (deltaX < -SWIPE_REVEAL_THRESHOLD) {
@@ -545,6 +549,7 @@ const SwipeableChatListRow: React.FC<SwipeableChatListRowProps> = ({
     touchStartXRef.current = null;
     touchStartYRef.current = null;
     horizontalLockedRef.current = false;
+    didSwipeRef.current = false;
     setDragOffsetX(null);
   };
 
@@ -608,7 +613,7 @@ const SwipeableChatListRow: React.FC<SwipeableChatListRowProps> = ({
           transform: `translate3d(${translateX}px, 0, 0)`,
           transition: dragOffsetX !== null ? 'none' : 'transform 180ms ease-out',
         }}
-        className="relative z-10 w-full bg-white px-3.5 py-3 flex items-center gap-3 text-left hover:bg-slate-50 active:bg-slate-100 cursor-pointer"
+        className="relative z-10 w-full bg-white px-3.5 py-3 flex items-center gap-3 text-left hover:bg-slate-50 active:bg-slate-100 cursor-pointer touch-manipulation pointer-events-auto"
       >
         {children}
       </div>
@@ -677,6 +682,10 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   const [subTab, setSubTab] = useState<'private' | 'groups'>('private');
   const [cloudBannerDismissed, setCloudBannerDismissed] = useState(false);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const [pendingActiveChatFallback, setPendingActiveChatFallback] = useState<{
+    chatId: string;
+    peer: UserProfile;
+  } | null>(null);
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const [activeThreadMissedBanner, setActiveThreadMissedBanner] = useState<MissedCallRecord | null>(
     null
@@ -1290,9 +1299,104 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
       )
     : visibleGroups;
 
-  const activeChat = visibleChats.find((c) => c.id === activeChatId) || null;
+  const isRealDisplayLabel = (val?: string | null) => {
+    const clean = (val || '').trim();
+    return Boolean(
+      clean &&
+        clean !== 'SchoolStage Friend' &&
+        clean !== 'SchoolStage Member' &&
+        !clean.includes('@')
+    );
+  };
+
+  const resolvePeerProfile = (peerId: string, thread?: PrivateChatThread | null): UserProfile | undefined => {
+    if (!peerId) return undefined;
+    const dirProfile = getUser(peerId);
+    const saved = savedFriends.find((sf) => sf.id === peerId || sf.friendId === peerId);
+    const msgSender = thread?.messages.find((m) => m.senderId !== currentUser.id);
+    const pendingPeer =
+      pendingActiveChatFallback && pendingActiveChatFallback.peer.id === peerId
+        ? pendingActiveChatFallback.peer
+        : undefined;
+
+    if (!dirProfile && !saved && !msgSender && !pendingPeer) return undefined;
+
+    const resolvedName =
+      (isRealDisplayLabel(dirProfile?.fullName) && dirProfile!.fullName!.trim()) ||
+      (isRealDisplayLabel(dirProfile?.name) && dirProfile!.name.trim()) ||
+      (isRealDisplayLabel(saved?.name) && saved!.name.trim()) ||
+      (isRealDisplayLabel(pendingPeer?.fullName) && pendingPeer!.fullName!.trim()) ||
+      (isRealDisplayLabel(pendingPeer?.name) && pendingPeer!.name.trim()) ||
+      (isRealDisplayLabel(msgSender?.senderName) && msgSender!.senderName!.trim()) ||
+      dirProfile?.fullName ||
+      dirProfile?.name ||
+      saved?.name ||
+      pendingPeer?.name ||
+      msgSender?.senderName ||
+      'SchoolStage Friend';
+
+    const resolvedAvatar =
+      (dirProfile?.avatarKey && dirProfile.avatarKey !== 'avatar-parent' ? dirProfile.avatarKey : '') ||
+      (pendingPeer?.avatarKey && pendingPeer.avatarKey !== 'avatar-parent' ? pendingPeer.avatarKey : '') ||
+      saved?.avatar ||
+      msgSender?.senderAvatarKey ||
+      dirProfile?.avatarKey ||
+      pendingPeer?.avatarKey ||
+      'avatar-parent';
+
+    const base: UserProfile = dirProfile ||
+      pendingPeer || {
+        id: peerId,
+        name: resolvedName,
+        fullName: resolvedName,
+        role: 'Public / Parent / Elder',
+        phone: '',
+        schoolName: saved?.school || '',
+        avatarKey: resolvedAvatar,
+        isOnline: false,
+        lastSeen: 'Friend on SchoolStage',
+        hideOnlineStatus: false,
+        followedSchoolIds: [],
+        followedPartnerIds: [],
+        acceptedContactIds: [],
+        blockedUserIds: [],
+        inviteCode: '',
+      };
+
+    return {
+      ...base,
+      id: base.id || peerId,
+      name: resolvedName,
+      fullName: resolvedName,
+      username: base.username || saved?.handle || '',
+      schoolName: base.schoolName || saved?.school || '',
+      avatarKey: resolvedAvatar,
+    };
+  };
+
+  const matchedExistingActiveChat = activeChatId
+    ? visibleChats.find((c) => c.id === activeChatId) ||
+      privateChats.find((c) => c.id === activeChatId) ||
+      null
+    : null;
+  const activeChat: PrivateChatThread | null =
+    matchedExistingActiveChat ||
+    (activeChatId && pendingActiveChatFallback?.chatId === activeChatId
+      ? {
+          id: activeChatId,
+          participantIds: [currentUser.id, pendingActiveChatFallback.peer.id],
+          messages: [],
+          unreadCount: 0,
+          updatedAtMs: Date.now(),
+        }
+      : null);
+  const activeChatPartnerId = activeChat
+    ? activeChat.participantIds.find((id) => id !== currentUser.id) ||
+      pendingActiveChatFallback?.peer.id ||
+      ''
+    : '';
   const activeChatPartner = activeChat
-    ? getUser(activeChat.participantIds.find((id) => id !== currentUser.id) || '')
+    ? resolvePeerProfile(activeChatPartnerId, activeChat)
     : undefined;
 
   const activeGroup = visibleGroups.find((g) => g.id === activeGroupId) || null;
@@ -1716,25 +1820,52 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     });
   })();
 
-  const openFriendDirectChat = (friend: UserProfile) => {
-    const displayName = friend.fullName || friend.name;
+  const openFriendDirectChat = (friend: UserProfile, explicitChatId?: string) => {
+    const resolvedFriend = resolvePeerProfile(friend.id) || friend;
+    const displayName = resolvedFriend.fullName || resolvedFriend.name || 'SchoolStage Friend';
+    const myCloudUid = auth.currentUser?.uid || currentUser.id;
+    const existingThread = privateChats.find(
+      (c) =>
+        (explicitChatId && c.id === explicitChatId) ||
+        (c.participantIds.includes(currentUser.id) && c.participantIds.includes(resolvedFriend.id))
+    );
+    const targetChatId =
+      explicitChatId ||
+      existingThread?.id ||
+      buildSharedChatId(myCloudUid, resolvedFriend.id) ||
+      `chat-${resolvedFriend.id}`;
+
+    onClearMissedCallsForPeer?.(resolvedFriend.id);
+    setSubTab('private');
+    setActiveGroupId(null);
+    setPendingActiveChatFallback({
+      chatId: targetChatId,
+      peer: {
+        ...resolvedFriend,
+        name: displayName,
+        fullName: displayName,
+      },
+    });
+    setActiveChatId(targetChatId);
+    onOpenChatThread?.(targetChatId);
+
     onConnectDiscoveryUser(
       {
-        id: friend.id,
-        uid: friend.id,
+        id: resolvedFriend.id,
+        uid: resolvedFriend.id,
         name: displayName,
         fullName: displayName,
         displayName,
-        username: friend.username || '',
-        phone: friend.phone || '',
-        avatarKey: friend.avatarKey || 'avatar-parent',
-        role: friend.role,
-        schoolName: friend.schoolName || '',
-        isOnline: friend.isOnline,
-        lastSeen: friend.lastSeen || 'Friend on SchoolStage',
-        isUnder18: friend.isUnder18,
-        isVerifiedAdult: friend.isVerifiedAdult,
-        accountKind: friend.accountKind || 'public',
+        username: resolvedFriend.username || '',
+        phone: resolvedFriend.phone || '',
+        avatarKey: resolvedFriend.avatarKey || 'avatar-parent',
+        role: resolvedFriend.role,
+        schoolName: resolvedFriend.schoolName || '',
+        isOnline: resolvedFriend.isOnline,
+        lastSeen: resolvedFriend.lastSeen || 'Friend on SchoolStage',
+        isUnder18: resolvedFriend.isUnder18,
+        isVerifiedAdult: resolvedFriend.isVerifiedAdult,
+        accountKind: resolvedFriend.accountKind || 'public',
       },
       true
     );
@@ -5444,28 +5575,28 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                             key={`my-friend-strip-${friend.id}`}
                             type="button"
                             onClick={() => openFriendDirectChat(friend)}
-                            className="flex flex-col items-center gap-1 w-16 shrink-0 group transition-transform duration-100 active:scale-95"
+                            className="flex flex-col items-center gap-1 w-16 shrink-0 group transition-transform duration-100 active:scale-95 touch-manipulation cursor-pointer"
                             title={`Chat with ${displayName}`}
                           >
-                            <div className="relative">
+                            <div className="relative pointer-events-none">
                               <UserAvatar
                                 avatarKey={friend.avatarKey}
                                 name={displayName}
                                 size="md"
                               />
                               <span
-                                className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-white ${
+                                className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-white pointer-events-none ${
                                   online ? 'bg-emerald-500' : 'bg-slate-300'
                                 }`}
                                 title={online ? 'Online' : 'Offline'}
                               />
                             </div>
-                            <span className="text-[11px] font-semibold text-[#0E1F3D] truncate w-full text-center group-hover:underline">
+                            <span className="text-[11px] font-semibold text-[#0E1F3D] truncate w-full text-center group-hover:underline pointer-events-none">
                               {displayName.split(/\s+/)[0] || displayName}
                             </span>
                             <span
-                              className={`text-[9px] font-semibold leading-none ${
-                                online ? 'text-emerald-600' : 'text-slate-400'
+                              className={`text-[9px] font-semibold leading-none pointer-events-none ${
+                                online ? 'text-emerald-600' : 'text-[#1877F2]'
                               }`}
                             >
                               {online ? 'Online' : 'Chat'}
@@ -5613,25 +5744,28 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                         const otherId = chat.participantIds.find((id) => id !== currentUser.id) || '';
                         if (!otherId || isSelfUser(undefined, otherId)) return null;
                         const rowKey = `thread:${chat.id}`;
-                        const other: UserProfile = getUser(otherId) || {
-                          id: otherId,
-                          name:
-                            chat.messages.find((m) => m.senderId !== currentUser.id)?.senderName ||
-                            'SchoolStage Member',
-                          role: 'Public / Parent / Elder',
-                          phone: '',
-                          avatarKey:
-                            chat.messages.find((m) => m.senderId !== currentUser.id)?.senderAvatarKey ||
-                            'avatar-parent',
-                          isOnline: false,
-                          lastSeen: 'Last seen recently',
-                          hideOnlineStatus: false,
-                          followedSchoolIds: [],
-                          followedPartnerIds: [],
-                          acceptedContactIds: [],
-                          blockedUserIds: [],
-                          inviteCode: '',
-                        };
+                        const other: UserProfile =
+                          resolvePeerProfile(otherId, chat) || {
+                            id: otherId,
+                            name:
+                              chat.messages.find((m) => m.senderId !== currentUser.id)?.senderName ||
+                              savedFriendsById.get(otherId)?.name ||
+                              'SchoolStage Member',
+                            role: 'Public / Parent / Elder',
+                            phone: '',
+                            avatarKey:
+                              chat.messages.find((m) => m.senderId !== currentUser.id)?.senderAvatarKey ||
+                              savedFriendsById.get(otherId)?.avatar ||
+                              'avatar-parent',
+                            isOnline: false,
+                            lastSeen: 'Last seen recently',
+                            hideOnlineStatus: false,
+                            followedSchoolIds: [],
+                            followedPartnerIds: [],
+                            acceptedContactIds: [],
+                            blockedUserIds: [],
+                            inviteCode: '',
+                          };
                         const clearedCutoff = chat.clearedAtByUserId?.[currentUser.id] ?? 0;
                         const visibleThreadMessages = chat.messages.filter((m) => {
                           if (m.deletedForUserIds?.includes(currentUser.id)) return false;
@@ -5658,8 +5792,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                             isSwipedOpen={swipedChatRowKey === rowKey}
                             onSetSwipedOpen={setSwipedChatRowKey}
                             onOpen={() => {
-                              onClearMissedCallsForPeer?.(other.id);
-                              setActiveChatId(chat.id);
+                              openFriendDirectChat(other, chat.id);
                             }}
                             onRequestDelete={() => {
                               setDeleteConfirmTarget({
@@ -5671,17 +5804,17 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                               });
                             }}
                           >
-                            <div className="relative shrink-0">
+                            <div className="relative shrink-0 pointer-events-none">
                               <UserAvatar avatarKey={other.avatarKey} name={displayName} size="md" />
                               {online && (
                                 <span
-                                  className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-500 border-2 border-white"
+                                  className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-500 border-2 border-white pointer-events-none"
                                   title="Online"
                                 />
                               )}
                             </div>
 
-                            <div className="min-w-0 flex-1">
+                            <div className="min-w-0 flex-1 pointer-events-none">
                               <div className="flex items-center justify-between gap-2">
                                 <p className="font-bold text-sm text-[#0E1F3D] truncate">
                                   {displayName}
@@ -5787,8 +5920,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                             isSwipedOpen={swipedChatRowKey === rowKey}
                             onSetSwipedOpen={setSwipedChatRowKey}
                             onOpen={() => {
-                              onClearMissedCallsForPeer?.(friend.id);
-                              onConnectDiscoveryUser(discoveryPayload, true);
+                              openFriendDirectChat(friend);
                             }}
                             onRequestDelete={() => {
                               setDeleteConfirmTarget({
@@ -5800,21 +5932,21 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                               });
                             }}
                           >
-                            <div className="relative shrink-0">
+                            <div className="relative shrink-0 pointer-events-none">
                               <UserAvatar
                                 avatarKey={friend.avatarKey}
                                 name={displayName}
                                 size="md"
                               />
                               <span
-                                className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-white ${
+                                className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-white pointer-events-none ${
                                   online ? 'bg-emerald-500' : 'bg-slate-300'
                                 }`}
                                 title={online ? 'Online' : 'Offline'}
                               />
                             </div>
 
-                            <div className="min-w-0 flex-1">
+                            <div className="min-w-0 flex-1 pointer-events-none">
                               <div className="flex items-center justify-between gap-2">
                                 <p className="font-bold text-sm text-[#0E1F3D] truncate">
                                   {displayName}
@@ -7449,9 +7581,9 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                               setNewChatModalOpen(false);
                               openFriendDirectChat(friend);
                             }}
-                            className="w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-slate-50 transition-transform duration-100 active:scale-[0.99]"
+                            className="w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-slate-50 transition-transform duration-100 active:scale-[0.99] touch-manipulation cursor-pointer"
                           >
-                            <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="flex items-center gap-2.5 min-w-0 pointer-events-none">
                               <div className="relative shrink-0">
                                 <UserAvatar
                                   avatarKey={friend.avatarKey}
@@ -7459,7 +7591,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                                   size="sm"
                                 />
                                 <span
-                                  className={`absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full border-2 border-white ${
+                                  className={`absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full border-2 border-white pointer-events-none ${
                                     online ? 'bg-emerald-500' : 'bg-slate-300'
                                   }`}
                                 />
@@ -7473,7 +7605,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                                 </p>
                               </div>
                             </div>
-                            <span className="min-h-[34px] px-3 rounded-full bg-[#0E1F3D] text-white text-xs font-bold inline-flex items-center gap-1 shrink-0">
+                            <span className="min-h-[34px] px-3 rounded-full bg-[#0E1F3D] text-white text-xs font-bold inline-flex items-center gap-1 shrink-0 pointer-events-none">
                               <MessageCircle className="w-3.5 h-3.5 text-[#D4AF37]" />
                               <span>Chat</span>
                             </span>
