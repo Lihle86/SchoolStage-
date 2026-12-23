@@ -74,14 +74,20 @@ export async function autoConnectUserCloudSync(localProfile?: {
     const userRef = doc(db, 'users', uid);
     const snap = await getDoc(userRef);
     if (snap.exists()) {
-      await updateDoc(userRef, {
-        ...(localProfile?.name ? { name: localProfile.name } : {}),
-        ...(localProfile?.handle ? { handle: localProfile.handle } : {}),
-        ...(localProfile?.role ? { role: localProfile.role } : {}),
-        online: true,
-        cloudSyncConnected: true,
-        lastSeen: serverTimestamp(),
-      });
+      const existingData = snap.data() as Record<string, unknown>;
+      const patch: Record<string, unknown> = {};
+      const nextName = localProfile?.name ? clampStr(localProfile.name, 80) : '';
+      const nextHandle = localProfile?.handle ? clampStr(localProfile.handle, 80) : '';
+      if (nextName && nextName !== existingData.name) {
+        patch.name = nextName;
+      }
+      if (nextHandle && nextHandle !== existingData.handle) {
+        patch.handle = nextHandle;
+      }
+      if (Object.keys(patch).length > 0) {
+        patch.updatedAt = serverTimestamp();
+        await updateDoc(userRef, patch);
+      }
     }
   } catch {
     // Skip profile auto-update when doc is missing or rules require verified fields
@@ -105,15 +111,7 @@ export async function autoConnectUserCloudSync(localProfile?: {
         });
 
         if (fcmToken) {
-          await setDoc(
-            doc(db, 'users', uid),
-            {
-              fcmToken,
-              pushEnabled: true,
-              updatedAt: serverTimestamp(),
-            },
-            { merge: true }
-          );
+          await saveCloudUserFcmTokenDetailed(fcmToken, localProfile);
         }
       }
     }
@@ -1642,12 +1640,26 @@ export async function syncMemberProfileToCloud(
   firebaseUser: User
 ): Promise<{ phoneConflict?: boolean }> {
   if (!isFirebaseConfigured || !firebaseUser) return {};
-  const uid = sanitizeSafeId(firebaseUser.uid);
+
+  // Reload auth user so request.auth.token.email_verified is up to date before saving
+  const prevEmailVerified = Boolean(firebaseUser.emailVerified);
+  let activeAuthUser: User = auth.currentUser || firebaseUser;
+  try {
+    await activeAuthUser.reload();
+    activeAuthUser = auth.currentUser || firebaseUser;
+    if (activeAuthUser.emailVerified && !prevEmailVerified) {
+      await activeAuthUser.getIdToken(true);
+    }
+  } catch {
+    // Continue with existing auth state if reload fails transiently (e.g., offline)
+  }
+
+  const uid = sanitizeSafeId(activeAuthUser.uid);
   const nameMeta = resolveNameParts(
     profile.fullName || profile.displayName || profile.name,
     profile.firstName,
     profile.surname,
-    firebaseUser.displayName
+    activeAuthUser.displayName
   );
   const name = nameMeta.fullName;
   const nameLower = nameMeta.searchName;
@@ -1678,20 +1690,61 @@ export async function syncMemberProfileToCloud(
     ])
   ).slice(0, 10);
   const avatarKey = sanitizeAvatarKey(profile.avatarKey);
+  const sanitizedPhotoUrl =
+    typeof profile.photoUrl === 'string' &&
+    profile.photoUrl.trim() &&
+    !(profile.photoUrl.trim().startsWith('data:') && profile.photoUrl.trim().length > 2000)
+      ? clampStr(profile.photoUrl.trim(), 2048)
+      : '';
+  const sanitizedCoverPhotoUrl =
+    typeof profile.coverPhotoUrl === 'string' &&
+    profile.coverPhotoUrl.trim() &&
+    !(profile.coverPhotoUrl.trim().startsWith('data:') && profile.coverPhotoUrl.trim().length > 2000)
+      ? clampStr(profile.coverPhotoUrl.trim(), 2048)
+      : '';
+  const sanitizedBio = typeof profile.bio === 'string' ? clampStr(profile.bio, 1500) : undefined;
   const schoolStageId = sanitizeSafeId(profile.id || uid, uid);
-  const accountKind = profile.accountKind === 'org' ? 'org' : 'public';
-  const cloudRole = toCloudRole(profile.role);
-  const lastSeen = clampStr(
-    profile.hideOnlineStatus ? 'Status hidden' : profile.isOnline ? 'Online' : profile.lastSeen || 'Online',
-    60
+  const rawOrgCode = clampStr(profile.organizationCode || '', 40);
+  const rawOrgType = profile.organizationType;
+  const validOrgType =
+    rawOrgType === 'School' ||
+    rawOrgType === 'Company' ||
+    rawOrgType === 'University / College'
+      ? rawOrgType
+      : undefined;
+  const rawOrgName = clampStr(profile.organizationName || '', 120);
+  const rawOrgEmailDomain =
+    typeof profile.verifiedOrgEmail === 'string' && profile.verifiedOrgEmail.includes('@')
+      ? profile.verifiedOrgEmail.split('@').pop() || ''
+      : '';
+  const rawVerifiedDomain = clampStr(rawOrgEmailDomain.trim().toLowerCase(), 255);
+  const authEmailLower = (activeAuthUser.email || '').trim().toLowerCase();
+  const hasValidOrgFields = Boolean(
+    rawOrgCode.length >= 3 &&
+      validOrgType &&
+      rawOrgName.length >= 1 &&
+      /^[a-z0-9.-]{3,255}$/.test(rawVerifiedDomain) &&
+      authEmailLower.endsWith(`@${rawVerifiedDomain}`)
   );
+  const accountKind: 'public' | 'org' =
+    profile.accountKind === 'org' && hasValidOrgFields ? 'org' : 'public';
+  const cloudRole = toCloudRole(profile.role);
+  const lastSeen =
+    clampStr(
+      profile.hideOnlineStatus
+        ? 'Status hidden'
+        : profile.isOnline
+        ? 'Online'
+        : profile.lastSeen || 'Online',
+      60
+    ) || 'Online';
 
   const publicPath = `public_profiles/${uid}`;
   const publicRef = doc(db, 'public_profiles', uid);
   const privatePath = `users/${uid}`;
   const privateRef = doc(db, 'users', uid);
 
-  const canWriteVerifiedCollections = Boolean(firebaseUser.emailVerified);
+  const canWriteVerifiedCollections = Boolean(activeAuthUser.emailVerified);
   let existingPublic = false;
   if (canWriteVerifiedCollections) {
     try {
@@ -1733,7 +1786,7 @@ export async function syncMemberProfileToCloud(
   ).toLowerCase();
   const authEmailVal = clampStr(
     profile.authEmail ||
-      firebaseUser.email ||
+      activeAuthUser.email ||
       rawRecoveryVal ||
       (hasValidPhone ? buildSyntheticPhoneAuthEmail(normalizedPhone) : ''),
     160
@@ -1766,8 +1819,19 @@ export async function syncMemberProfileToCloud(
       educationHistory,
       schoolsAttended,
       avatarKey,
+      ...(sanitizedPhotoUrl ? { photoUrl: sanitizedPhotoUrl } : {}),
+      ...(sanitizedCoverPhotoUrl ? { coverPhotoUrl: sanitizedCoverPhotoUrl } : {}),
+      ...(sanitizedBio !== undefined ? { bio: sanitizedBio } : {}),
       role: cloudRole,
       accountKind,
+      ...(accountKind === 'org'
+        ? {
+            organizationCode: rawOrgCode,
+            organizationType: validOrgType,
+            organizationName: rawOrgName,
+            verifiedDomain: rawVerifiedDomain,
+          }
+        : {}),
       isOnline: Boolean(profile.isOnline),
       lastSeen,
       hideOnlineStatus: Boolean(profile.hideOnlineStatus),
@@ -1794,6 +1858,9 @@ export async function syncMemberProfileToCloud(
       educationHistory,
       schoolsAttended,
       avatarKey,
+      ...(sanitizedPhotoUrl ? { photoUrl: sanitizedPhotoUrl } : {}),
+      ...(sanitizedCoverPhotoUrl ? { coverPhotoUrl: sanitizedCoverPhotoUrl } : {}),
+      ...(sanitizedBio !== undefined ? { bio: sanitizedBio } : {}),
       updatedAt: serverTimestamp(),
     });
   }
@@ -1916,6 +1983,10 @@ export async function syncMemberProfileToCloud(
             educationHistory,
             schoolsAttended,
             avatarKey,
+            username,
+            ...(sanitizedPhotoUrl ? { photoUrl: sanitizedPhotoUrl } : {}),
+            ...(sanitizedCoverPhotoUrl ? { coverPhotoUrl: sanitizedCoverPhotoUrl } : {}),
+            ...(sanitizedBio !== undefined ? { bio: sanitizedBio } : {}),
             ...(initialFcmTokens.length > 0
               ? { fcmToken: initialFcmTokens[0], fcmTokens: initialFcmTokens }
               : {}),
@@ -1952,6 +2023,10 @@ export async function syncMemberProfileToCloud(
             educationHistory,
             schoolsAttended,
             avatarKey,
+            username,
+            ...(sanitizedPhotoUrl ? { photoUrl: sanitizedPhotoUrl } : {}),
+            ...(sanitizedCoverPhotoUrl ? { coverPhotoUrl: sanitizedCoverPhotoUrl } : {}),
+            ...(sanitizedBio !== undefined ? { bio: sanitizedBio } : {}),
             updatedAt: serverTimestamp(),
           },
           { merge: true }
@@ -2056,6 +2131,7 @@ export async function syncMemberProfileToCloud(
           searchName: nameMeta.searchName,
           searchFirstName: nameMeta.searchFirstName,
           searchSurname: nameMeta.searchSurname,
+          fullNameLowercase: nameMeta.searchName.slice(0, 120),
           phone: '',
           normalizedPhone: '',
           phoneNumber: '',
@@ -2068,6 +2144,10 @@ export async function syncMemberProfileToCloud(
           educationHistory,
           schoolsAttended,
           avatarKey,
+          username,
+          ...(sanitizedPhotoUrl ? { photoUrl: sanitizedPhotoUrl } : {}),
+          ...(sanitizedCoverPhotoUrl ? { coverPhotoUrl: sanitizedCoverPhotoUrl } : {}),
+          ...(sanitizedBio !== undefined ? { bio: sanitizedBio } : {}),
           ...(typeof window !== 'undefined'
             ? (() => {
                 try {
@@ -2101,6 +2181,7 @@ export async function syncMemberProfileToCloud(
           searchName: nameMeta.searchName,
           searchFirstName: nameMeta.searchFirstName,
           searchSurname: nameMeta.searchSurname,
+          fullNameLowercase: nameMeta.searchName.slice(0, 120),
           ...(typeof profile.verified === 'boolean' ? { verified: profile.verified } : {}),
           email: emailVal,
           schoolName,
@@ -2109,6 +2190,10 @@ export async function syncMemberProfileToCloud(
           educationHistory,
           schoolsAttended,
           avatarKey,
+          username,
+          ...(sanitizedPhotoUrl ? { photoUrl: sanitizedPhotoUrl } : {}),
+          ...(sanitizedCoverPhotoUrl ? { coverPhotoUrl: sanitizedCoverPhotoUrl } : {}),
+          ...(sanitizedBio !== undefined ? { bio: sanitizedBio } : {}),
           updatedAt: serverTimestamp(),
         },
         { merge: true }
@@ -5504,9 +5589,8 @@ function buildValidTokenOwnerDoc(
   );
   const emailVal = clampStr(localProfile?.email || auth.currentUser?.email || '', 120);
   const schoolName = clampStr(localProfile?.schoolName || '', 120);
-  const normalizedPhone = localProfile?.phone
-    ? normalizePhonePlus27(localProfile.phone) || ''
-    : '';
+  const rawNormPhone = localProfile?.phone ? normalizePhonePlus27(localProfile.phone) || '' : '';
+  const normalizedPhone = isValidStrictE164(rawNormPhone) ? rawNormPhone : '';
 
   const docPayload: Record<string, unknown> = {
     uid,
