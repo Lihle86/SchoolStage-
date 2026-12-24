@@ -671,6 +671,8 @@ export interface ChatMessage {
   fileName?: string;
   timestamp: string;
   createdAtMs?: number;
+  deliveredAt?: number;
+  readAt?: number;
   readBy?: string[];
   deletedForUserIds?: string[];
   deletedForEveryone?: boolean;

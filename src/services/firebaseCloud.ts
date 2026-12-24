@@ -3914,6 +3914,7 @@ export async function sendCloudPrivateMessage(
     senderAvatarKey: sanitizeAvatarKey(senderProfile.avatarKey) || 'avatar-parent',
     kind: msg.kind,
     status: 'sent',
+    deliveredAt: null,
     readAt: null,
     timestampLabel:
       clampStr(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), 40) ||
@@ -4257,6 +4258,9 @@ function mapCloudMessageDoc(
     voiceNote: data.voiceNote as ChatMessage['voiceNote'],
     timestamp: String(data.timestampLabel || 'Now'),
     createdAtMs: createdMs,
+    deliveredAt:
+      data.deliveredAt instanceof Timestamp ? data.deliveredAt.toMillis() : undefined,
+    readAt: data.readAt instanceof Timestamp ? data.readAt.toMillis() : undefined,
     readBy: data.readByPeer || data.status === 'read' ? [senderUid, viewerUid] : [senderUid],
     deletedForUserIds,
     deletedForEveryone: Boolean(data.deletedForEveryone),
@@ -4299,17 +4303,39 @@ export async function markCloudMessagesDelivered(
   if (!isFirebaseConfigured || !user || user.isAnonymous || !threadId) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   const safeChatId = normalizeToCanonicalChatId(threadId, sanitizeSafeId(user.uid));
-  const candidates = messages.filter(
-    (m) => m.senderId !== user.uid && (!m.status || m.status === 'sent') && !m.readBy?.includes(user.uid)
-  );
-  for (const m of candidates.slice(-15)) {
-    try {
-      await updateDoc(doc(db, 'chats', safeChatId, 'messages', sanitizeSafeId(m.id)), {
+  const candidates = messages
+    .filter(
+      (m) =>
+        m.senderId !== user.uid &&
+        m.status !== 'sending' &&
+        !m.pendingOffline &&
+        (!m.status || m.status === 'sent') &&
+        !m.readBy?.includes(user.uid)
+    )
+    .slice(-50);
+  if (candidates.length === 0) return;
+
+  try {
+    const batch = writeBatch(db);
+    for (const m of candidates) {
+      batch.update(doc(db, 'chats', safeChatId, 'messages', sanitizeSafeId(m.id)), {
         status: 'delivered',
+        deliveredAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-    } catch {
-      // ignore if already updated or permission mismatch
+    }
+    await batch.commit();
+  } catch {
+    for (const m of candidates) {
+      try {
+        await updateDoc(doc(db, 'chats', safeChatId, 'messages', sanitizeSafeId(m.id)), {
+          status: 'delivered',
+          deliveredAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // ignore if already updated or permission mismatch
+      }
     }
   }
 }
@@ -4332,10 +4358,11 @@ export async function markCloudThreadLatestDelivered(
   const safeChatId = normalizeToCanonicalChatId(threadId, sanitizeSafeId(user.uid));
   const path = `chats/${safeChatId}/messages`;
   try {
-    const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(25));
+    const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(100));
     const snap = await getDocs(q);
     let unreadCount = 0;
     const latestMessages: ChatMessage[] = [];
+    const toDeliver: Array<{ id: string; mapped: ChatMessage }> = [];
 
     for (const d of snap.docs) {
       const data = d.data();
@@ -4351,12 +4378,37 @@ export async function markCloudThreadLatestDelivered(
       if (senderUid && senderUid !== user.uid && !data.readByPeer && !isHiddenForMe) {
         unreadCount += 1;
         if (!data.status || data.status === 'sent') {
+          toDeliver.push({ id: d.id, mapped });
+        }
+      }
+    }
+
+    if (toDeliver.length > 0) {
+      const nowMs = Date.now();
+      try {
+        const batch = writeBatch(db);
+        for (const item of toDeliver.slice(0, 50)) {
+          batch.update(doc(db, 'chats', safeChatId, 'messages', item.id), {
+            status: 'delivered',
+            deliveredAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
+        for (const item of toDeliver.slice(0, 50)) {
+          item.mapped.status = 'delivered';
+          item.mapped.deliveredAt = nowMs;
+        }
+      } catch {
+        for (const item of toDeliver.slice(0, 50)) {
           try {
-            await updateDoc(doc(db, 'chats', safeChatId, 'messages', d.id), {
+            await updateDoc(doc(db, 'chats', safeChatId, 'messages', item.id), {
               status: 'delivered',
+              deliveredAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
             });
-            mapped.status = 'delivered';
+            item.mapped.status = 'delivered';
+            item.mapped.deliveredAt = nowMs;
           } catch {
             // ignore if already delivered/read
           }
@@ -4394,12 +4446,106 @@ export async function markCloudThreadLatestDelivered(
   }
 }
 
+/**
+ * Listens in real time for any incoming message with `status == 'sent'` in a chat thread
+ * (using a single equality filter so no composite index is required) and immediately
+ * batch-updates it to `delivered` + `deliveredAt: serverTimestamp()` while the receiver is
+ * online — even before they open that specific chat.
+ */
+export function subscribeThreadPendingDeliveryReceipts(
+  threadId: string,
+  options?: {
+    isChatCurrentlyReadVisible?: () => boolean;
+    isSenderBlocked?: (senderUid: string) => boolean;
+  }
+): Unsubscribe {
+  const user = auth.currentUser;
+  if (!isFirebaseConfigured || !user || user.isAnonymous || !threadId) return () => {};
+  const myUid = sanitizeSafeId(user.uid);
+  const safeChatId = normalizeToCanonicalChatId(threadId, myUid);
+  if (!safeChatId) return () => {};
+  const path = `chats/${safeChatId}/messages`;
+  const q = query(collection(db, path), where('status', '==', 'sent'), limit(100));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      const incomingIds: string[] = [];
+      for (const d of snapshot.docs) {
+        const data = d.data();
+        const senderUid = String(data.senderUid || '');
+        if (!senderUid || senderUid === myUid) continue;
+        if (options?.isSenderBlocked?.(senderUid)) continue;
+        if (!data.readByPeer && data.status === 'sent') {
+          incomingIds.push(d.id);
+        }
+      }
+      if (incomingIds.length === 0) return;
+
+      const markAsReadNow = Boolean(
+        options?.isChatCurrentlyReadVisible?.() &&
+          (typeof document === 'undefined' || document.visibilityState === 'visible')
+      );
+      if (markAsReadNow) {
+        const batch = writeBatch(db);
+        for (const msgId of incomingIds.slice(0, 50)) {
+          batch.update(doc(db, 'chats', safeChatId, 'messages', msgId), {
+            status: 'read',
+            readByPeer: true,
+            deliveredAt: serverTimestamp(),
+            readAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        batch.update(doc(db, 'chats', safeChatId), {
+          unreadCount: 0,
+          updatedAt: serverTimestamp(),
+        });
+        void batch.commit().catch(() => {
+          for (const msgId of incomingIds.slice(0, 50)) {
+            void updateDoc(doc(db, 'chats', safeChatId, 'messages', msgId), {
+              status: 'read',
+              readByPeer: true,
+              deliveredAt: serverTimestamp(),
+              readAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            }).catch(() => {});
+          }
+        });
+        return;
+      }
+
+      const batch = writeBatch(db);
+      for (const msgId of incomingIds.slice(0, 50)) {
+        batch.update(doc(db, 'chats', safeChatId, 'messages', msgId), {
+          status: 'delivered',
+          deliveredAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      void batch.commit().catch(() => {
+        for (const msgId of incomingIds.slice(0, 50)) {
+          void updateDoc(doc(db, 'chats', safeChatId, 'messages', msgId), {
+            status: 'delivered',
+            deliveredAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
+      });
+    },
+    () => {
+      // ignore transient offline/permission listener errors
+    }
+  );
+}
+
 export async function markCloudMessagesRead(
   threadId: string,
   messages: ChatMessage[]
 ): Promise<void> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user || !threadId) return;
+  if (!isFirebaseConfigured || !user || user.isAnonymous || !threadId) return;
   // Strictly refuse to send blue-tick Read receipts unless the screen/tab is actively visible
   if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
     return;
@@ -4420,12 +4566,16 @@ export async function markCloudMessagesRead(
   try {
     const batch = writeBatch(db);
     for (const m of candidates) {
-      batch.update(doc(db, 'chats', safeChatId, 'messages', sanitizeSafeId(m.id)), {
+      const updatePayload: Record<string, unknown> = {
         status: 'read',
         readByPeer: true,
         readAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (!m.deliveredAt) {
+        updatePayload.deliveredAt = serverTimestamp();
+      }
+      batch.update(doc(db, 'chats', safeChatId, 'messages', sanitizeSafeId(m.id)), updatePayload);
     }
     batch.update(doc(db, 'chats', safeChatId), {
       unreadCount: 0,
@@ -4435,12 +4585,16 @@ export async function markCloudMessagesRead(
   } catch {
     for (const m of candidates) {
       try {
-        await updateDoc(doc(db, 'chats', safeChatId, 'messages', sanitizeSafeId(m.id)), {
+        const updatePayload: Record<string, unknown> = {
           status: 'read',
           readByPeer: true,
           readAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
-        });
+        };
+        if (!m.deliveredAt) {
+          updatePayload.deliveredAt = serverTimestamp();
+        }
+        await updateDoc(doc(db, 'chats', safeChatId, 'messages', sanitizeSafeId(m.id)), updatePayload);
       } catch {
         // ignore if already marked read
       }

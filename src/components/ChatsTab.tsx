@@ -3314,7 +3314,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     if (isRead) {
       return (
         <CheckCheck
-          className="w-3.5 h-3.5 text-[#3b82f6] shrink-0"
+          className="w-3.5 h-3.5 text-[#38BDF8] shrink-0"
           aria-label="Read"
         />
       );

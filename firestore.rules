@@ -654,6 +654,7 @@ service cloud.firestore {
           'voiceNote',
           'timestampLabel',
           'readByPeer',
+          'deliveredAt',
           'readAt',
           'deletedForUids',
           'deletedForEveryone',
@@ -681,6 +682,7 @@ service cloud.firestore {
         && (!('deletedForEveryone' in data) || data.deletedForEveryone is bool)
         && (!('deletedAt' in data) || (data.deletedAt is string && data.deletedAt.size() <= 64))
         && (!('createdAtMs' in data) || (data.createdAtMs is number && data.createdAtMs >= 0))
+        && (!('deliveredAt' in data) || data.deliveredAt == null || data.deliveredAt is timestamp)
         && (!('readAt' in data) || data.readAt == null || data.readAt is timestamp)
         && data.timestampLabel is string && data.timestampLabel.size() >= 1 && data.timestampLabel.size() <= 40
         && data.readByPeer is bool
@@ -1938,6 +1940,7 @@ service cloud.firestore {
           && incoming().senderUid == request.auth.uid
           && incoming().readByPeer == false
           && (!('status' in incoming()) || incoming().status == 'sent')
+          && (!('deliveredAt' in incoming()) || incoming().deliveredAt == null)
           && (!('readAt' in incoming()) || incoming().readAt == null)
           && (!('deletedForEveryone' in incoming()) || incoming().deletedForEveryone == false)
           && (!('deletedForUids' in incoming()) || incoming().deletedForUids.size() == 0)
@@ -1962,19 +1965,27 @@ service cloud.firestore {
             (
               request.auth.uid != existing().senderUid
               && incoming().kind == existing().kind
-              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+              && (
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'deliveredAt', 'updatedAt'])
+                || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+              )
               && (!('status' in existing()) || existing().status == 'sent')
               && incoming().status == 'delivered'
+              && (!('deliveredAt' in incoming()) || incoming().deliveredAt == request.time)
               && incoming().readByPeer == existing().readByPeer
             )
             || (
               request.auth.uid != existing().senderUid
               && incoming().kind == existing().kind
-              && incoming().diff(existing()).affectedKeys().hasOnly(['readByPeer', 'status', 'readAt', 'updatedAt'])
+              && (
+                incoming().diff(existing()).affectedKeys().hasOnly(['readByPeer', 'status', 'readAt', 'updatedAt'])
+                || incoming().diff(existing()).affectedKeys().hasOnly(['readByPeer', 'status', 'deliveredAt', 'readAt', 'updatedAt'])
+              )
               && existing().readByPeer == false
               && incoming().readByPeer == true
               && incoming().status == 'read'
               && (!('readAt' in incoming()) || incoming().readAt == request.time)
+              && (!('deliveredAt' in incoming()) || !('deliveredAt' in existing()) || incoming().deliveredAt == existing().deliveredAt || incoming().deliveredAt == request.time)
             )
             || (
               request.auth.uid != existing().senderUid

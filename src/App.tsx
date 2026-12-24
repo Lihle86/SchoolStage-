@@ -239,6 +239,7 @@ import {
   subscribeCloudThreadMessages,
   subscribeCloudYoungStarPages,
   subscribeIncomingCloudCalls,
+  subscribeThreadPendingDeliveryReceipts,
   syncCloudContactEdge,
   syncMemberProfileToCloud,
   unblockCloudUser,
@@ -3722,7 +3723,57 @@ useEffect(() => {
     const statusRank = (st?: string) =>
       st === 'read' ? 3 : st === 'delivered' ? 2 : st === 'sent' ? 1 : 0;
 
+    const deliveryUnsubs = new Map<string, () => void>();
+    const trackedThreads = new Map<string, number>();
+
+    const runReconnectDeliverySweep = () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      trackedThreads.forEach((clearedAtMs, threadId) => {
+        if (threadId !== openPrivateChatIdRef.current) {
+          void markCloudThreadLatestDelivered(threadId, clearedAtMs);
+        }
+      });
+    };
+
+    const handleVisibilitySweep = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        runReconnectDeliverySweep();
+      }
+    };
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', runReconnectDeliverySweep);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilitySweep);
+    }
+
     const unsubThreads = subscribeCloudPrivateThreads((cloudThreads) => {
+      const activeIds = new Set<string>();
+      for (const ct of cloudThreads) {
+        activeIds.add(ct.id);
+        const myClearedAt = Math.max(
+          ct.clearedAtByUserId?.[myFbUid] || 0,
+          ct.clearedAtByUserId?.[myLocalId] || 0
+        );
+        trackedThreads.set(ct.id, myClearedAt);
+        if (!deliveryUnsubs.has(ct.id)) {
+          const unsubPending = subscribeThreadPendingDeliveryReceipts(ct.id, {
+            isChatCurrentlyReadVisible: () =>
+              openPrivateChatIdRef.current === ct.id && activeTabRef.current === 'chats',
+            isSenderBlocked: (senderUid) => blockedUserIdsRef.current.has(senderUid),
+          });
+          deliveryUnsubs.set(ct.id, unsubPending);
+        }
+      }
+      deliveryUnsubs.forEach((unsubFn, tid) => {
+        if (!activeIds.has(tid)) {
+          unsubFn();
+          deliveryUnsubs.delete(tid);
+          trackedThreads.delete(tid);
+        }
+      });
+
       setPrivateChats((prev) => {
         const next = [...prev];
         for (const ct of cloudThreads) {
@@ -3911,9 +3962,22 @@ useEffect(() => {
                       const mergedReadBy = Array.from(
                         new Set([...(m.readBy || []), ...(fresh.readBy || [])])
                       );
+                      const mergedDeliveredAt =
+                        Math.max(m.deliveredAt || 0, fresh.deliveredAt || 0) || undefined;
+                      const mergedReadAt =
+                        Math.max(m.readAt || 0, fresh.readAt || 0) || undefined;
                       return mergedStatus !== m.status ||
-                        mergedReadBy.length !== (m.readBy?.length || 0)
-                        ? { ...m, status: mergedStatus, readBy: mergedReadBy, pendingOffline: false }
+                        mergedReadBy.length !== (m.readBy?.length || 0) ||
+                        mergedDeliveredAt !== m.deliveredAt ||
+                        mergedReadAt !== m.readAt
+                        ? {
+                            ...m,
+                            status: mergedStatus,
+                            readBy: mergedReadBy,
+                            deliveredAt: mergedDeliveredAt,
+                            readAt: mergedReadAt,
+                            pendingOffline: false,
+                          }
                         : m;
                     });
                     const newcomers = translatedPreviewMsgs.filter((m) => !existingIds.has(m.id));
@@ -3942,6 +4006,15 @@ useEffect(() => {
 
     return () => {
       unsubThreads();
+      deliveryUnsubs.forEach((unsubFn) => unsubFn());
+      deliveryUnsubs.clear();
+      trackedThreads.clear();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', runReconnectDeliverySweep);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilitySweep);
+      }
     };
   }, [cloudAuthState.authReady, cloudAuthState.firebaseUser, isAuthenticated, currentUser.id, showInAppBanner]);
 
@@ -6358,7 +6431,12 @@ useEffect(() => {
                               ? {
                                   ...m,
                                   pendingOffline: false,
-                                  status: m.status === 'read' ? 'read' : 'sent',
+                                  status:
+                                    m.status === 'read'
+                                      ? 'read'
+                                      : m.status === 'delivered'
+                                      ? 'delivered'
+                                      : 'sent',
                                 }
                               : m
                           ),
