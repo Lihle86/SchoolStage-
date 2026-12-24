@@ -291,6 +291,7 @@ service cloud.firestore {
           'phoneVerified',
           'verified',
           'friends',
+          'blockedUsers',
           'email',
           'authEmail',
           'recoveryEmail',
@@ -353,6 +354,7 @@ service cloud.firestore {
         && (!('phoneVerified' in data) || data.phoneVerified is bool)
         && (!('verified' in data) || data.verified is bool)
         && (!('friends' in data) || (data.friends is list && data.friends.size() <= 500))
+        && (!('blockedUsers' in data) || (data.blockedUsers is list && data.blockedUsers.size() <= 500))
         && data.email is string && data.email.size() <= 120
         && (!('authEmail' in data) || (data.authEmail is string && data.authEmail.size() <= 160))
         && (!('recoveryEmail' in data) || (data.recoveryEmail is string && data.recoveryEmail.size() <= 160))
@@ -580,6 +582,19 @@ service cloud.firestore {
     function isSharedChatParticipant(chatId) {
       let chatData = get(/databases/$(database)/documents/chats/$(chatId)).data;
       return chatData.participants is list && request.auth.uid in chatData.participants;
+    }
+
+    function isUidBlockedBy(ownerUid, targetUid) {
+      return isValidId(ownerUid)
+        && isValidId(targetUid)
+        && exists(/databases/$(database)/documents/users/$(ownerUid))
+        && ('blockedUsers' in get(/databases/$(database)/documents/users/$(ownerUid)).data)
+        && get(/databases/$(database)/documents/users/$(ownerUid)).data.blockedUsers is list
+        && (targetUid in get(/databases/$(database)/documents/users/$(ownerUid)).data.blockedUsers);
+    }
+
+    function isBlockedBetween(uidA, uidB) {
+      return isUidBlockedBy(uidA, uidB) || isUidBlockedBy(uidB, uidA);
     }
 
     function isValidLocationMap(loc) {
@@ -1564,6 +1579,7 @@ service cloud.firestore {
             'phoneVerified',
             'verified',
             'friends',
+            'blockedUsers',
             'email',
             'authEmail',
             'recoveryEmail',
@@ -1580,6 +1596,9 @@ service cloud.firestore {
             'bio',
             'updatedAt'
           ])
+          ||
+          // Action: Update Blocked Members List
+          incoming().diff(existing()).affectedKeys().hasOnly(['blockedUsers', 'updatedAt'])
           ||
           // Action: Register or Refresh FCM Web Push Device Tokens
           incoming().diff(existing()).affectedKeys().hasOnly(['fcmToken', 'fcmTokens', 'updatedAt'])
@@ -1609,6 +1628,21 @@ service cloud.firestore {
           && get(/databases/$(database)/documents/friend_requests/$(userId + '_' + request.auth.uid)).data.receiverId == request.auth.uid
           && get(/databases/$(database)/documents/friend_requests/$(userId + '_' + request.auth.uid)).data.status == 'pending'
           && getAfter(/databases/$(database)/documents/friend_requests/$(userId + '_' + request.auth.uid)).data.status == 'accepted'
+        )
+        || (
+          // Action: Peer unfriending removes ONLY their own UID from the other user's friends array
+          request.auth != null
+          && request.auth.uid != userId
+          && isValidId(userId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['friends', 'updatedAt'])
+          && incoming().updatedAt == request.time
+          && ('friends' in existing())
+          && existing().friends is list
+          && incoming().friends is list
+          && incoming().friends.size() <= existing().friends.size()
+          && existing().friends.hasAll(incoming().friends)
+          && !incoming().friends.hasAny([request.auth.uid])
+          && existing().friends.toSet().difference(incoming().friends.toSet()).hasOnly([request.auth.uid])
         );
 
       allow delete: if request.auth != null && request.auth.uid == userId && isValidId(userId);
@@ -1730,7 +1764,10 @@ service cloud.firestore {
           && get(/databases/$(database)/documents/friend_requests/$(userId + '_' + request.auth.uid)).data.status == 'pending'
           && getAfter(/databases/$(database)/documents/friend_requests/$(userId + '_' + request.auth.uid)).data.status == 'accepted'
         );
-        allow delete: if request.auth != null && request.auth.uid == userId && isValidId(userId) && isValidId(friendId);
+        allow delete: if request.auth != null
+          && isValidId(userId)
+          && isValidId(friendId)
+          && (request.auth.uid == userId || request.auth.uid == friendId);
       }
 
       match /followedPages/{pageId} {
@@ -1907,7 +1944,8 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && exists(/databases/$(database)/documents/chats/$(chatId))
-          && isSharedChatParticipant(chatId);
+          && isSharedChatParticipant(chatId)
+          && (!('receiverId' in incoming()) || !isBlockedBetween(request.auth.uid, incoming().receiverId));
 
         allow update: if isSignedIn()
           && isValidId(chatId)
@@ -2369,7 +2407,8 @@ service cloud.firestore {
         && !('answer' in incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/public_profiles/$(incoming().calleeUid));
+        && exists(/databases/$(database)/documents/public_profiles/$(incoming().calleeUid))
+        && !isBlockedBetween(request.auth.uid, incoming().calleeUid);
 
       allow update: if isVerifiedSignedIn()
         && isValidId(callId)
@@ -2942,7 +2981,8 @@ service cloud.firestore {
         && incoming().senderId == request.auth.uid
         && requestId == incoming().senderId + '_' + incoming().receiverId
         && incoming().status == 'pending'
-        && incoming().createdAt == request.time;
+        && incoming().createdAt == request.time
+        && !isBlockedBetween(request.auth.uid, incoming().receiverId);
 
       allow update: if isSignedIn()
         && isValidId(requestId)

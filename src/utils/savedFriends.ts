@@ -165,3 +165,15 @@ export function upsertSavedFriend(
   const merged = mergeSavedFriendsLists(current, [candidate]);
   return writeSavedFriends(userId, merged);
 }
+
+export function removeSavedFriend(userId: string, friendId: string): SavedFriendRecord[] {
+  const cleanFriendId = (friendId || '').trim();
+  if (!userId || !userId.trim() || !cleanFriendId) {
+    return readSavedFriends(userId);
+  }
+  const next = readSavedFriends(userId).filter(
+    (f) => f.id !== cleanFriendId && f.friendId !== cleanFriendId
+  );
+  return writeSavedFriends(userId, next);
+}
+

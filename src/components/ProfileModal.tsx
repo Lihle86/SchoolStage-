@@ -2278,13 +2278,13 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
             )}
           </div>
 
-          {/* Settings · Blocked Contacts */}
+          {/* Settings · Blocked Members */}
           <div className="space-y-2">
             <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-              Settings · Blocked Contacts ({currentUser.blockedUserIds.length})
+              Settings · Blocked Members ({currentUser.blockedUserIds.length})
             </h4>
             {currentUser.blockedUserIds.length === 0 ? (
-              <p className="text-xs text-slate-500">No blocked contacts.</p>
+              <p className="text-xs text-slate-500">No blocked members.</p>
             ) : (
               <div className="space-y-1.5">
                 {currentUser.blockedUserIds.map((bid) => {
@@ -2294,18 +2294,23 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                   return (
                     <div
                       key={bid}
-                      className="p-2.5 rounded-xl border border-slate-200 flex items-center justify-between gap-2"
+                      className="p-2.5 rounded-xl border border-slate-200 flex items-center justify-between gap-2 bg-white"
                     >
-                      <span className="text-xs font-semibold text-[#0E1F3D] flex items-center gap-1.5 min-w-0 truncate">
+                      <div className="flex items-center gap-2 min-w-0">
                         <Ban className="w-3.5 h-3.5 text-rose-600 shrink-0" />
-                        <span className="truncate">
-                          {blockedInfo?.name || 'Blocked SchoolStage User'}
-                        </span>
-                      </span>
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-[#0E1F3D] truncate">
+                            {blockedInfo?.name || 'Blocked SchoolStage Member'}
+                          </p>
+                          <p className="text-[11px] text-slate-500 truncate">
+                            Messages, calls, online status & friend requests blocked
+                          </p>
+                        </div>
+                      </div>
                       <button
                         type="button"
                         onClick={() => onUnblockUser(bid)}
-                        className="min-h-[34px] px-3 rounded-lg bg-[#0E1F3D] text-white text-xs font-bold shrink-0"
+                        className="min-h-[34px] px-3 rounded-lg bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold shrink-0"
                       >
                         Unblock
                       </button>

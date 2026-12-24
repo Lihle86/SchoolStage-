@@ -14,6 +14,7 @@ import {browserLocalPersistence,
 import { getMessaging, getToken, isSupported } from 'firebase/messaging';
 import {
   addDoc,
+  arrayRemove,
   arrayUnion,
   collection,
   deleteDoc,
@@ -3976,6 +3977,12 @@ export async function sendCloudPrivateMessage(
   }
 
   try {
+    if (peerUid && !user.isAnonymous) {
+      const blockState = await checkCloudBlockRelationship(peerUid);
+      if (blockState.eitherBlocked) {
+        return null;
+      }
+    }
     const chatRef = doc(db, 'chats', safeChatId);
     const preview =
       msg.kind === 'location'
@@ -6635,6 +6642,15 @@ export async function sendCloudFriendRequest(input: {
   const reqRef = doc(db, FRIEND_REQUESTS_COLLECTION, requestId);
 
   try {
+    const blockState = await checkCloudBlockRelationship(receiverId);
+    if (blockState.eitherBlocked) {
+      return {
+        ok: false,
+        error: blockState.iBlockedThem
+          ? 'You have blocked this member. Unblock them first to send a friend request.'
+          : 'You cannot send a friend request to this member right now.',
+      };
+    }
     const existing = await getDoc(reqRef).catch(() => null);
     if (existing?.exists()) {
       const existingStatus = existing.data()?.status;
@@ -7438,3 +7454,245 @@ export async function saveCloudUserBiometricCredential(params: {
     return false;
   }
 }
+
+export interface CloudBlockRelationship {
+  iBlockedThem: boolean;
+  theyBlockedMe: boolean;
+  eitherBlocked: boolean;
+}
+
+/**
+ * Checks whether either the current user or the target peer has blocked the other
+ * via `users/{uid}.blockedUsers` in Firestore.
+ */
+export async function checkCloudBlockRelationship(
+  targetUid: string
+): Promise<CloudBlockRelationship> {
+  const user = auth.currentUser;
+  const safeTarget = sanitizeSafeId(targetUid || '');
+  if (!isFirebaseConfigured || !user || user.isAnonymous || !safeTarget || safeTarget === user.uid) {
+    return { iBlockedThem: false, theyBlockedMe: false, eitherBlocked: false };
+  }
+  const myUid = sanitizeSafeId(user.uid);
+  try {
+    const [mySnap, targetSnap] = await Promise.all([
+      getDoc(doc(db, 'users', myUid)).catch(() => null),
+      getDoc(doc(db, 'users', safeTarget)).catch(() => null),
+    ]);
+    const myBlocked = Array.isArray(mySnap?.data()?.blockedUsers)
+      ? (mySnap!.data()!.blockedUsers as unknown[]).filter((v): v is string => typeof v === 'string')
+      : [];
+    const targetBlocked = Array.isArray(targetSnap?.data()?.blockedUsers)
+      ? (targetSnap!.data()!.blockedUsers as unknown[]).filter((v): v is string => typeof v === 'string')
+      : [];
+    const iBlockedThem = myBlocked.includes(safeTarget);
+    const theyBlockedMe = targetBlocked.includes(myUid);
+    return {
+      iBlockedThem,
+      theyBlockedMe,
+      eitherBlocked: iBlockedThem || theyBlockedMe,
+    };
+  } catch {
+    return { iBlockedThem: false, theyBlockedMe: false, eitherBlocked: false };
+  }
+}
+
+/**
+ * Persists a blocked member UID under `users/{myUid}.blockedUsers` (and `contacts/{peerUid}`
+ * when email-verified) so blocks sync across all devices in real time.
+ */
+export async function blockCloudUser(
+  targetUid: string
+): Promise<{ ok: boolean; error?: string }> {
+  const user = auth.currentUser;
+  const safeTarget = sanitizeSafeId(targetUid || '');
+  if (!isFirebaseConfigured || !user || user.isAnonymous) {
+    return { ok: false, error: 'Please sign in to block members.' };
+  }
+  const myUid = sanitizeSafeId(user.uid);
+  if (!safeTarget || safeTarget === myUid) {
+    return { ok: false, error: 'Invalid member ID.' };
+  }
+  try {
+    await updateDoc(doc(db, 'users', myUid), {
+      blockedUsers: arrayUnion(safeTarget),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Could not update blocked list.';
+    return { ok: false, error: msg };
+  }
+  if (user.emailVerified) {
+    syncCloudContactEdge(safeTarget, 'blocked').catch(() => {});
+  }
+  return { ok: true };
+}
+
+/**
+ * Removes a member UID from `users/{myUid}.blockedUsers` (and clears any blocked contact edge)
+ * across all devices in real time.
+ */
+export async function unblockCloudUser(
+  targetUid: string
+): Promise<{ ok: boolean; error?: string }> {
+  const user = auth.currentUser;
+  const safeTarget = sanitizeSafeId(targetUid || '');
+  if (!isFirebaseConfigured || !user || user.isAnonymous) {
+    return { ok: false, error: 'Please sign in to unblock members.' };
+  }
+  const myUid = sanitizeSafeId(user.uid);
+  if (!safeTarget || safeTarget === myUid) {
+    return { ok: false, error: 'Invalid member ID.' };
+  }
+  try {
+    await updateDoc(doc(db, 'users', myUid), {
+      blockedUsers: arrayRemove(safeTarget),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Could not update blocked list.';
+    return { ok: false, error: msg };
+  }
+  if (user.emailVerified) {
+    const edgeRef = doc(db, 'users', myUid, 'contacts', safeTarget);
+    getDoc(edgeRef)
+      .then((snap) => {
+        if (snap.exists() && snap.data()?.relation === 'blocked') {
+          return deleteDoc(edgeRef);
+        }
+        return undefined;
+      })
+      .catch(() => {});
+  }
+  return { ok: true };
+}
+
+/**
+ * Subscribes in real time to `users/{userUid}.blockedUsers` so blocking/unblocking on one
+ * device immediately reflects on every other signed-in device.
+ */
+export function subscribeCloudBlockedUsers(
+  userUid: string,
+  onBlockedUids: (blockedUids: string[]) => void
+): Unsubscribe {
+  const user = auth.currentUser;
+  const safeUid = sanitizeSafeId(userUid || '');
+  if (!isFirebaseConfigured || !user || user.isAnonymous || !safeUid) {
+    return () => {};
+  }
+  return onSnapshot(
+    doc(db, 'users', safeUid),
+    (snap) => {
+      if (!snap.exists()) return;
+      const raw = snap.data()?.blockedUsers;
+      if (!Array.isArray(raw)) {
+        onBlockedUids([]);
+        return;
+      }
+      const uids = Array.from(
+        new Set(
+          raw
+            .filter((v): v is string => typeof v === 'string' && Boolean(v.trim()))
+            .map((v) => v.trim())
+            .filter((v) => v !== safeUid)
+        )
+      );
+      onBlockedUids(uids);
+    },
+    () => {
+      // ignore transient listener error
+    }
+  );
+}
+
+/**
+ * Subscribes in real time to whether `peerUid` currently has `myUid` in their `blockedUsers`
+ * array so an open chat screen immediately disables messaging/calling and hides online status.
+ */
+export function subscribeCloudUserBlockState(
+  peerUid: string,
+  onPeerBlockingMe: (isBlockingMe: boolean) => void
+): Unsubscribe {
+  const user = auth.currentUser;
+  const safePeer = sanitizeSafeId(peerUid || '');
+  if (!isFirebaseConfigured || !user || user.isAnonymous || !safePeer || safePeer === user.uid) {
+    onPeerBlockingMe(false);
+    return () => {};
+  }
+  const myUid = sanitizeSafeId(user.uid);
+  return onSnapshot(
+    doc(db, 'users', safePeer),
+    (snap) => {
+      if (!snap.exists()) {
+        onPeerBlockingMe(false);
+        return;
+      }
+      const raw = snap.data()?.blockedUsers;
+      const list = Array.isArray(raw)
+        ? raw.filter((v): v is string => typeof v === 'string')
+        : [];
+      onPeerBlockingMe(list.includes(myUid));
+    },
+    () => {
+      onPeerBlockingMe(false);
+    }
+  );
+}
+
+/**
+ * Removes a friendship from BOTH users' Firestore friend lists (`users/{uid}/friends/{peer}`
+ * subcollections, `users/{uid}.friends` arrays, and accepted `friend_requests` records)
+ * without deleting `chats/{chatId}` message history.
+ */
+export async function removeCloudFriend(
+  friendUid: string
+): Promise<{ ok: boolean; error?: string }> {
+  const user = auth.currentUser;
+  const safeFriend = sanitizeSafeId(friendUid || '');
+  if (!isFirebaseConfigured || !user || user.isAnonymous) {
+    return { ok: false, error: 'Please sign in to remove friends.' };
+  }
+  const myUid = sanitizeSafeId(user.uid);
+  if (!safeFriend || safeFriend === myUid) {
+    return { ok: false, error: 'Invalid friend ID.' };
+  }
+
+  const ops: Promise<unknown>[] = [
+    deleteDoc(doc(db, 'users', myUid, 'friends', safeFriend)),
+    updateDoc(doc(db, 'users', myUid), {
+      friends: arrayRemove(safeFriend),
+      updatedAt: serverTimestamp(),
+    }),
+    // Peer-side cleanup (allowed by firestore.rules when request.auth.uid == friendId / removing own UID)
+    deleteDoc(doc(db, 'users', safeFriend, 'friends', myUid)),
+    updateDoc(doc(db, 'users', safeFriend), {
+      friends: arrayRemove(myUid),
+      updatedAt: serverTimestamp(),
+    }),
+    // Remove accepted friend_requests in either direction so they disappear from accepted listeners
+    deleteDoc(doc(db, FRIEND_REQUESTS_COLLECTION, buildFriendRequestDocId(myUid, safeFriend))),
+    deleteDoc(doc(db, FRIEND_REQUESTS_COLLECTION, buildFriendRequestDocId(safeFriend, myUid))),
+  ];
+
+  if (user.emailVerified) {
+    const edgeRef = doc(db, 'users', myUid, 'contacts', safeFriend);
+    ops.push(
+      getDoc(edgeRef).then((snap) => {
+        if (snap.exists() && snap.data()?.relation === 'accepted') {
+          return deleteDoc(edgeRef);
+        }
+        return undefined;
+      })
+    );
+  }
+
+  const results = await Promise.allSettled(ops);
+  // At least our own side (deleteDoc on own friends edge or arrayRemove on own doc) should succeed
+  const mySideSucceeded =
+    results[0].status === 'fulfilled' || results[1].status === 'fulfilled';
+  if (!mySideSucceeded) {
+    return { ok: false, error: 'Could not remove friend from Cloud Firestore.' };
+  }
+  return { ok: true };
+}
+

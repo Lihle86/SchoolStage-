@@ -43,6 +43,7 @@ import {
   Smartphone,
   Trash2,
   UserCheck,
+  UserMinus,
   UserPlus,
   Users,
   Video,
@@ -103,6 +104,7 @@ import {
   deduplicateSearchUsers,
   searchCloudMembers,
   subscribeAllCloudUsersDirect,
+  subscribeCloudUserBlockState,
   uploadMediaToFirebaseStorage,
   uploadVoiceNoteToFirebaseStorage,
 } from '../services/firebaseCloud';
@@ -201,8 +203,9 @@ interface ChatsTabProps {
   onSendContactRequest: (toUserId: string) => Promise<void> | void;
   onCancelFriendRequest: (userId: string) => Promise<void> | void;
   onConnectDiscoveryUser: (user: DiscoveryUser, openChat?: boolean) => Promise<void> | void;
-  onBlockUser: (userId: string) => void;
-  onUnblockUser: (userId: string) => void;
+  onBlockUser: (userId: string) => Promise<void> | void;
+  onUnblockUser: (userId: string) => Promise<void> | void;
+  onRemoveFriend?: (userId: string) => Promise<void> | void;
   onAddGroupMember?: (groupId: string, memberId: string) => Promise<void> | void;
   onRemoveGroupMember: (groupId: string, memberId: string) => void;
   onToggleHideOnline: () => void;
@@ -672,6 +675,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   onConnectDiscoveryUser,
   onBlockUser,
   onUnblockUser,
+  onRemoveFriend,
   onAddGroupMember,
   onRemoveGroupMember,
   onToggleHideOnline,
@@ -702,6 +706,19 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   const [bulkDeleteConfirmOpen, setBulkDeleteConfirmOpen] = useState(false);
   const [chatMenuOpen, setChatMenuOpen] = useState(false);
   const [clearChatConfirmOpen, setClearChatConfirmOpen] = useState(false);
+  const [removeFriendConfirmTarget, setRemoveFriendConfirmTarget] = useState<{
+    id: string;
+    name: string;
+  } | null>(null);
+  const [removingFriendBusy, setRemovingFriendBusy] = useState(false);
+  const [memberMenuTarget, setMemberMenuTarget] = useState<{
+    id: string;
+    name: string;
+    schoolName?: string;
+    avatarKey?: string;
+    isFriend: boolean;
+  } | null>(null);
+  const [isActivePeerBlockingMe, setIsActivePeerBlockingMe] = useState(false);
   const [deletingMessageBusy, setDeletingMessageBusy] = useState(false);
   const [activityClockTick, setActivityClockTick] = useState(0);
   const typingStatusSentRef = useRef<{ chatId: string | null; status: TypingActivityStatus }>({
@@ -1249,6 +1266,8 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   // Mutual online visibility rule
   const isUserVisiblyOnline = (other?: UserProfile) => {
     if (!other) return false;
+    if (currentUser.blockedUserIds.includes(other.id)) return false;
+    if (activeChatPartnerId === other.id && isActivePeerBlockingMe) return false;
     if (currentUser.hideOnlineStatus) return false;
     if (other.hideOnlineStatus) return false;
     return other.isOnline;
@@ -1951,8 +1970,22 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     }
   }, [activeChat?.id, activeChat?.messages.length, activeGroup?.id, activeGroup?.messages.length]);
 
+  useEffect(() => {
+    if (!activeChat || !activeChatPartnerId) {
+      setIsActivePeerBlockingMe(false);
+      return;
+    }
+    return subscribeCloudUserBlockState(activeChatPartnerId, setIsActivePeerBlockingMe);
+  }, [activeChat?.id, activeChatPartnerId]);
+
+  const isActivePeerBlockedByMe = Boolean(
+    activeChatPartner && currentUser.blockedUserIds.includes(activeChatPartner.id)
+  );
+  const isChatBlocked = Boolean(activeChat && (isActivePeerBlockedByMe || isActivePeerBlockingMe));
+
   // Check POPIA permissions for the currently open conversation
   const popiaDirectRestricted = activeChat ? isPopiaBlockedDirect(activeChatPartner) : false;
+  const composerDisabled = popiaDirectRestricted || isChatBlocked;
   const locationRestricted = activeChat
     ? Boolean(
         (currentUser.isUnder18 || activeChatPartner?.isUnder18) &&
@@ -2503,6 +2536,14 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
 
   const handleSendTextOrVoice = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isChatBlocked) {
+      onToast(
+        isActivePeerBlockedByMe
+          ? 'Unblock this member to send messages.'
+          : 'You cannot send messages to this member right now.'
+      );
+      return;
+    }
     if (popiaDirectRestricted) {
       onToast('POPIA Protection: This message cannot be sent.');
       return;
@@ -3496,7 +3537,11 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                             : ''
                         }
                       >
-                        {currentUser.hideOnlineStatus
+                        {isChatBlocked
+                          ? isActivePeerBlockedByMe
+                            ? 'Blocked member'
+                            : 'Unavailable'
+                          : currentUser.hideOnlineStatus
                           ? 'Online status hidden'
                           : activeChatPartner.hideOnlineStatus
                           ? 'Status private'
@@ -3521,7 +3566,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
-              disabled={popiaDirectRestricted}
+              disabled={composerDisabled}
               onClick={() => {
                 triggerHaptic(20);
                 if (activeChat && activeChatPartner) {
@@ -3546,14 +3591,20 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
               }}
               className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-slate-100 hover:bg-[#0E1F3D] hover:text-[#D4AF37] text-[#0E1F3D] disabled:opacity-40 transition-transform duration-100 active:scale-95"
               aria-label={t.voiceCall}
-              title={popiaDirectRestricted ? 'Blocked by POPIA Child Protection' : t.voiceCall}
+              title={
+                isChatBlocked
+                  ? 'Calls are disabled while blocked'
+                  : popiaDirectRestricted
+                  ? 'Blocked by POPIA Child Protection'
+                  : t.voiceCall
+              }
             >
               <Phone className="w-4 h-4" />
             </button>
 
             <button
               type="button"
-              disabled={popiaDirectRestricted}
+              disabled={composerDisabled}
               onClick={() => {
                 triggerHaptic(20);
                 if (activeChat && activeChatPartner) {
@@ -3578,7 +3629,13 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
               }}
               className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-[#0E1F3D] text-[#D4AF37] hover:bg-[#19335E] disabled:opacity-40 transition-transform duration-100 active:scale-95"
               aria-label={t.videoCall}
-              title={popiaDirectRestricted ? 'Blocked by POPIA Child Protection' : t.videoCall}
+              title={
+                isChatBlocked
+                  ? 'Calls are disabled while blocked'
+                  : popiaDirectRestricted
+                  ? 'Blocked by POPIA Child Protection'
+                  : t.videoCall
+              }
             >
               <Video className="w-4 h-4" />
             </button>
@@ -3624,17 +3681,40 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                       <Trash2 className="w-4 h-4 text-slate-500" />
                       <span>Clear chat</span>
                     </button>
+                    {onRemoveFriend && isExistingFriend(activeChatPartner.id) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setChatMenuOpen(false);
+                          setRemoveFriendConfirmTarget({
+                            id: activeChatPartner.id,
+                            name: activeChatPartner.fullName || activeChatPartner.name,
+                          });
+                        }}
+                        className="w-full min-h-[44px] px-3.5 text-left text-xs font-bold text-amber-800 hover:bg-amber-50 flex items-center gap-2.5"
+                      >
+                        <UserMinus className="w-4 h-4 text-amber-700" />
+                        <span>Remove Friend</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
                         setChatMenuOpen(false);
-                        onBlockUser(activeChatPartner.id);
-                        setActiveChatId(null);
+                        if (isActivePeerBlockedByMe) {
+                          void onUnblockUser(activeChatPartner.id);
+                        } else {
+                          void onBlockUser(activeChatPartner.id);
+                        }
                       }}
-                      className="w-full min-h-[44px] px-3.5 text-left text-xs font-bold text-rose-700 hover:bg-rose-50 flex items-center gap-2.5"
+                      className={`w-full min-h-[44px] px-3.5 text-left text-xs font-bold flex items-center gap-2.5 ${
+                        isActivePeerBlockedByMe
+                          ? 'text-emerald-700 hover:bg-emerald-50'
+                          : 'text-rose-700 hover:bg-rose-50'
+                      }`}
                     >
                       <Ban className="w-4 h-4" />
-                      <span>{t.block}</span>
+                      <span>{isActivePeerBlockedByMe ? 'Unblock Member' : 'Block Member'}</span>
                     </button>
                     <button
                       type="button"
@@ -4356,6 +4436,29 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
           </div>
         )}
 
+        {/* Blocked Member Banner */}
+        {activeChat && activeChatPartner && isChatBlocked && (
+          <div className="bg-rose-50 border-t border-rose-200 px-3.5 py-2.5 flex items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <Ban className="w-4 h-4 text-rose-600 shrink-0" />
+              <p className="text-xs font-semibold text-rose-900 truncate">
+                {isActivePeerBlockedByMe
+                  ? `You blocked ${activeChatPartner.fullName || activeChatPartner.name}. Messages, calls, and status are disabled.`
+                  : 'You cannot send messages or call this member right now.'}
+              </p>
+            </div>
+            {isActivePeerBlockedByMe && (
+              <button
+                type="button"
+                onClick={() => void onUnblockUser(activeChatPartner.id)}
+                className="min-h-[34px] px-3 rounded-lg bg-[#0E1F3D] hover:bg-[#17305C] text-white text-xs font-bold shrink-0"
+              >
+                Unblock Member
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Message Composer */}
         <form
           onSubmit={handleSendTextOrVoice}
@@ -4394,7 +4497,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
 
           <button
             type="button"
-            disabled={popiaDirectRestricted || uploadingMedia || uploadingVoice}
+            disabled={composerDisabled || uploadingMedia || uploadingVoice}
             onClick={() => setAttachMenuOpen((prev) => !prev)}
             className={`min-h-[44px] min-w-[44px] rounded-xl border flex items-center justify-center disabled:opacity-40 shrink-0 transition-colors ${
               attachMenuOpen
@@ -4426,7 +4529,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
             )}
             <button
               type="button"
-              disabled={popiaDirectRestricted || uploadingVoice}
+              disabled={composerDisabled || uploadingVoice}
               onPointerDown={handleMicPointerDown}
               onPointerMove={handleMicPointerMove}
               onPointerUp={handleMicPointerUp}
@@ -4458,11 +4561,15 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
 
           <input
             type="text"
-            disabled={popiaDirectRestricted || Boolean(draftVoice)}
+            disabled={composerDisabled || Boolean(draftVoice)}
             value={draftText}
             onChange={(e) => handleComposerTextChange(e.target.value)}
             placeholder={
-              popiaDirectRestricted
+              isChatBlocked
+                ? isActivePeerBlockedByMe
+                  ? 'You blocked this member — unblock to message'
+                  : 'Messaging is unavailable for this member'
+                : popiaDirectRestricted
                 ? 'Blocked by POPIA Child Protection'
                 : draftMedia
                 ? 'Add a caption (optional)...'
@@ -4476,7 +4583,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
           <button
             type="submit"
             disabled={
-              popiaDirectRestricted ||
+              composerDisabled ||
               uploadingMedia ||
               uploadingVoice ||
               (!draftText.trim() && !draftVoice && !draftMedia)
@@ -6002,6 +6109,23 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                                 {lastMessage || 'Tap to start chatting'}
                               </p>
                             </div>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setMemberMenuTarget({
+                                  id: friend.id,
+                                  name: displayName,
+                                  schoolName: friend.schoolName,
+                                  avatarKey: friend.avatarKey,
+                                  isFriend: true,
+                                });
+                              }}
+                              aria-label={`Options for ${displayName}`}
+                              className="min-h-[38px] min-w-[38px] rounded-xl text-slate-400 hover:text-[#0E1F3D] hover:bg-slate-100 flex items-center justify-center shrink-0"
+                            >
+                              <MoreVertical className="w-4 h-4" />
+                            </button>
                           </SwipeableChatListRow>
                         );
                       })}
@@ -6103,6 +6227,22 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                     <span>Message</span>
                   </button>
                 )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    setMemberMenuTarget({
+                      id: person.id,
+                      name: person.fullName || person.name,
+                      schoolName: person.schoolName,
+                      avatarKey: person.photoUrl || person.avatarKey,
+                      isFriend: friend,
+                    })
+                  }
+                  aria-label={`More options for ${person.name}`}
+                  className="min-h-[44px] min-w-[40px] rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-600 flex items-center justify-center shrink-0"
+                >
+                  <MoreVertical className="w-4 h-4" />
+                </button>
               </div>
             );
           };
@@ -6601,14 +6741,32 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                                 </div>
                               </div>
 
-                              <button
-                                type="button"
-                                onClick={() => handleDismissSuggestedPerson(person)}
-                                aria-label={`Remove ${person.name} from Friend Suggestions`}
-                                className="min-w-[36px] min-h-[36px] -mr-1.5 -mt-1.5 rounded-lg flex items-center justify-center text-slate-400 hover:text-[#0E1F3D] hover:bg-slate-200/60 shrink-0"
-                              >
-                                <X className="w-4 h-4" />
-                              </button>
+                              <div className="flex items-center gap-0.5 shrink-0 -mr-1.5 -mt-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setMemberMenuTarget({
+                                      id: person.id,
+                                      name: person.fullName || person.name,
+                                      schoolName: person.schoolName,
+                                      avatarKey: person.avatarKey,
+                                      isFriend: friend,
+                                    })
+                                  }
+                                  aria-label={`Options for ${person.name}`}
+                                  className="min-w-[36px] min-h-[36px] rounded-lg flex items-center justify-center text-slate-400 hover:text-[#0E1F3D] hover:bg-slate-200/60 shrink-0"
+                                >
+                                  <MoreVertical className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDismissSuggestedPerson(person)}
+                                  aria-label={`Remove ${person.name} from Friend Suggestions`}
+                                  className="min-w-[36px] min-h-[36px] rounded-lg flex items-center justify-center text-slate-400 hover:text-[#0E1F3D] hover:bg-slate-200/60 shrink-0"
+                                >
+                                  <X className="w-4 h-4" />
+                                </button>
+                              </div>
                             </div>
 
                             {restricted ? (
@@ -7843,7 +8001,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
         <div className="fixed inset-0 z-50 bg-[#0E1F3D]/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
           <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl">
             <div className="bg-[#0E1F3D] text-white px-5 py-4 flex items-center justify-between">
-              <h3 className="font-display font-bold text-lg">Settings · Blocked Contacts</h3>
+              <h3 className="font-display font-bold text-lg">Settings · Blocked Members</h3>
               <button
                 type="button"
                 onClick={() => setBlockedModalOpen(false)}
@@ -8007,6 +8165,149 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                 className="min-h-[44px] rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition-colors disabled:opacity-60"
               >
                 {deletingChatRow ? 'Deleting…' : 'Delete'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Member / Friend Options Sheet (Remove Friend / Block / Unblock) */}
+      {memberMenuTarget && (() => {
+        const isTargetBlocked = currentUser.blockedUserIds.includes(memberMenuTarget.id);
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            onClick={() => setMemberMenuTarget(null)}
+            className="fixed inset-0 z-50 bg-[#0E1F3D]/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full sm:max-w-xs bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl border border-slate-200 pb-safe"
+            >
+              <div className="px-5 pt-4 pb-3 border-b border-slate-100 flex items-center gap-3">
+                <UserAvatar
+                  avatarKey={memberMenuTarget.avatarKey || 'avatar-parent'}
+                  name={memberMenuTarget.name}
+                  size="sm"
+                />
+                <div className="min-w-0">
+                  <h3 className="font-display font-bold text-sm text-[#0E1F3D] truncate">
+                    {memberMenuTarget.name}
+                  </h3>
+                  {memberMenuTarget.schoolName && (
+                    <p className="text-[11px] text-slate-500 truncate">
+                      {memberMenuTarget.schoolName}
+                    </p>
+                  )}
+                </div>
+              </div>
+              <div className="p-3 space-y-1.5">
+                {onRemoveFriend && memberMenuTarget.isFriend && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = memberMenuTarget;
+                      setMemberMenuTarget(null);
+                      setRemoveFriendConfirmTarget({ id: target.id, name: target.name });
+                    }}
+                    className="w-full min-h-[46px] px-4 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold flex items-center gap-2.5"
+                  >
+                    <UserMinus className="w-4 h-4 text-amber-700 shrink-0" />
+                    <span>Remove Friend</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const targetId = memberMenuTarget.id;
+                    setMemberMenuTarget(null);
+                    if (isTargetBlocked) {
+                      void onUnblockUser(targetId);
+                    } else {
+                      void onBlockUser(targetId);
+                    }
+                  }}
+                  className={`w-full min-h-[46px] px-4 rounded-xl text-xs font-bold flex items-center gap-2.5 ${
+                    isTargetBlocked
+                      ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800'
+                      : 'bg-rose-50 hover:bg-rose-100 text-rose-700'
+                  }`}
+                >
+                  <Ban className="w-4 h-4 shrink-0" />
+                  <span>{isTargetBlocked ? 'Unblock Member' : 'Block Member'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMemberMenuTarget(null)}
+                  className="w-full min-h-[44px] px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Remove Friend Confirmation Dialog */}
+      {removeFriendConfirmTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="remove-friend-dialog-title"
+          onClick={() => {
+            if (!removingFriendBusy) setRemoveFriendConfirmTarget(null);
+          }}
+          className="fixed inset-0 z-50 bg-[#0E1F3D]/70 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-xs bg-white rounded-3xl overflow-hidden shadow-2xl border border-slate-200"
+          >
+            <div className="p-5 text-center space-y-2">
+              <div className="w-12 h-12 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center mx-auto">
+                <UserMinus className="w-5 h-5" />
+              </div>
+              <h3
+                id="remove-friend-dialog-title"
+                className="font-display font-bold text-base text-[#0E1F3D]"
+              >
+                Remove friend?
+              </h3>
+              <p className="text-xs text-slate-500 leading-snug">
+                Remove{' '}
+                <span className="font-semibold text-[#0E1F3D]">
+                  {removeFriendConfirmTarget.name}
+                </span>{' '}
+                from both of your friends lists? Your past chat history will be kept.
+              </p>
+            </div>
+            <div className="px-4 pb-4 grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                disabled={removingFriendBusy}
+                onClick={() => setRemoveFriendConfirmTarget(null)}
+                className="min-h-[44px] rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-bold transition-colors disabled:opacity-60"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={removingFriendBusy}
+                onClick={async () => {
+                  const target = removeFriendConfirmTarget;
+                  if (!target || !onRemoveFriend) return;
+                  setRemovingFriendBusy(true);
+                  try {
+                    await onRemoveFriend(target.id);
+                    setRemoveFriendConfirmTarget(null);
+                  } finally {
+                    setRemovingFriendBusy(false);
+                  }
+                }}
+                className="min-h-[44px] rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold transition-colors disabled:opacity-60"
+              >
+                {removingFriendBusy ? 'Removing…' : 'Remove'}
               </button>
             </div>
           </div>

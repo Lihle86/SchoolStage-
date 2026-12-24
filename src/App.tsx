@@ -174,6 +174,7 @@ import {
   type SavedFriendRecord,
   mergeSavedFriendsLists,
   readSavedFriends,
+  removeSavedFriend,
   upsertSavedFriend,
   writeSavedFriends,
 } from './utils/savedFriends';
@@ -181,7 +182,9 @@ import {
   type CloudPublicProfile,
   addCloudCallIceCandidate,
   answerCloudCallSession,
+  blockCloudUser,
   buildSharedChatId,
+  checkCloudBlockRelationship,
   checkCloudPhoneAvailability,
   clearCloudPrivateThreadForMe,
   cancelCloudFriendRequest,
@@ -204,6 +207,7 @@ import {
   markCloudMessagesDelivered,
   markCloudMessagesRead,
   markCloudThreadLatestDelivered,
+  removeCloudFriend,
   removeStaleChatRowFromFirestore,
   repairCloudChatLink,
   resolveActiveFriendAccount,
@@ -214,6 +218,7 @@ import {
   signOutGoogleCloudSync,
   subscribeCloudAcceptedFriends,
   subscribeCloudAuth,
+  subscribeCloudBlockedUsers,
   subscribeCloudCallCandidates,
   subscribeCloudCallSession,
   subscribeCloudCallSignals,
@@ -236,6 +241,7 @@ import {
   subscribeIncomingCloudCalls,
   syncCloudContactEdge,
   syncMemberProfileToCloud,
+  unblockCloudUser,
   updateCloudCallSessionStatus,
   updateCloudMemberPhoneNumber,
   updateCloudPresence,
@@ -502,6 +508,7 @@ export default function App() {
     return INITIAL_DIRECTORY_USERS;
   });
   const [blockedUsers, setBlockedUsers] = useState<DiscoveryUser[]>([]);
+  const blockedUserIdsRef = useRef<Set<string>>(new Set());
   const [currentUserId, setCurrentUserId] = useState<string>(
     initialBootstrap.canOpenDirectlyToChats && initialBootstrap.snapshot
       ? initialBootstrap.snapshot.id
@@ -3263,10 +3270,125 @@ useEffect(() => {
       },
     });
 
+    let acceptedLoaded = false;
+    let subFriendsLoaded = false;
+    let arrFriendsLoaded = false;
+    let latestAcceptedIds: string[] = [];
+    let latestSubFriendIds: string[] = [];
+    let latestArrFriendIds: string[] = [];
+    const pruneCloudRemovedFriends = () => {
+      if (!subFriendsLoaded || !arrFriendsLoaded) return;
+      const myLocalId = currentUser.id;
+      const liveSet = new Set<string>([
+        ...(acceptedLoaded ? latestAcceptedIds : []),
+        ...latestSubFriendIds,
+        ...latestArrFriendIds,
+      ]);
+      const localList = readSavedFriends(myLocalId);
+      const prunedLocal = localList.filter((f) => liveSet.has(f.id) || (f.friendId ? liveSet.has(f.friendId) : false));
+      if (prunedLocal.length !== localList.length) {
+        writeSavedFriends(myLocalId, prunedLocal);
+        setSavedFriends(prunedLocal);
+      }
+      setDirectoryUsers((prev) =>
+        prev.map((u) => {
+          if (u.id !== myLocalId) return u;
+          const blockedSet = new Set(u.blockedUserIds);
+          const nextAccepted = Array.from(liveSet).filter(
+            (id) => id && id !== myLocalId && id !== myFbUid && !blockedSet.has(id)
+          );
+          const prevAccepted = u.acceptedContactIds || [];
+          const prevFriends = u.friends || [];
+          const sameAccepted =
+            nextAccepted.length === prevAccepted.length &&
+            nextAccepted.every((id) => prevAccepted.includes(id));
+          const sameFriends =
+            nextAccepted.length === prevFriends.length &&
+            nextAccepted.every((id) => prevFriends.includes(id));
+          if (sameAccepted && sameFriends) return u;
+          return {
+            ...u,
+            acceptedContactIds: nextAccepted,
+            friends: nextAccepted,
+          };
+        })
+      );
+    };
+
+    const unsubBlockedUsers = subscribeCloudBlockedUsers(myFbUid, (cloudBlockedUids) => {
+      const myLocalId = currentUser.id;
+      blockedUserIdsRef.current = new Set(cloudBlockedUids);
+      setDirectoryUsers((prev) =>
+        prev.map((u) => {
+          if (u.id !== myLocalId) return u;
+          const nextBlocked = Array.from(new Set(cloudBlockedUids));
+          const blockedSet = new Set(nextBlocked);
+          return {
+            ...u,
+            blockedUserIds: nextBlocked,
+            acceptedContactIds: u.acceptedContactIds.filter((id) => !blockedSet.has(id)),
+            friends: (u.friends || []).filter((id) => !blockedSet.has(id)),
+          };
+        })
+      );
+      setBlockedUsers((prev) => {
+        const keep = prev.filter((b) => cloudBlockedUids.includes(b.id));
+        const knownIds = new Set(keep.map((b) => b.id));
+        for (const uid of cloudBlockedUids) {
+          if (knownIds.has(uid)) continue;
+          const match = directoryUsersRef.current.find((d) => d.id === uid);
+          if (match) {
+            keep.push({
+              id: match.id,
+              name: match.fullName || match.name,
+              fullName: match.fullName || match.name,
+              username: match.username || '',
+              accountKind: 'public',
+              role: match.role,
+              schoolName: match.schoolName || '',
+              avatarKey: match.avatarKey || 'avatar-parent',
+              isOnline: false,
+              lastSeen: '',
+            });
+            knownIds.add(uid);
+          } else if (!requestedCloudPeerUidsRef.current.has(`blocked:${uid}`)) {
+            requestedCloudPeerUidsRef.current.add(`blocked:${uid}`);
+            void fetchCloudPublicProfileByUid(uid).then((profile) => {
+              if (!profile) return;
+              setBlockedUsers((curr) =>
+                curr.some((x) => x.id === profile.firebaseUid)
+                  ? curr
+                  : [
+                      ...curr,
+                      {
+                        id: profile.firebaseUid,
+                        uid: profile.firebaseUid,
+                        name: profile.fullName || profile.name,
+                        fullName: profile.fullName || profile.name,
+                        username: profile.username || '',
+                        accountKind: 'public',
+                        role: profile.role || 'Public / Parent / Elder',
+                        schoolName: profile.schoolName || '',
+                        avatarKey: profile.avatarKey || 'avatar-parent',
+                        isOnline: false,
+                        lastSeen: '',
+                      },
+                    ]
+              );
+            });
+          }
+        }
+        return keep;
+      });
+    });
+
     const unsubAcceptedFriends = subscribeCloudAcceptedFriends(myFbUid, (acceptedList) => {
+      acceptedLoaded = true;
+      latestAcceptedIds = acceptedList.map((f) => f.peerUid).filter(Boolean);
+      pruneCloudRemovedFriends();
       if (acceptedList.length === 0) return;
       const myLocalId = currentUser.id;
-      const acceptedPeerIds = acceptedList.map((f) => f.peerUid).filter(Boolean);
+      const acceptedPeerIds = latestAcceptedIds;
       setDirectoryUsers((prev) => {
         const existingMap = new Map(prev.map((u) => [u.id, u]));
         let next = prev.map((u) => {
@@ -3367,12 +3489,18 @@ useEffect(() => {
 
     const unsubAutoCloudFriends = initCloudFriendsSyncListener(myFbUid, {
       onFriendsLoaded: (cloudList) => {
+        subFriendsLoaded = true;
+        latestSubFriendIds = cloudList.map((f) => f.id).filter(Boolean);
         const activeLocalId = currentUser.id;
         if (!activeLocalId) return;
         const localList = readSavedFriends(activeLocalId);
-        const merged = mergeSavedFriendsLists(localList, cloudList);
+        const merged = mergeSavedFriendsLists(
+          localList.filter((f) => latestSubFriendIds.includes(f.id) || latestArrFriendIds.includes(f.id)),
+          cloudList
+        );
         writeSavedFriends(activeLocalId, merged);
         setSavedFriends(merged);
+        pruneCloudRemovedFriends();
         if (merged.length > 0) {
           const mergedPeerIds = merged
             .map((f) => f.id)
@@ -3452,11 +3580,13 @@ useEffect(() => {
         }
       },
       onFriendUidsLoaded: (friendUids) => {
-        if (friendUids.length === 0) return;
+        arrFriendsLoaded = true;
         const myLocalId = currentUser.id;
         const cleanPeerUids = friendUids.filter(
           (uid) => uid && uid !== myLocalId && uid !== myFbUid
         );
+        latestArrFriendIds = cleanPeerUids;
+        pruneCloudRemovedFriends();
         if (cleanPeerUids.length === 0) return;
         setDirectoryUsers((prev) => {
           const existingMap = new Map(prev.map((u) => [u.id, u]));
@@ -3568,6 +3698,7 @@ useEffect(() => {
     });
 
     return () => {
+      unsubBlockedUsers();
       unsubFriendReqs();
       unsubAcceptedFriends();
       unsubAutoCloudFriends();
@@ -3712,6 +3843,7 @@ useEffect(() => {
               if (
                 isNewSinceLoad &&
                 prevNotifiedId !== latestIncoming.id &&
+                !blockedUserIdsRef.current.has(latestIncoming.senderId) &&
                 openPrivateChatIdRef.current !== ct.id &&
                 shouldProcessAlertKey(`msg:${latestIncoming.id}`)
               ) {
@@ -4036,6 +4168,10 @@ useEffect(() => {
     });
 
     const unsubIncomingCloudCalls = subscribeIncomingCloudCalls((session) => {
+      if (blockedUserIdsRef.current.has(session.callerUid)) {
+        void updateCloudCallSessionStatus(session.callId, 'declined').catch(() => {});
+        return;
+      }
       if (callSessionRef.current) return;
       const nextSession: CallSessionState = {
         callId: session.callId,
@@ -6461,6 +6597,24 @@ useEffect(() => {
         )
       : undefined;
 
+    if (peerIdForSave) {
+      if (currentUser.blockedUserIds.includes(peerIdForSave)) {
+        showToast('You have blocked this member. Unblock them first to send messages.');
+        return;
+      }
+      if (cloudAuthState.firebaseUser && !cloudAuthState.firebaseUser.isAnonymous) {
+        const blockState = await checkCloudBlockRelationship(peerIdForSave);
+        if (blockState.eitherBlocked) {
+          showToast(
+            blockState.iBlockedThem
+              ? 'You have blocked this member. Unblock them first to send messages.'
+              : 'You cannot send messages to this member right now.'
+          );
+          return;
+        }
+      }
+    }
+
     setPrivateChats((prev) => {
       const target = prev.find((c) => c.id === chatId);
       const updated: PrivateChatThread = target
@@ -7200,6 +7354,23 @@ useEffect(() => {
     peerName: string,
     peerAvatarKey: string
   ) => {
+    if (targetType === 'private' && peerUserId) {
+      if (currentUser.blockedUserIds.includes(peerUserId)) {
+        showToast('Calls are blocked. Unblock this member first to call them.');
+        return;
+      }
+      if (cloudAuthState.firebaseUser && !cloudAuthState.firebaseUser.isAnonymous) {
+        const blockState = await checkCloudBlockRelationship(peerUserId);
+        if (blockState.eitherBlocked) {
+          showToast(
+            blockState.iBlockedThem
+              ? 'Calls are blocked. Unblock this member first to call them.'
+              : 'You cannot call this member right now.'
+          );
+          return;
+        }
+      }
+    }
     unlockNotificationAudio();
     unlockAudioManager();
     cleanupCallMedia();
@@ -7866,6 +8037,10 @@ useEffect(() => {
   const handleSendContactRequest = async (toUserId: string) => {
     const target = directoryUsers.find((u) => u.id === toUserId);
     if (!target) return;
+    if (currentUser.blockedUserIds.includes(toUserId)) {
+      showToast(`${target.name} is blocked. Unblock them first to send a friend request.`);
+      return;
+    }
 
     const alreadyPending = contactRequests.some(
       (r) =>
@@ -8297,77 +8472,180 @@ useEffect(() => {
     showToast(`Friend request sent to ${user.name}!`);
   };
 
-  const handleBlockUser = async (userId: string) => {
-    if (!authSessionToken) return;
-    const res = await fetch('/api/users/block', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${authSessionToken}`,
-      },
-      body: JSON.stringify({ targetUserId: userId }),
-    });
-    const data = (await res.json().catch(() => ({}))) as {
-      error?: string;
-      blockedUserIds?: string[];
-      blockedUsers?: DiscoveryUser[];
-    };
-    if (!res.ok) {
-      showToast(data.error || 'Could not block user.');
-      return;
+  const handleRemoveFriend = async (userId: string) => {
+    if (!userId || userId === currentUser.id) return;
+    const friendProfile = directoryUsers.find((u) => u.id === userId);
+    const friendName = friendProfile?.fullName || friendProfile?.name || 'Member';
+
+    if (cloudAuthState.firebaseUser && !cloudAuthState.firebaseUser.isAnonymous) {
+      const res = await removeCloudFriend(userId);
+      if (!res.ok) {
+        showToast(res.error || 'Could not remove friend right now.');
+        return;
+      }
     }
 
-    if (Array.isArray(data.blockedUsers)) {
-      setBlockedUsers(data.blockedUsers);
+    const updatedSaved = removeSavedFriend(currentUser.id, userId);
+    setSavedFriends(updatedSaved);
+    updateCurrentUser((u) => ({
+      ...u,
+      acceptedContactIds: u.acceptedContactIds.filter((id) => id !== userId),
+      friends: (u.friends || []).filter((id) => id !== userId),
+    }));
+    setContactRequests((prev) =>
+      prev.filter(
+        (r) =>
+          !(
+            r.status === 'accepted' &&
+            ((r.fromUserId === currentUser.id && r.toUserId === userId) ||
+              (r.toUserId === currentUser.id && r.fromUserId === userId))
+          )
+      )
+    );
+    showToast(`${friendName} removed from your friends list. Chat history was kept.`);
+  };
+
+  const handleBlockUser = async (userId: string) => {
+    if (!userId || userId === currentUser.id) return;
+    const targetProfile = directoryUsers.find((u) => u.id === userId);
+    let serverBlockedIds: string[] | undefined;
+    let serverBlockedUsers: DiscoveryUser[] | undefined;
+
+    if (cloudAuthState.firebaseUser && !cloudAuthState.firebaseUser.isAnonymous) {
+      const cloudRes = await blockCloudUser(userId);
+      if (!cloudRes.ok && !authSessionToken) {
+        showToast(cloudRes.error || 'Could not block member.');
+        return;
+      }
     }
-    if (cloudConnected && cloudDirectoryIdsRef.current.has(userId)) {
-      syncCloudContactEdge(userId, 'blocked').catch(() => {});
+
+    if (authSessionToken) {
+      const res = await fetch('/api/users/block', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authSessionToken}`,
+        },
+        body: JSON.stringify({ targetUserId: userId }),
+      }).catch(() => null);
+      if (res) {
+        const data = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          blockedUserIds?: string[];
+          blockedUsers?: DiscoveryUser[];
+        };
+        if (res.ok) {
+          serverBlockedIds = data.blockedUserIds;
+          serverBlockedUsers = data.blockedUsers;
+        } else if (!cloudAuthState.firebaseUser) {
+          showToast(data.error || 'Could not block member.');
+          return;
+        }
+      }
+    }
+
+    // End any active voice/video call with the blocked user immediately
+    if (callSessionRef.current?.peerUserId === userId) {
+      stopAllCallTones();
+      stopIncomingCallRingtone();
+      cleanupCallMedia();
+      if (activeCloudCallIdRef.current) {
+        void updateCloudCallSessionStatus(activeCloudCallIdRef.current, 'ended').catch(() => {});
+      }
+      setCallSession(null);
+    }
+
+    blockedUserIdsRef.current.add(userId);
+    if (Array.isArray(serverBlockedUsers)) {
+      setBlockedUsers(serverBlockedUsers);
+    } else if (targetProfile) {
+      setBlockedUsers((prev) =>
+        prev.some((b) => b.id === userId)
+          ? prev
+          : [
+              ...prev,
+              {
+                id: targetProfile.id,
+                name: targetProfile.fullName || targetProfile.name,
+                fullName: targetProfile.fullName || targetProfile.name,
+                username: targetProfile.username || '',
+                accountKind: 'public',
+                role: targetProfile.role,
+                schoolName: targetProfile.schoolName || '',
+                avatarKey: targetProfile.avatarKey || 'avatar-parent',
+                isOnline: false,
+                lastSeen: '',
+              },
+            ]
+      );
     }
     updateCurrentUser((u) => ({
       ...u,
-      blockedUserIds: data.blockedUserIds || Array.from(new Set([...u.blockedUserIds, userId])),
+      blockedUserIds: Array.from(
+        new Set([...(serverBlockedIds || u.blockedUserIds), userId])
+      ),
       acceptedContactIds: u.acceptedContactIds.filter((id) => id !== userId),
+      friends: (u.friends || []).filter((id) => id !== userId),
     }));
-    setDirectoryUsers((prev) => prev.filter((u) => u.id !== userId));
-    setPrivateChats((prev) => prev.filter((c) => !c.participantIds.includes(userId)));
     setContactRequests((prev) =>
       prev.filter((r) => r.fromUserId !== userId && r.toUserId !== userId)
     );
     setStatuses((prev) => prev.filter((s) => s.ownerId !== userId));
-    showToast('User blocked. Their messages, calls, and online status are now hidden.');
+    showToast('Member blocked. Messages, calls, online status, and friend requests are disabled.');
   };
 
   const handleUnblockUser = async (userId: string) => {
-    if (!authSessionToken) return;
-    const res = await fetch('/api/users/unblock', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${authSessionToken}`,
-      },
-      body: JSON.stringify({ targetUserId: userId }),
-    });
-    const data = (await res.json().catch(() => ({}))) as {
-      error?: string;
-      blockedUserIds?: string[];
-      blockedUsers?: DiscoveryUser[];
-    };
-    if (!res.ok) {
-      showToast(data.error || 'Could not unblock user.');
-      return;
+    if (!userId) return;
+    let serverBlockedIds: string[] | undefined;
+    let serverBlockedUsers: DiscoveryUser[] | undefined;
+
+    if (cloudAuthState.firebaseUser && !cloudAuthState.firebaseUser.isAnonymous) {
+      const cloudRes = await unblockCloudUser(userId);
+      if (!cloudRes.ok && !authSessionToken) {
+        showToast(cloudRes.error || 'Could not unblock member.');
+        return;
+      }
     }
 
-    if (Array.isArray(data.blockedUsers)) {
-      setBlockedUsers(data.blockedUsers);
+    if (authSessionToken) {
+      const res = await fetch('/api/users/unblock', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authSessionToken}`,
+        },
+        body: JSON.stringify({ targetUserId: userId }),
+      }).catch(() => null);
+      if (res) {
+        const data = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          blockedUserIds?: string[];
+          blockedUsers?: DiscoveryUser[];
+        };
+        if (res.ok) {
+          serverBlockedIds = data.blockedUserIds;
+          serverBlockedUsers = data.blockedUsers;
+        } else if (!cloudAuthState.firebaseUser) {
+          showToast(data.error || 'Could not unblock member.');
+          return;
+        }
+      }
+    }
+
+    blockedUserIdsRef.current.delete(userId);
+    if (Array.isArray(serverBlockedUsers)) {
+      setBlockedUsers(serverBlockedUsers);
     } else {
       setBlockedUsers((prev) => prev.filter((b) => b.id !== userId));
     }
     updateCurrentUser((u) => ({
       ...u,
-      blockedUserIds: data.blockedUserIds || u.blockedUserIds.filter((id) => id !== userId),
+      blockedUserIds: (serverBlockedIds || u.blockedUserIds).filter((id) => id !== userId),
     }));
-    void loadLiveSocialData(authSessionToken, currentUser.id);
-    showToast('User unblocked.');
+    if (authSessionToken) {
+      void loadLiveSocialData(authSessionToken, currentUser.id);
+    }
+    showToast('Member unblocked.');
   };
 
   const handleAddGroupMember = async (groupId: string, memberId: string) => {
@@ -9436,6 +9714,7 @@ useEffect(() => {
             onConnectDiscoveryUser={handleConnectDiscoveryUser}
             onBlockUser={handleBlockUser}
             onUnblockUser={handleUnblockUser}
+            onRemoveFriend={handleRemoveFriend}
             onAddGroupMember={handleAddGroupMember}
             onRemoveGroupMember={handleRemoveGroupMember}
             onToggleHideOnline={handleToggleHideOnline}
