@@ -555,13 +555,141 @@ function extractTimestampMs(val: unknown): number {
 
 export function deduplicateSearchUsers<T extends DiscoveryUser>(
   users: T[],
-  excludeUid?: string
+  excludeUid?: string,
+  excludeMeta?: { email?: string; phone?: string }
 ): T[] {
   const authUid = (auth.currentUser?.uid || '').trim();
+  const authEmail = (auth.currentUser?.email || '').trim().toLowerCase();
+  const authPhoneNorm = auth.currentUser?.phoneNumber
+    ? normalizePhonePlus27(auth.currentUser.phoneNumber)
+    : '';
+  const excludedEmails = new Set(
+    [authEmail, (excludeMeta?.email || '').trim().toLowerCase()].filter(Boolean)
+  );
+  const excludedPhones = new Set(
+    [
+      authPhoneNorm,
+      excludeMeta?.phone ? normalizePhonePlus27(excludeMeta.phone) : '',
+    ].filter(Boolean)
+  );
   const excluded = new Set([excludeUid, authUid].filter((id): id is string => Boolean(id && id.trim())));
-  const bestByKey = new Map<string, T>();
+
+  // Track canonical cluster indices by uid, email, normalized phone, and fallback name
+  const clusters: T[] = [];
+  const uidToIdx = new Map<string, number>();
+  const emailToIdx = new Map<string, number>();
+  const phoneToIdx = new Map<string, number>();
+  const nameToIdx = new Map<string, number>();
 
   const getRecency = (u: T): number => Math.max(u.lastSeenMs || 0, u.updatedAtMs || 0);
+  const getNormalizedName = (u: T): string =>
+    (u.fullName || u.displayName || u.name || '')
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, ' ');
+  const getPhoneNorm = (u: T): string => (u.phone ? normalizePhonePlus27(u.phone) : '');
+  const getEmailNorm = (u: T): string =>
+    typeof u.email === 'string' && u.email.trim().includes('@') ? u.email.trim().toLowerCase() : '';
+  const isGoodDisplayName = (val?: string) => {
+    const clean = (val || '').trim();
+    return Boolean(
+      clean &&
+        clean !== 'SchoolStage Friend' &&
+        clean !== 'SchoolStage Member' &&
+        !clean.includes('@')
+    );
+  };
+
+  const mergeUsers = (a: T, b: T): T => {
+    const aTime = getRecency(a);
+    const bTime = getRecency(b);
+    const aScore = (a.isCloudUser ? 4 : 0) + (a.uid ? 2 : 0) + (a.isOnline ? 1 : 0);
+    const bScore = (b.isCloudUser ? 4 : 0) + (b.uid ? 2 : 0) + (b.isOnline ? 1 : 0);
+
+    // Prefer the cloud-backed / more recent record as primary, keeping best metadata from both
+    const primary =
+      b.isCloudUser && !a.isCloudUser
+        ? b
+        : a.isCloudUser && !b.isCloudUser
+        ? a
+        : bTime > aTime
+        ? b
+        : aTime > bTime
+        ? a
+        : bScore > aScore
+        ? b
+        : a;
+    const secondary = primary === a ? b : a;
+
+    const bestName = isGoodDisplayName(primary.fullName)
+      ? primary.fullName!
+      : isGoodDisplayName(secondary.fullName)
+      ? secondary.fullName!
+      : isGoodDisplayName(primary.displayName)
+      ? primary.displayName!
+      : isGoodDisplayName(secondary.displayName)
+      ? secondary.displayName!
+      : isGoodDisplayName(primary.name)
+      ? primary.name
+      : isGoodDisplayName(secondary.name)
+      ? secondary.name
+      : primary.fullName || primary.name || secondary.fullName || secondary.name || 'SchoolStage Member';
+
+    const bestAvatar =
+      primary.photoUrl ||
+      secondary.photoUrl ||
+      (primary.avatarKey && primary.avatarKey !== 'avatar-parent' ? primary.avatarKey : '') ||
+      (secondary.avatarKey && secondary.avatarKey !== 'avatar-parent' ? secondary.avatarKey : '') ||
+      primary.avatarKey ||
+      secondary.avatarKey ||
+      'avatar-parent';
+
+    // When merging duplicates of the same real account, prefer live online status if either record is online
+    // (unless the newer record is explicitly marked offline and substantially fresher > 2 min).
+    const freshestTime = Math.max(aTime, bTime);
+    const staleThresholdMs = 2 * 60 * 1000;
+    const mergedIsOnline = primary.isOnline
+      ? true
+      : Boolean(secondary.isOnline && freshestTime - Math.min(aTime, bTime) <= staleThresholdMs);
+
+    return {
+      ...secondary,
+      ...primary,
+      id: primary.uid || primary.id || secondary.uid || secondary.id,
+      uid: primary.uid || secondary.uid || primary.id || secondary.id,
+      name: bestName,
+      fullName: bestName,
+      displayName: primary.displayName || secondary.displayName || bestName,
+      email: primary.email || secondary.email,
+      phone: primary.phone || secondary.phone || '',
+      username: primary.username || secondary.username || '',
+      schoolName: primary.schoolName || secondary.schoolName || '',
+      avatarKey: bestAvatar,
+      photoUrl: primary.photoUrl || secondary.photoUrl,
+      isCloudUser: Boolean(primary.isCloudUser || secondary.isCloudUser),
+      isOnline: mergedIsOnline,
+      lastSeenMs: Math.max(a.lastSeenMs || 0, b.lastSeenMs || 0),
+      updatedAtMs: Math.max(a.updatedAtMs || 0, b.updatedAtMs || 0),
+      lastSeen: mergedIsOnline
+        ? 'Online'
+        : primary.lastSeen || secondary.lastSeen || 'Offline',
+    };
+  };
+
+  const registerKeys = (u: T, idx: number) => {
+    const uUid = (u.uid || '').trim();
+    const uId = (u.id || '').trim();
+    const uEmail = getEmailNorm(u);
+    const uPhone = getPhoneNorm(u);
+    const uName = getNormalizedName(u);
+    if (uUid) uidToIdx.set(uUid, idx);
+    if (uId) uidToIdx.set(uId, idx);
+    if (uEmail) emailToIdx.set(uEmail, idx);
+    if (uPhone) phoneToIdx.set(uPhone, idx);
+    if (uName && !uName.includes('@') && uName !== 'schoolstage friend' && uName !== 'schoolstage member') {
+      if (!nameToIdx.has(uName)) nameToIdx.set(uName, idx);
+    }
+  };
 
   for (const entry of users) {
     const entryUid = (entry.uid || '').trim();
@@ -569,37 +697,63 @@ export function deduplicateSearchUsers<T extends DiscoveryUser>(
     if ((entryUid && excluded.has(entryUid)) || (entryId && excluded.has(entryId))) {
       continue;
     }
-
-    const emailKey =
-      typeof entry.email === 'string' && entry.email.trim().includes('@')
-        ? `email:${entry.email.trim().toLowerCase()}`
-        : '';
-    const fullNameNorm = (entry.fullName || entry.displayName || entry.name || '')
-      .trim()
-      .toLowerCase()
-      .replace(/\s+/g, ' ');
-    const key = emailKey || (fullNameNorm ? `name:${fullNameNorm}` : `id:${entryUid || entryId}`);
-
-    const existing = bestByKey.get(key);
-    if (!existing) {
-      bestByKey.set(key, entry);
+    const entryEmail = getEmailNorm(entry);
+    if (entryEmail && excludedEmails.has(entryEmail)) {
+      continue;
+    }
+    const entryPhoneNorm = getPhoneNorm(entry);
+    if (entryPhoneNorm && excludedPhones.has(entryPhoneNorm)) {
       continue;
     }
 
-    const entryTime = getRecency(entry);
-    const existingTime = getRecency(existing);
-    if (entryTime > existingTime) {
-      bestByKey.set(key, entry);
-    } else if (entryTime === existingTime) {
-      const entryScore = (entry.isOnline ? 2 : 0) + (entry.isCloudUser ? 1 : 0);
-      const existingScore = (existing.isOnline ? 2 : 0) + (existing.isCloudUser ? 1 : 0);
-      if (entryScore > existingScore) {
-        bestByKey.set(key, entry);
+    const entryName = getNormalizedName(entry);
+    let matchIdx: number | undefined;
+    if (entryUid && uidToIdx.has(entryUid)) {
+      matchIdx = uidToIdx.get(entryUid);
+    } else if (entryId && uidToIdx.has(entryId)) {
+      matchIdx = uidToIdx.get(entryId);
+    } else if (entryEmail && emailToIdx.has(entryEmail)) {
+      matchIdx = emailToIdx.get(entryEmail);
+    } else if (entryPhoneNorm && phoneToIdx.has(entryPhoneNorm)) {
+      matchIdx = phoneToIdx.get(entryPhoneNorm);
+    } else if (
+      entryName &&
+      !entryName.includes('@') &&
+      entryName !== 'schoolstage friend' &&
+      entryName !== 'schoolstage member' &&
+      nameToIdx.has(entryName)
+    ) {
+      const candidateIdx = nameToIdx.get(entryName)!;
+      const candidate = clusters[candidateIdx];
+      const candEmail = getEmailNorm(candidate);
+      const candPhone = getPhoneNorm(candidate);
+      // Only collapse by name when no unique email or phone conflicts
+      const emailConflict = Boolean(entryEmail && candEmail && entryEmail !== candEmail);
+      const phoneConflict = Boolean(entryPhoneNorm && candPhone && entryPhoneNorm !== candPhone);
+      const bothDifferentCloudUids = Boolean(
+        entry.isCloudUser &&
+          candidate.isCloudUser &&
+          (entryUid || entryId) &&
+          (candidate.uid || candidate.id) &&
+          (entryUid || entryId) !== (candidate.uid || candidate.id)
+      );
+      if (!emailConflict && !phoneConflict && !bothDifferentCloudUids) {
+        matchIdx = candidateIdx;
       }
+    }
+
+    if (matchIdx === undefined) {
+      const newIdx = clusters.length;
+      clusters.push(entry);
+      registerKeys(entry, newIdx);
+    } else {
+      const merged = mergeUsers(clusters[matchIdx], entry);
+      clusters[matchIdx] = merged;
+      registerKeys(merged, matchIdx);
     }
   }
 
-  return Array.from(bestByKey.values());
+  return clusters;
 }
 
 export function makeCloudThreadId(uid1: string, uid2: string): string {
@@ -2816,7 +2970,7 @@ export async function updateCloudPresence(
   hideOnlineStatus: boolean
 ): Promise<void> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified) return;
+  if (!isFirebaseConfigured || !user || user.isAnonymous) return;
   const uid = sanitizeSafeId(user.uid);
   const path = `public_profiles/${uid}`;
   try {
@@ -2829,6 +2983,7 @@ export async function updateCloudPresence(
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
+    if (!user.emailVerified && isFirestorePermissionError(error)) return;
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
@@ -2861,6 +3016,19 @@ export async function fetchAllCloudUsersDirect(): Promise<DirectCloudUsersResult
     return { users: [], permissionError: false, errorMessage: null };
   }
   const myUid = auth.currentUser.uid;
+  const myEmail = (auth.currentUser.email || '').trim().toLowerCase();
+  const myPhoneNorm = auth.currentUser.phoneNumber
+    ? normalizePhonePlus27(auth.currentUser.phoneNumber)
+    : '';
+  const isSelfMapped = (mapped: CloudPublicProfile): boolean => {
+    if (mapped.uid === myUid || mapped.id === myUid || mapped.firebaseUid === myUid) return true;
+    const mappedEmail = (mapped.email || '').trim().toLowerCase();
+    if (myEmail && mappedEmail && mappedEmail === myEmail) return true;
+    if (myPhoneNorm && mapped.phone && normalizePhonePlus27(mapped.phone) === myPhoneNorm) {
+      return true;
+    }
+    return false;
+  };
   const merged = new Map<string, CloudPublicProfile>();
   let permissionError = false;
   let errorMessage: string | null = null;
@@ -2869,7 +3037,7 @@ export async function fetchAllCloudUsersDirect(): Promise<DirectCloudUsersResult
     const usersSnap = await getDocs(collection(db, 'users'));
     usersSnap.docs.forEach((d) => {
       const mapped = mapDocToCloudPublicProfile(d.id, d.data());
-      if (mapped.uid !== myUid && mapped.id !== myUid) {
+      if (!isSelfMapped(mapped)) {
         merged.set(mapped.id, mapped);
       }
     });
@@ -2884,7 +3052,7 @@ export async function fetchAllCloudUsersDirect(): Promise<DirectCloudUsersResult
     const publicSnap = await getDocs(collection(db, 'public_profiles'));
     publicSnap.docs.forEach((d) => {
       const mapped = mapDocToCloudPublicProfile(d.id, d.data());
-      if (mapped.uid !== myUid && mapped.id !== myUid && !merged.has(mapped.id)) {
+      if (!isSelfMapped(mapped) && !merged.has(mapped.id)) {
         merged.set(mapped.id, mapped);
       }
     });
@@ -2909,6 +3077,8 @@ export function subscribeAllCloudUsersDirect(
     return () => {};
   }
   const myUid = user.uid;
+  const myEmail = (user.email || '').trim().toLowerCase();
+  const myPhoneNorm = user.phoneNumber ? normalizePhonePlus27(user.phoneNumber) : '';
   try {
     return onSnapshot(
       collection(db, 'users'),
@@ -2917,7 +3087,15 @@ export function subscribeAllCloudUsersDirect(
         const list: CloudPublicProfile[] = [];
         snapshot.docs.forEach((d) => {
           const mapped = mapDocToCloudPublicProfile(d.id, d.data());
-          if (mapped.uid !== myUid && mapped.id !== myUid) {
+          const mappedEmail = (mapped.email || '').trim().toLowerCase();
+          const mappedPhoneNorm = mapped.phone ? normalizePhonePlus27(mapped.phone) : '';
+          if (
+            mapped.uid !== myUid &&
+            mapped.id !== myUid &&
+            mapped.firebaseUid !== myUid &&
+            !(myEmail && mappedEmail && mappedEmail === myEmail) &&
+            !(myPhoneNorm && mappedPhoneNorm && mappedPhoneNorm === myPhoneNorm)
+          ) {
             list.push(mapped);
           }
         });
@@ -3366,12 +3544,17 @@ export async function searchCloudMembers(
 
   const qLower = trimmed.toLowerCase();
   const tokens = qLower.split(/\s+/).filter(Boolean);
+  const myEmailLower = (user.email || '').trim().toLowerCase();
   const myPhoneNorm = user.phoneNumber ? normalizePhonePlus27(user.phoneNumber) : '';
   const directResult = await fetchAllCloudUsersDirect();
   const directory = directResult.users;
   const scored = directory
     .filter((entry) => {
       if (entry.uid === user.uid || entry.firebaseUid === user.uid || entry.id === user.uid) {
+        return false;
+      }
+      const entryEmail = (entry.email || '').trim().toLowerCase();
+      if (myEmailLower && entryEmail && entryEmail === myEmailLower) {
         return false;
       }
       if (myPhoneNorm && entry.phone && normalizePhonePlus27(entry.phone) === myPhoneNorm) {
@@ -3507,12 +3690,24 @@ export function subscribeCloudPublicDirectory(
     return () => {};
   }
   const path = 'public_profiles';
+  const myUid = user.uid;
+  const myEmail = (user.email || '').trim().toLowerCase();
+  const myPhoneNorm = user.phoneNumber ? normalizePhonePlus27(user.phoneNumber) : '';
   return onSnapshot(
     collection(db, path),
     (snapshot) => {
-      const list: CloudPublicProfile[] = snapshot.docs.map((d) =>
-        mapDocToCloudPublicProfile(d.id, d.data())
-      );
+      const list: CloudPublicProfile[] = snapshot.docs
+        .map((d) => mapDocToCloudPublicProfile(d.id, d.data()))
+        .filter((mapped) => {
+          if (mapped.uid === myUid || mapped.id === myUid || mapped.firebaseUid === myUid) {
+            return false;
+          }
+          const mappedEmail = (mapped.email || '').trim().toLowerCase();
+          if (myEmail && mappedEmail && mappedEmail === myEmail) return false;
+          const mappedPhoneNorm = mapped.phone ? normalizePhonePlus27(mapped.phone) : '';
+          if (myPhoneNorm && mappedPhoneNorm && mappedPhoneNorm === myPhoneNorm) return false;
+          return true;
+        });
       onProfiles(list);
     },
     () => {
@@ -3555,7 +3750,7 @@ export function extractPeerUidFromChatId(chatId: string, myUid: string): string 
   return cleanId.split('_').find((part) => part && part !== cleanMy) || '';
 }
 
-function normalizeToCanonicalChatId(rawThreadId: string, myUid: string): string {
+export function normalizeToCanonicalChatId(rawThreadId: string, myUid: string): string {
   const safe = sanitizeSafeId(rawThreadId);
   if (!safe) return '';
   if (safe.startsWith('chat-')) {
@@ -4729,7 +4924,7 @@ export function subscribeCloudCallSignals(
   onSignal: (signal: CloudCallSignal) => void
 ): Unsubscribe {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified) return () => {};
+  if (!isFirebaseConfigured || !user || user.isAnonymous) return () => {};
   const path = 'callSignals';
   const q = query(collection(db, path), where('toUid', '==', user.uid), limit(25));
   return onSnapshot(
@@ -4773,7 +4968,7 @@ export async function sendCloudCallSignal(params: {
   candidate?: RTCIceCandidateInit;
 }): Promise<void> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified) return;
+  if (!isFirebaseConfigured || !user || user.isAnonymous) return;
   const toUid = sanitizeSafeId(params.toUid);
   if (!toUid || toUid === user.uid) return;
   const path = 'callSignals';
@@ -4815,7 +5010,7 @@ export async function sendCloudCallSignal(params: {
 
 export async function deleteCloudCallSignal(signalId: string): Promise<void> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified || !signalId) return;
+  if (!isFirebaseConfigured || !user || user.isAnonymous || !signalId) return;
   const safeId = sanitizeSafeId(signalId);
   try {
     await deleteDoc(doc(db, 'callSignals', safeId));
@@ -4838,7 +5033,7 @@ export async function createCloudCallSession(params: {
   offer: RTCSessionDescriptionInit;
 }): Promise<boolean> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified) return false;
+  if (!isFirebaseConfigured || !user || user.isAnonymous) return false;
   const callerUid = sanitizeSafeId(user.uid);
   const calleeUid = sanitizeSafeId(params.calleeUid);
   if (!calleeUid || calleeUid === callerUid) return false;
@@ -4893,7 +5088,7 @@ export async function answerCloudCallSession(
   callType: CallType
 ): Promise<boolean> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified || !callId || !answer?.sdp) return false;
+  if (!isFirebaseConfigured || !user || user.isAnonymous || !callId || !answer?.sdp) return false;
   const safeCallId = sanitizeSafeId(callId);
   const path = `calls/${safeCallId}`;
   try {
@@ -4918,7 +5113,7 @@ export async function updateCloudCallSessionStatus(
   status: 'declined' | 'ended' | 'missed'
 ): Promise<boolean> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified || !callId) return false;
+  if (!isFirebaseConfigured || !user || user.isAnonymous || !callId) return false;
   const safeCallId = sanitizeSafeId(callId);
   try {
     await updateDoc(doc(db, 'calls', safeCallId), {
@@ -4938,7 +5133,7 @@ export async function addCloudCallIceCandidate(
   candidate: RTCIceCandidateInit
 ): Promise<void> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified || !callId || !candidate?.candidate) return;
+  if (!isFirebaseConfigured || !user || user.isAnonymous || !callId || !candidate?.candidate) return;
   const safeCallId = sanitizeSafeId(callId);
   const sub = role === 'caller' ? 'callerCandidates' : 'calleeCandidates';
   try {
@@ -4981,9 +5176,9 @@ export function subscribeIncomingCloudCalls(
   onIncomingCall: (session: CloudCallSession) => void
 ): Unsubscribe {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified) return () => {};
+  if (!isFirebaseConfigured || !user || user.isAnonymous) return () => {};
   const path = 'calls';
-  const q = query(collection(db, path), where('calleeUid', '==', user.uid), limit(25));
+  const q = query(collection(db, path), where('calleeUid', '==', user.uid), limit(100));
   const seenCallIds = new Set<string>();
   return onSnapshot(
     q,
@@ -4991,7 +5186,10 @@ export function subscribeIncomingCloudCalls(
       const now = Date.now();
       snapshot.docs.forEach((d) => {
         const data = d.data();
-        if (data.status !== 'ringing') return;
+        if (data.status !== 'ringing') {
+          seenCallIds.delete(d.id);
+          return;
+        }
         if (seenCallIds.has(d.id)) return;
         const session = mapCloudCallSession(d.id, data);
         if (!session) return;
@@ -5011,7 +5209,7 @@ export function subscribeCloudMissedCalls(
   onMissedCalls: (missed: CloudCallSession[]) => void
 ): Unsubscribe {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified) return () => {};
+  if (!isFirebaseConfigured || !user || user.isAnonymous) return () => {};
   const path = 'calls';
   const q = query(collection(db, path), where('calleeUid', '==', user.uid), limit(40));
   return onSnapshot(
@@ -5045,7 +5243,7 @@ export function subscribeCloudMissedCalls(
 
 export async function fetchCloudMissedCalls(sinceMs = 0): Promise<CloudCallSession[]> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified) return [];
+  if (!isFirebaseConfigured || !user || user.isAnonymous) return [];
   const path = 'calls';
   try {
     const q = query(collection(db, path), where('calleeUid', '==', user.uid), limit(40));
@@ -5089,9 +5287,9 @@ export async function fetchCloudCallSessionById(callId: string): Promise<CloudCa
 
 export async function fetchActiveIncomingCloudCall(): Promise<CloudCallSession | null> {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified) return null;
+  if (!isFirebaseConfigured || !user || user.isAnonymous) return null;
   try {
-    const q = query(collection(db, 'calls'), where('calleeUid', '==', user.uid), limit(15));
+    const q = query(collection(db, 'calls'), where('calleeUid', '==', user.uid), limit(100));
     const snap = await getDocs(q);
     const now = Date.now();
     const ringing: CloudCallSession[] = [];
@@ -5115,7 +5313,7 @@ export function subscribeCloudCallSession(
   onUpdate: (session: CloudCallSession) => void
 ): Unsubscribe {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified || !callId) return () => {};
+  if (!isFirebaseConfigured || !user || user.isAnonymous || !callId) return () => {};
   const safeCallId = sanitizeSafeId(callId);
   const path = `calls/${safeCallId}`;
   return onSnapshot(
@@ -5137,7 +5335,7 @@ export function subscribeCloudCallCandidates(
   onCandidate: (candidate: RTCIceCandidateInit) => void
 ): Unsubscribe {
   const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified || !callId) return () => {};
+  if (!isFirebaseConfigured || !user || user.isAnonymous || !callId) return () => {};
   const safeCallId = sanitizeSafeId(callId);
   const sub = remoteRole === 'caller' ? 'callerCandidates' : 'calleeCandidates';
   const path = `calls/${safeCallId}/${sub}`;
@@ -6838,7 +7036,15 @@ export async function sendCloudFriendRequest(input: {
   receiverId: string;
   senderName: string;
   senderSchool?: string;
-}): Promise<{ ok: true; request: CloudFriendRequestDoc } | { ok: false; error: string }> {
+}): Promise<
+  | { ok: true; request: CloudFriendRequestDoc }
+  | {
+      ok: false;
+      error: string;
+      reason?: 'already_friends' | 'already_pending' | 'incoming_pending';
+      request?: CloudFriendRequestDoc;
+    }
+> {
   const fbUser = auth.currentUser;
   if (!isFirebaseConfigured || !fbUser) {
     return {
@@ -6857,8 +7063,10 @@ export async function sendCloudFriendRequest(input: {
   const senderName = clampStr(input.senderName || 'SchoolStage Member', 100) || 'SchoolStage Member';
   const senderSchool = clampStr(input.senderSchool || '', 140);
   const requestId = buildFriendRequestDocId(senderId, receiverId);
+  const reverseRequestId = buildFriendRequestDocId(receiverId, senderId);
   const path = `${FRIEND_REQUESTS_COLLECTION}/${requestId}`;
   const reqRef = doc(db, FRIEND_REQUESTS_COLLECTION, requestId);
+  const reverseReqRef = doc(db, FRIEND_REQUESTS_COLLECTION, reverseRequestId);
 
   try {
     const blockState = await checkCloudBlockRelationship(receiverId);
@@ -6870,14 +7078,64 @@ export async function sendCloudFriendRequest(input: {
           : 'You cannot send a friend request to this member right now.',
       };
     }
-    const existing = await getDoc(reqRef).catch(() => null);
+
+    const [friendEdgeSnap, myUserSnap, existing, reverseExisting] = await Promise.all([
+      getDoc(doc(db, 'users', senderId, 'friends', receiverId)).catch(() => null),
+      getDoc(doc(db, 'users', senderId)).catch(() => null),
+      getDoc(reqRef).catch(() => null),
+      getDoc(reverseReqRef).catch(() => null),
+    ]);
+
+    const myFriendsArr =
+      myUserSnap?.exists() && Array.isArray(myUserSnap.data()?.friends)
+        ? (myUserSnap.data()?.friends as unknown[])
+        : [];
+    if (friendEdgeSnap?.exists() || myFriendsArr.includes(receiverId)) {
+      return {
+        ok: false,
+        reason: 'already_friends',
+        error: 'You are already friends with this member.',
+      };
+    }
+
+    if (reverseExisting?.exists()) {
+      const revData = reverseExisting.data() as Record<string, unknown>;
+      const revParsed = parseCloudFriendRequestSnap(reverseExisting.id, revData);
+      if (revData.status === 'accepted') {
+        return {
+          ok: false,
+          reason: 'already_friends',
+          error: 'You are already friends with this member.',
+        };
+      }
+      if (revData.status === 'pending') {
+        return {
+          ok: false,
+          reason: 'incoming_pending',
+          request: revParsed || undefined,
+          error: 'This member has already sent you a friend request.',
+        };
+      }
+    }
+
     if (existing?.exists()) {
-      const existingStatus = existing.data()?.status;
+      const existingData = existing.data() as Record<string, unknown>;
+      const existingStatus = existingData?.status;
+      const parsed = parseCloudFriendRequestSnap(existing.id, existingData);
+      if (existingStatus === 'accepted') {
+        return {
+          ok: false,
+          reason: 'already_friends',
+          error: 'You are already friends with this member.',
+        };
+      }
       if (existingStatus === 'pending') {
-        const parsed = parseCloudFriendRequestSnap(existing.id, existing.data() as Record<string, unknown>);
-        if (parsed) {
-          return { ok: true, request: parsed };
-        }
+        return {
+          ok: false,
+          reason: 'already_pending',
+          request: parsed || undefined,
+          error: 'Friend request already sent.',
+        };
       }
       if (existingStatus === 'declined') {
         await updateDoc(reqRef, {
@@ -6886,11 +7144,13 @@ export async function sendCloudFriendRequest(input: {
           senderSchool,
           updatedAt: serverTimestamp(),
         });
-      } else {
-        const parsed = parseCloudFriendRequestSnap(existing.id, existing.data() as Record<string, unknown>);
-        if (parsed) {
-          return { ok: true, request: parsed };
-        }
+      } else if (parsed) {
+        return {
+          ok: false,
+          reason: 'already_pending',
+          request: parsed,
+          error: 'Friend request already sent.',
+        };
       }
     } else {
       await setDoc(reqRef, {
@@ -7327,9 +7587,15 @@ export function subscribeCloudUserFriendsArray(
   return onSnapshot(
     doc(db, 'users', safeUid),
     (snap) => {
-      if (!snap.exists()) return;
+      if (!snap.exists()) {
+        onFriendUids([]);
+        return;
+      }
       const raw = snap.data()?.friends;
-      if (!Array.isArray(raw)) return;
+      if (!Array.isArray(raw)) {
+        onFriendUids([]);
+        return;
+      }
       const uids = Array.from(
         new Set(
           raw

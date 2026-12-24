@@ -216,6 +216,11 @@ self.addEventListener('message', (event) => {
   const msg = event.data;
   if (!msg) return;
 
+  if (msg.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+    return;
+  }
+
   if (msg.type === 'SCHOOLSTAGE_CLOSE_ALL_NOTIFICATIONS') {
     event.waitUntil(
       self.registration.getNotifications().then((notifications) => {

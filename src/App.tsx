@@ -207,6 +207,7 @@ import {
   markCloudMessagesDelivered,
   markCloudMessagesRead,
   markCloudThreadLatestDelivered,
+  normalizeToCanonicalChatId,
   removeCloudFriend,
   removeStaleChatRowFromFirestore,
   repairCloudChatLink,
@@ -534,6 +535,10 @@ export default function App() {
   const recordSavedFriendRef = useRef<
     ((entry: Partial<SavedFriendRecord> & { id: string }) => void) | null
   >(null);
+  const updateExistingSavedFriendMetaRef = useRef<
+    ((entry: Partial<SavedFriendRecord> & { id: string }) => void) | null
+  >(null);
+  const recentlyRemovedFriendIdsRef = useRef<Set<string>>(new Set());
   const [groups, setGroups] = useState<CommunityGroup[]>(() => {
     if (initialBootstrap.canOpenDirectlyToChats && initialBootstrap.snapshot?.id) {
       const cached = readCachedGroups(initialBootstrap.snapshot.id);
@@ -966,9 +971,70 @@ export default function App() {
     ]
   );
 
+  const updateExistingSavedFriendMeta = useCallback(
+    (entry: Partial<SavedFriendRecord> & { id: string }) => {
+      const myId = currentUserIdRef.current || currentUser.id;
+      const myFbUid = firebaseUidRef.current;
+      const rawPeerId = (entry.id || '').trim();
+      if (
+        !myId ||
+        !rawPeerId ||
+        rawPeerId === myId ||
+        (myFbUid && rawPeerId === myFbUid) ||
+        recentlyRemovedFriendIdsRef.current.has(rawPeerId)
+      ) {
+        return;
+      }
+      const existing = readSavedFriends(myId).find(
+        (f) => f.id === rawPeerId || f.friendId === rawPeerId
+      );
+      // Only update metadata for friends that are ALREADY saved; never resurrect unfriended peers or non-friends.
+      if (!existing) return;
+      const existingDir = directoryUsersRef.current.find((u) => u.id === rawPeerId);
+      const isGoodName = (val?: string) =>
+        Boolean(
+          val &&
+            val.trim() &&
+            val !== 'SchoolStage Friend' &&
+            val !== 'SchoolStage Member' &&
+            !val.includes('@')
+        );
+      const resolvedName = isGoodName(entry.name)
+        ? entry.name!.trim()
+        : isGoodName(existing.name)
+        ? existing.name
+        : isGoodName(existingDir?.fullName)
+        ? existingDir!.fullName!
+        : isGoodName(existingDir?.name)
+        ? existingDir!.name
+        : existing.name || 'SchoolStage Friend';
+      const nextList = upsertSavedFriend(myId, {
+        ...existing,
+        id: rawPeerId,
+        friendId: rawPeerId,
+        name: resolvedName,
+        school: (entry.school || existing.school || existingDir?.schoolName || '').trim(),
+        avatar:
+          entry.avatar && entry.avatar !== 'avatar-parent'
+            ? entry.avatar
+            : existing.avatar || existingDir?.avatarKey || 'avatar-parent',
+        lastMessage: (entry.lastMessage ?? existing.lastMessage ?? '').trim(),
+        lastTimestamp: Math.max(
+          existing.lastTimestamp || 0,
+          typeof entry.lastTimestamp === 'number' && Number.isFinite(entry.lastTimestamp)
+            ? Math.max(0, Math.floor(entry.lastTimestamp))
+            : 0
+        ),
+      });
+      setSavedFriends(nextList);
+    },
+    [currentUser.id]
+  );
+
   useEffect(() => {
     recordSavedFriendRef.current = recordSavedFriend;
-  }, [recordSavedFriend]);
+    updateExistingSavedFriendMetaRef.current = updateExistingSavedFriendMeta;
+  }, [recordSavedFriend, updateExistingSavedFriendMeta]);
 
   useEffect(() => {
     callSessionRef.current = callSession;
@@ -1862,7 +1928,7 @@ useEffect(() => {
                   : msg.kind === 'location'
                   ? `Location: ${msg.location?.placeName || 'Shared pin'}`
                   : msg.text || '';
-              recordSavedFriendRef.current?.({
+              updateExistingSavedFriendMetaRef.current?.({
                 id: msg.senderId,
                 name: senderUser?.fullName || senderUser?.name || msg.senderName,
                 school: senderUser?.schoolName || '',
@@ -2237,12 +2303,15 @@ useEffect(() => {
     },
     [showInAppBanner]
   );
+  const recordMissedCallAndNotifyRef = useRef(recordMissedCallAndNotify);
+  recordMissedCallAndNotifyRef.current = recordMissedCallAndNotify;
 
   // Register push / FCM service worker, unlock mobile audio on first touch, and listen for foreground pushes & SW notification actions
   useEffect(() => {
     void ensurePushServiceWorker();
     const handleFirstGesture = () => {
       silentUnlockAlertsAudio();
+      unlockAudioManager();
     };
     window.addEventListener('pointerdown', handleFirstGesture, { passive: true });
     window.addEventListener('touchstart', handleFirstGesture, { passive: true });
@@ -2934,10 +3003,22 @@ useEffect(() => {
   useEffect(() => {
     const unsub = subscribeCloudAuth((next) => {
       setCloudAuthState(next);
-      firebaseUidRef.current = next.firebaseUser?.emailVerified ? next.firebaseUser.uid : null;
+      firebaseUidRef.current =
+        next.firebaseUser && !next.firebaseUser.isAnonymous ? next.firebaseUser.uid : null;
     });
     return unsub;
   }, []);
+
+  // Track active calls so automatic service worker updates never interrupt a live call
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const isCallActive = Boolean(callSession);
+    window.__schoolstageActiveCall = isCallActive;
+    if (!isCallActive && window.__schoolstagePendingReload) {
+      window.__schoolstagePendingReload = false;
+      window.location.reload();
+    }
+  }, [callSession]);
 
   const handleConnectCloudSync = async () => {
     const res = await signInGoogleCloudSync();
@@ -3124,6 +3205,64 @@ useEffect(() => {
     currentUser.username,
   ]);
 
+  // Automatically publish live Online / Offline presence for every signed-in user on any phone
+  useEffect(() => {
+    const fbUser = cloudAuthState.firebaseUser;
+    if (
+      !cloudAuthState.authReady ||
+      !fbUser ||
+      fbUser.isAnonymous ||
+      !isAuthenticated ||
+      !currentUser.id
+    ) {
+      return;
+    }
+    const hideOnline = Boolean(currentUser.hideOnlineStatus);
+    const publishPresence = (online: boolean) => {
+      void updateCloudPresence(online && !hideOnline, hideOnline).catch(() => {});
+    };
+
+    const isVisible = typeof document === 'undefined' || document.visibilityState === 'visible';
+    const isNetOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+    publishPresence(isVisible && isNetOnline);
+
+    const handleVisibility = () => {
+      publishPresence(
+        document.visibilityState === 'visible' &&
+          (typeof navigator === 'undefined' || navigator.onLine !== false)
+      );
+    };
+    const handleOnline = () => {
+      publishPresence(typeof document === 'undefined' || document.visibilityState === 'visible');
+    };
+    const handleOffline = () => {
+      publishPresence(false);
+    };
+    const handleUnload = () => {
+      publishPresence(false);
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('pagehide', handleUnload);
+    window.addEventListener('beforeunload', handleUnload);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('pagehide', handleUnload);
+      window.removeEventListener('beforeunload', handleUnload);
+    };
+  }, [
+    cloudAuthState.authReady,
+    cloudAuthState.firebaseUser,
+    isAuthenticated,
+    currentUser.id,
+    currentUser.hideOnlineStatus,
+  ]);
+
   // Live Firestore global users subscription (runs for any authenticated Firebase user)
   useEffect(() => {
     const fbUser = cloudAuthState.firebaseUser;
@@ -3132,17 +3271,30 @@ useEffect(() => {
     }
     const myFbUid = fbUser.uid;
     const myLocalId = currentUser.id;
+    const myEmailLower = (fbUser.email || currentUser.email || '').trim().toLowerCase();
+    const myPhoneNorm = (currentUser.phone || fbUser.phoneNumber)
+      ? normalizePhonePlus27(currentUser.phone || fbUser.phoneNumber || '')
+      : '';
+    const isSelfCloudProfile = (p: CloudPublicProfile) => {
+      if (p.firebaseUid === myFbUid || p.id === myFbUid || p.uid === myFbUid || p.id === myLocalId) {
+        return true;
+      }
+      const pEmail = (p.email || '').trim().toLowerCase();
+      if (myEmailLower && pEmail && pEmail === myEmailLower) return true;
+      if (myPhoneNorm && p.phone && normalizePhonePlus27(p.phone) === myPhoneNorm) return true;
+      return false;
+    };
     const mySchoolLower = (currentUser.schoolName || '').trim().toLowerCase();
 
     const unsubDirect = subscribeAllCloudUsersDirect((cloudProfiles) => {
       cloudProfiles.forEach((p) => {
-        if (p.firebaseUid !== myFbUid) cloudDirectoryIdsRef.current.add(p.firebaseUid);
+        if (!isSelfCloudProfile(p)) cloudDirectoryIdsRef.current.add(p.firebaseUid);
       });
       setDirectoryUsers((prev) => {
         const prevMap = new Map(prev.map((u) => [u.id, u]));
         const next = [...prev];
         for (const p of cloudProfiles) {
-          if (p.firebaseUid === myFbUid) continue;
+          if (isSelfCloudProfile(p)) continue;
           if (currentUser.blockedUserIds.includes(p.firebaseUid)) continue;
           const mapped = discoveryToUserProfile(p, prevMap.get(p.firebaseUid), myLocalId);
           const idx = next.findIndex((u) => u.id === p.firebaseUid);
@@ -3285,6 +3437,7 @@ useEffect(() => {
         ...latestSubFriendIds,
         ...latestArrFriendIds,
       ]);
+      recentlyRemovedFriendIdsRef.current.forEach((removedId) => liveSet.delete(removedId));
       const localList = readSavedFriends(myLocalId);
       const prunedLocal = localList.filter((f) => liveSet.has(f.id) || (f.friendId ? liveSet.has(f.friendId) : false));
       if (prunedLocal.length !== localList.length) {
@@ -3728,11 +3881,30 @@ useEffect(() => {
 
     const runReconnectDeliverySweep = () => {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      const openId = openPrivateChatIdRef.current;
       trackedThreads.forEach((clearedAtMs, threadId) => {
-        if (threadId !== openPrivateChatIdRef.current) {
+        if (threadId === openId) {
+          if (
+            activeTabRef.current === 'chats' &&
+            (typeof document === 'undefined' || document.visibilityState === 'visible')
+          ) {
+            const latest = latestCloudThreadMsgsRef.current;
+            if (latest && latest.threadId === openId) {
+              void markCloudMessagesRead(openId, latest.msgs);
+            }
+          }
+        } else {
           void markCloudThreadLatestDelivered(threadId, clearedAtMs);
         }
       });
+      if (
+        !callSessionRef.current &&
+        !fbUser.isAnonymous &&
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'visible'
+      ) {
+        void tryOpenAndAnswerIncomingCallRef.current?.(null, false);
+      }
     };
 
     const handleVisibilitySweep = () => {
@@ -3837,7 +4009,7 @@ useEffect(() => {
       for (const ct of cloudThreads) {
         const peerUid = ct.participantIds.find((pid) => pid !== myFbUid);
         if (peerUid) {
-          recordSavedFriendRef.current?.({
+          updateExistingSavedFriendMetaRef.current?.({
             id: peerUid,
             lastMessage: ct.lastMessageText || '',
             lastTimestamp: ct.updatedAtMs || 0,
@@ -3855,7 +4027,7 @@ useEffect(() => {
                 ? prev.map((u) => (u.id === peerProfile.firebaseUid ? mapped : u))
                 : [mapped, ...prev];
             });
-            recordSavedFriendRef.current?.({
+            updateExistingSavedFriendMetaRef.current?.({
               id: peerProfile.firebaseUid,
               name: peerProfile.fullName || peerProfile.name,
               school: peerProfile.schoolName || '',
@@ -3909,7 +4081,7 @@ useEffect(() => {
                     ? `Shared song: ${latestIncoming.fileName || 'Audio track'}`
                     : latestIncoming.text || 'New message';
                 const senderTitle = latestIncoming.senderName || 'New Message';
-                recordSavedFriendRef.current?.({
+                updateExistingSavedFriendMetaRef.current?.({
                   id: latestIncoming.senderId,
                   name: latestIncoming.senderName,
                   avatar: latestIncoming.senderAvatarKey || 'avatar-parent',
@@ -4099,8 +4271,11 @@ useEffect(() => {
           if (u.id !== myLocalId) return u;
           const blockedSet = new Set([...u.blockedUserIds, ...blockedPeerUids]);
           const mergedAccepted = Array.from(
-            new Set([...u.acceptedContactIds, ...acceptedPeerUids])
-          ).filter((id) => !blockedSet.has(id));
+            new Set([
+              ...u.acceptedContactIds,
+              ...acceptedPeerUids.filter((id) => !recentlyRemovedFriendIdsRef.current.has(id)),
+            ])
+          ).filter((id) => !blockedSet.has(id) && !recentlyRemovedFriendIdsRef.current.has(id));
           return {
             ...u,
             acceptedContactIds: mergedAccepted,
@@ -4126,16 +4301,30 @@ useEffect(() => {
       }
     });
 
+    const myEmailLower = (fbUser.email || currentUser.email || '').trim().toLowerCase();
+    const myPhoneNorm = (currentUser.phone || fbUser.phoneNumber)
+      ? normalizePhonePlus27(currentUser.phone || fbUser.phoneNumber || '')
+      : '';
+    const isSelfCloudProfile = (p: CloudPublicProfile) => {
+      if (p.firebaseUid === myFbUid || p.id === myFbUid || p.uid === myFbUid || p.id === myLocalId) {
+        return true;
+      }
+      const pEmail = (p.email || '').trim().toLowerCase();
+      if (myEmailLower && pEmail && pEmail === myEmailLower) return true;
+      if (myPhoneNorm && p.phone && normalizePhonePlus27(p.phone) === myPhoneNorm) return true;
+      return false;
+    };
+
     const mergeCloudProfiles = (cloudProfiles: CloudPublicProfile[]) => {
       cloudProfiles.forEach((p) => {
-        if (p.firebaseUid !== myFbUid) cloudDirectoryIdsRef.current.add(p.firebaseUid);
+        if (!isSelfCloudProfile(p)) cloudDirectoryIdsRef.current.add(p.firebaseUid);
       });
 
       setDirectoryUsers((prev) => {
         const prevMap = new Map(prev.map((u) => [u.id, u]));
         const next = [...prev];
         for (const p of cloudProfiles) {
-          if (p.firebaseUid === myFbUid) continue;
+          if (isSelfCloudProfile(p)) continue;
           if (currentUser.blockedUserIds.includes(p.firebaseUid)) continue;
           const mapped = discoveryToUserProfile(p, prevMap.get(p.firebaseUid), myLocalId);
           const idx = next.findIndex((u) => u.id === p.firebaseUid);
@@ -4151,7 +4340,7 @@ useEffect(() => {
       if (mySchoolLower) {
         const cloudSameSchool = cloudProfiles.filter(
           (p) =>
-            p.firebaseUid !== myFbUid &&
+            !isSelfCloudProfile(p) &&
             p.schoolLower &&
             p.schoolLower === mySchoolLower &&
             !currentUser.blockedUserIds.includes(p.firebaseUid)
@@ -4190,6 +4379,23 @@ useEffect(() => {
     const unsubYoungStars = subscribeCloudYoungStarPages((starsList) => {
       setCloudYoungStars(starsList);
     });
+
+    return () => {
+      unsubContacts();
+      unsubDir();
+      unsubDirectUsers();
+      unsubStatuses();
+      unsubYoungStars();
+    };
+  }, [cloudAuthState.authReady, cloudAuthState.firebaseUser, isAuthenticated, currentUser.id, currentUser.schoolName]);
+
+  // Live Cloud Firestore calling & missed-call listeners for ALL non-anonymous users
+  // (including phone-auth / non-emailVerified accounts) so every phone receives calls & ringtones.
+  useEffect(() => {
+    const fbUser = cloudAuthState.firebaseUser;
+    if (!cloudAuthState.authReady || !fbUser || fbUser.isAnonymous || !isAuthenticated || !currentUser.id) {
+      return;
+    }
 
     const unsubCalls = subscribeCloudCallSignals(async (sig) => {
       await deleteCloudCallSignal(sig.id);
@@ -4371,16 +4577,11 @@ useEffect(() => {
     });
 
     return () => {
-      unsubContacts();
-      unsubDir();
-      unsubDirectUsers();
-      unsubStatuses();
-      unsubYoungStars();
       unsubCalls();
       unsubIncomingCloudCalls();
       unsubCloudMissedCalls();
     };
-  }, [cloudAuthState.authReady, cloudAuthState.firebaseUser, isAuthenticated, currentUser.id, currentUser.schoolName, recordMissedCallAndNotify]);
+  }, [cloudAuthState.authReady, cloudAuthState.firebaseUser, isAuthenticated, currentUser.id, recordMissedCallAndNotify]);
 
   // Unified handler to open and optionally auto-answer an incoming call from push/URL/visibility events
   const tryOpenAndAnswerIncomingCall = useCallback(
@@ -4951,6 +5152,17 @@ useEffect(() => {
     }
   }, [cloudAuthState.authReady, cloudAuthState.firebaseUser, isAuthenticated, privateChats, openCloudThreadId, currentUser.id]);
 
+  // Immediately upgrade messages to blue-tick Read when returning to the Chats tab with an open thread
+  useEffect(() => {
+    if (activeTab !== 'chats' || !openCloudThreadId) return;
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+    const latest = latestCloudThreadMsgsRef.current;
+    if (latest && latest.threadId === openCloudThreadId) {
+      void markCloudMessagesRead(openCloudThreadId, latest.msgs);
+      void closeSchoolStageNotification(`msg-${openCloudThreadId}`);
+    }
+  }, [activeTab, openCloudThreadId]);
+
   // Call audio tones & 30-second unanswered call timeout:
   // - Receiver: loops incoming ringtone ONLY while status === 'ringing', listens to Firestore
   //   call status if not already subscribed, and clears tones/notifications on missed/ended/declined.
@@ -5004,7 +5216,7 @@ useEffect(() => {
         }
         cleanupCallMedia();
         setCallSession(null);
-        recordMissedCallAndNotify({
+        recordMissedCallAndNotifyRef.current({
           id: activeCallId,
           peerUserId,
           peerName,
@@ -5041,7 +5253,7 @@ useEffect(() => {
             cleanupCallMedia();
             setCallSession(null);
             if (wasRingingUnanswered) {
-              recordMissedCallAndNotify({
+              recordMissedCallAndNotifyRef.current({
                 id: active.callId,
                 peerUserId: active.peerUserId,
                 peerName: active.peerName,
@@ -5132,7 +5344,6 @@ useEffect(() => {
     callSession?.peerUserId,
     callSession?.targetId,
     callSession?.targetType,
-    recordMissedCallAndNotify,
   ]);
 
   const appendAudit = (action: string, target: string, actor?: { name: string; role: UserRole | 'System Guard' }) => {
@@ -6675,6 +6886,16 @@ useEffect(() => {
         )
       : undefined;
 
+    if (
+      peerIdForSave &&
+      (peerIdForSave === currentUser.id ||
+        (firebaseUidRef.current && peerIdForSave === firebaseUidRef.current) ||
+        peerIdForSave === myCloudUid)
+    ) {
+      showToast('You cannot send messages to your own account.');
+      return;
+    }
+
     if (peerIdForSave) {
       if (currentUser.blockedUserIds.includes(peerIdForSave)) {
         showToast('You have blocked this member. Unblock them first to send messages.');
@@ -6717,7 +6938,7 @@ useEffect(() => {
     });
 
     if (peerIdForSave) {
-      recordSavedFriend({
+      updateExistingSavedFriendMeta({
         id: peerIdForSave,
         friendId: peerIdForSave,
         name:
@@ -7068,24 +7289,42 @@ useEffect(() => {
   };
 
   const handleOpenChatThread = useCallback((chatId: string | null) => {
-    openPrivateChatIdRef.current = chatId;
-    setOpenCloudThreadId(chatId && isSharedCloudChatId(chatId) ? chatId : null);
-    if (!chatId) return;
+    const myFbUid = firebaseUidRef.current || '';
+    const canonicalChatId =
+      chatId && isSharedCloudChatId(chatId) && myFbUid
+        ? normalizeToCanonicalChatId(chatId, myFbUid) || chatId
+        : chatId;
+    openPrivateChatIdRef.current = canonicalChatId;
+    setOpenCloudThreadId(
+      canonicalChatId && isSharedCloudChatId(canonicalChatId) ? canonicalChatId : null
+    );
+    if (!canonicalChatId) return;
     clearAllSchoolStageNotifications();
-    void closeSchoolStageNotification(`msg-${chatId}`);
-    void closeSchoolStageNotification(chatId);
+    void closeSchoolStageNotification(`msg-${canonicalChatId}`);
+    void closeSchoolStageNotification(canonicalChatId);
     setPrivateChats((prev) => {
-      const target = prev.find((c) => c.id === chatId);
+      const target = prev.find((c) => c.id === canonicalChatId || c.id === chatId);
       if (!target || target.unreadCount === 0) return prev;
-      return prev.map((c) => (c.id === chatId ? { ...c, unreadCount: 0 } : c));
+      return prev.map((c) =>
+        c.id === canonicalChatId || c.id === chatId ? { ...c, unreadCount: 0 } : c
+      );
     });
+    if (
+      isSharedCloudChatId(canonicalChatId) &&
+      (typeof document === 'undefined' || document.visibilityState === 'visible')
+    ) {
+      const latest = latestCloudThreadMsgsRef.current;
+      if (latest && latest.threadId === canonicalChatId) {
+        void markCloudMessagesRead(canonicalChatId, latest.msgs);
+      }
+    }
     const token = authSessionTokenRef.current;
     if (
       token &&
-      !isSharedCloudChatId(chatId) &&
+      !isSharedCloudChatId(canonicalChatId) &&
       (typeof document === 'undefined' || document.visibilityState === 'visible')
     ) {
-      fetch(`/api/chats/${encodeURIComponent(chatId)}/read`, {
+      fetch(`/api/chats/${encodeURIComponent(canonicalChatId)}/read`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       }).catch(() => {});
@@ -7479,6 +7718,9 @@ useEffect(() => {
       status: 'ringing',
       createdAtMs: Date.now(),
     });
+    if (readSoundPrefs().soundEnabled) {
+      startOutgoingRingback();
+    }
 
     const stream = await acquireUserMedia(callType === 'video', 'user');
     localStreamRef.current = stream;
@@ -7918,6 +8160,7 @@ useEffect(() => {
             ...updated,
           ];
         });
+        recentlyRemovedFriendIdsRef.current.delete(req.fromUserId);
         void fetchCloudPublicProfileByUid(req.fromUserId).then((peerProfile) => {
           if (!peerProfile) return;
           cloudDirectoryIdsRef.current.add(peerProfile.firebaseUid);
@@ -8115,14 +8358,36 @@ useEffect(() => {
   const handleSendContactRequest = async (toUserId: string) => {
     const target = directoryUsers.find((u) => u.id === toUserId);
     if (!target) return;
+    const myFbUid = cloudAuthState.firebaseUser?.uid || firebaseUidRef.current || '';
+    if (toUserId === currentUser.id || (myFbUid && toUserId === myFbUid)) return;
     if (currentUser.blockedUserIds.includes(toUserId)) {
       showToast(`${target.name} is blocked. Unblock them first to send a friend request.`);
       return;
     }
 
+    const isAlreadyFriend =
+      currentUser.acceptedContactIds.includes(toUserId) ||
+      (currentUser.friends || []).includes(toUserId) ||
+      savedFriends.some((f) => f.id === toUserId || f.friendId === toUserId);
+    if (isAlreadyFriend) {
+      showToast(`You are already friends with ${target.name}.`);
+      return;
+    }
+
+    const incomingPending = contactRequests.find(
+      (r) =>
+        r.fromUserId === toUserId &&
+        (r.toUserId === currentUser.id || (myFbUid && r.toUserId === myFbUid)) &&
+        r.status === 'pending'
+    );
+    if (incomingPending) {
+      await handleRespondContactRequest(incomingPending.id, 'accepted');
+      return;
+    }
+
     const alreadyPending = contactRequests.some(
       (r) =>
-        r.fromUserId === currentUser.id &&
+        (r.fromUserId === currentUser.id || (myFbUid && r.fromUserId === myFbUid)) &&
         r.toUserId === toUserId &&
         r.status === 'pending' &&
         (r.source === 'firestore' || !cloudFriendRequestsReady)
@@ -8147,6 +8412,30 @@ useEffect(() => {
             : [{ ...mapped, fromUserId: currentUser.id }, ...prev]
         );
         showToast(`Friend request sent to ${target.name}!`);
+        return;
+      }
+      if (cloudResult.reason === 'already_pending' && cloudResult.request) {
+        const mapped = mapCloudFriendRequestToContactRequest(cloudResult.request);
+        setContactRequests((prev) =>
+          prev.some((r) => r.id === mapped.id)
+            ? prev.map((r) => (r.id === mapped.id ? { ...mapped, fromUserId: currentUser.id } : r))
+            : [{ ...mapped, fromUserId: currentUser.id }, ...prev]
+        );
+        showToast(`Friend request already sent to ${target.name}.`);
+        return;
+      }
+      if (cloudResult.reason === 'incoming_pending' && cloudResult.request) {
+        const mapped = mapCloudFriendRequestToContactRequest(cloudResult.request);
+        setContactRequests((prev) =>
+          prev.some((r) => r.id === mapped.id)
+            ? prev
+            : [{ ...mapped, toUserId: currentUser.id }, ...prev]
+        );
+        showToast(`${target.name} has already sent you a friend request!`);
+        return;
+      }
+      if (cloudResult.reason === 'already_friends') {
+        showToast(`You are already friends with ${target.name}.`);
         return;
       }
       showToast(cloudResult.error || `Could not send friend request to ${target.name}.`);
@@ -8187,7 +8476,23 @@ useEffect(() => {
   };
 
   const handleConnectDiscoveryUser = async (user: DiscoveryUser, openChat = false) => {
-    if (user.id === currentUser.id) return;
+    const myFbUid = cloudAuthState.firebaseUser?.uid || firebaseUidRef.current || '';
+    const myEmailLower = (cloudAuthState.firebaseUser?.email || currentUser.email || '')
+      .trim()
+      .toLowerCase();
+    const myPhoneNorm = (currentUser.phone || cloudAuthState.firebaseUser?.phoneNumber)
+      ? normalizePhonePlus27(
+          currentUser.phone || cloudAuthState.firebaseUser?.phoneNumber || ''
+        )
+      : '';
+    if (
+      user.id === currentUser.id ||
+      (myFbUid && (user.id === myFbUid || user.uid === myFbUid)) ||
+      (myEmailLower && user.email && user.email.trim().toLowerCase() === myEmailLower) ||
+      (myPhoneNorm && user.phone && normalizePhonePlus27(user.phone) === myPhoneNorm)
+    ) {
+      return;
+    }
     if (currentUser.blockedUserIds.includes(user.id)) {
       showToast(`${user.name} is currently blocked. Unblock them first to connect.`);
       return;
@@ -8356,47 +8661,64 @@ useEffect(() => {
                 : [repairedPeerProfile, ...withoutOld];
             });
 
-            if (activePeerUid !== user.id) {
-              setSavedFriends((prev) => {
-                const filtered = prev.filter((f) => f.id !== user.id && f.id !== activePeerUid);
-                const existingOld = prev.find((f) => f.id === user.id || f.id === activePeerUid);
-                const nextList = [
-                  {
-                    id: activePeerUid,
-                    friendId: activePeerUid,
-                    name: resolvedName,
-                    handle: activeProfile?.username || existingOld?.handle || '',
-                    school: activeProfile?.schoolName || existingOld?.school || resolvedSchool,
-                    avatar: resolvedPeerAvatar,
-                    lastMessage: existingOld?.lastMessage || '',
-                    lastTimestamp: existingOld?.lastTimestamp || Date.now(),
-                  },
-                  ...filtered,
-                ];
-                writeSavedFriends(currentUser.id, nextList);
-                return nextList;
-              });
-            }
+            const wasAlreadyFriend =
+              !recentlyRemovedFriendIdsRef.current.has(user.id) &&
+              !recentlyRemovedFriendIdsRef.current.has(activePeerUid) &&
+              (currentUser.acceptedContactIds.includes(user.id) ||
+                currentUser.acceptedContactIds.includes(activePeerUid) ||
+                (currentUser.friends || []).includes(user.id) ||
+                (currentUser.friends || []).includes(activePeerUid) ||
+                savedFriends.some(
+                  (f) =>
+                    f.id === user.id ||
+                    f.friendId === user.id ||
+                    f.id === activePeerUid ||
+                    f.friendId === activePeerUid
+                ));
 
-            updateCurrentUser((u) => ({
-              ...u,
-              acceptedContactIds: Array.from(
-                new Set([
-                  ...u.acceptedContactIds.filter((id) => id !== user.id || id === activePeerUid),
-                  activePeerUid,
-                ])
-              ),
-            }));
-            recordSavedFriend({
-              id: activePeerUid,
-              friendId: activePeerUid,
-              name: resolvedName,
-              handle: activeProfile?.username || user.username || '',
-              school: activeProfile?.schoolName || resolvedSchool,
-              avatar: resolvedPeerAvatar,
-              lastTimestamp: Date.now(),
-            });
-            syncCloudContactEdge(activePeerUid, 'accepted').catch(() => {});
+            if (wasAlreadyFriend) {
+              if (activePeerUid !== user.id) {
+                setSavedFriends((prev) => {
+                  const filtered = prev.filter((f) => f.id !== user.id && f.id !== activePeerUid);
+                  const existingOld = prev.find((f) => f.id === user.id || f.id === activePeerUid);
+                  const nextList = [
+                    {
+                      id: activePeerUid,
+                      friendId: activePeerUid,
+                      name: resolvedName,
+                      handle: activeProfile?.username || existingOld?.handle || '',
+                      school: activeProfile?.schoolName || existingOld?.school || resolvedSchool,
+                      avatar: resolvedPeerAvatar,
+                      lastMessage: existingOld?.lastMessage || '',
+                      lastTimestamp: existingOld?.lastTimestamp || Date.now(),
+                    },
+                    ...filtered,
+                  ];
+                  writeSavedFriends(currentUser.id, nextList);
+                  return nextList;
+                });
+              }
+
+              updateCurrentUser((u) => ({
+                ...u,
+                acceptedContactIds: Array.from(
+                  new Set([
+                    ...u.acceptedContactIds.filter((id) => id !== user.id || id === activePeerUid),
+                    activePeerUid,
+                  ])
+                ),
+              }));
+              recordSavedFriend({
+                id: activePeerUid,
+                friendId: activePeerUid,
+                name: resolvedName,
+                handle: activeProfile?.username || user.username || '',
+                school: activeProfile?.schoolName || resolvedSchool,
+                avatar: resolvedPeerAvatar,
+                lastTimestamp: Date.now(),
+              });
+              syncCloudContactEdge(activePeerUid, 'accepted').catch(() => {});
+            }
           }
 
           if (cloudThreadId && cloudThreadId !== immediateChatId) {
@@ -8456,7 +8778,12 @@ useEffect(() => {
       return;
     }
 
-    if (currentUser.acceptedContactIds.includes(user.id)) {
+    const isAlreadyFriendDiscovery =
+      currentUser.acceptedContactIds.includes(user.id) ||
+      (currentUser.friends || []).includes(user.id) ||
+      savedFriends.some((f) => f.id === user.id || f.friendId === user.id);
+
+    if (isAlreadyFriendDiscovery) {
       const existingThread = privateChats.find(
         (c) => c.participantIds.includes(currentUser.id) && c.participantIds.includes(user.id)
       );
@@ -8471,7 +8798,10 @@ useEffect(() => {
     }
 
     const incomingPending = contactRequests.find(
-      (r) => r.fromUserId === user.id && r.toUserId === currentUser.id && r.status === 'pending'
+      (r) =>
+        r.fromUserId === user.id &&
+        (r.toUserId === currentUser.id || (myFbUid && r.toUserId === myFbUid)) &&
+        r.status === 'pending'
     );
     if (incomingPending) {
       await handleRespondContactRequest(incomingPending.id, 'accepted');
@@ -8480,7 +8810,7 @@ useEffect(() => {
 
     const outgoingPending = contactRequests.some(
       (r) =>
-        r.fromUserId === currentUser.id &&
+        (r.fromUserId === currentUser.id || (myFbUid && r.fromUserId === myFbUid)) &&
         r.toUserId === user.id &&
         r.status === 'pending' &&
         (r.source === 'firestore' || !cloudFriendRequestsReady)
@@ -8505,6 +8835,30 @@ useEffect(() => {
             : [{ ...mapped, fromUserId: currentUser.id }, ...prev]
         );
         showToast(`Friend request sent to ${user.name}!`);
+        return;
+      }
+      if (cloudResult.reason === 'already_pending' && cloudResult.request) {
+        const mapped = mapCloudFriendRequestToContactRequest(cloudResult.request);
+        setContactRequests((prev) =>
+          prev.some((r) => r.id === mapped.id)
+            ? prev.map((r) => (r.id === mapped.id ? { ...mapped, fromUserId: currentUser.id } : r))
+            : [{ ...mapped, fromUserId: currentUser.id }, ...prev]
+        );
+        showToast(`Friend request already sent to ${user.name}.`);
+        return;
+      }
+      if (cloudResult.reason === 'incoming_pending' && cloudResult.request) {
+        const mapped = mapCloudFriendRequestToContactRequest(cloudResult.request);
+        setContactRequests((prev) =>
+          prev.some((r) => r.id === mapped.id)
+            ? prev
+            : [{ ...mapped, toUserId: currentUser.id }, ...prev]
+        );
+        showToast(`${user.name} has already sent you a friend request!`);
+        return;
+      }
+      if (cloudResult.reason === 'already_friends') {
+        showToast(`You are already friends with ${user.name}.`);
         return;
       }
       showToast(cloudResult.error || `Could not send friend request to ${user.name}.`);
@@ -8554,6 +8908,7 @@ useEffect(() => {
     if (!userId || userId === currentUser.id) return;
     const friendProfile = directoryUsers.find((u) => u.id === userId);
     const friendName = friendProfile?.fullName || friendProfile?.name || 'Member';
+    const myFbUid = cloudAuthState.firebaseUser?.uid || firebaseUidRef.current || '';
 
     if (cloudAuthState.firebaseUser && !cloudAuthState.firebaseUser.isAnonymous) {
       const res = await removeCloudFriend(userId);
@@ -8563,6 +8918,7 @@ useEffect(() => {
       }
     }
 
+    recentlyRemovedFriendIdsRef.current.add(userId);
     const updatedSaved = removeSavedFriend(currentUser.id, userId);
     setSavedFriends(updatedSaved);
     updateCurrentUser((u) => ({
@@ -8571,14 +8927,12 @@ useEffect(() => {
       friends: (u.friends || []).filter((id) => id !== userId),
     }));
     setContactRequests((prev) =>
-      prev.filter(
-        (r) =>
-          !(
-            r.status === 'accepted' &&
-            ((r.fromUserId === currentUser.id && r.toUserId === userId) ||
-              (r.toUserId === currentUser.id && r.fromUserId === userId))
-          )
-      )
+      prev.filter((r) => {
+        if (r.status !== 'accepted') return true;
+        const isMeFrom = r.fromUserId === currentUser.id || (Boolean(myFbUid) && r.fromUserId === myFbUid);
+        const isMeTo = r.toUserId === currentUser.id || (Boolean(myFbUid) && r.toUserId === myFbUid);
+        return !((isMeFrom && r.toUserId === userId) || (isMeTo && r.fromUserId === userId));
+      })
     );
     showToast(`${friendName} removed from your friends list. Chat history was kept.`);
   };

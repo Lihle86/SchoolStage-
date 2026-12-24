@@ -3,26 +3,30 @@ import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
-import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const buildId = Date.now().toString(36);
   return {
     plugins: [
       react(),
       tailwindcss(),
-      VitePWA({
-        registerType: 'autoUpdate',
-        injectRegister: null,
-        manifest: false,
-        workbox: {
-          maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,json,webmanifest}'],
-          navigateFallbackDenylist: [/^\/api\//, /^\/ws/, /^\/firebase-messaging-sw\.js$/],
+      // Stamp a unique build version into dist/sw.js so every deployment
+      // forces browsers/phones to install the new Service Worker and clear stale caches.
+      {
+        name: 'stamp-service-worker-build-id',
+        apply: 'build',
+        closeBundle(error?: Error): void {
+          if (error) {
+            return;
+          }
+          const distSwPath = path.resolve(__dirname, 'dist/sw.js');
+          if (fs.existsSync(distSwPath)) {
+            const raw = fs.readFileSync(distSwPath, 'utf8');
+            const stamped = raw.replace(/__SCHOOLSTAGE_BUILD_ID__/g, buildId);
+            fs.writeFileSync(distSwPath, stamped, 'utf8');
+          }
         },
-        devOptions: {
-          enabled: false,
-        },
-      }),
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

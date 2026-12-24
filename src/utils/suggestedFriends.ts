@@ -285,6 +285,7 @@ function inferLocation(
 
 export interface BuildPeopleYouMayKnowParams {
   currentUser: UserProfile;
+  currentUserFirebaseUid?: string;
   serverSuggestedFriends: DiscoveryUser[];
   directoryUsers: UserProfile[];
   matchedPhoneContacts: MatchedSchoolStageContact[];
@@ -298,6 +299,7 @@ export interface BuildPeopleYouMayKnowParams {
 export function buildPeopleYouMayKnow(params: BuildPeopleYouMayKnowParams): DiscoveryUser[] {
   const {
     currentUser,
+    currentUserFirebaseUid = '',
     serverSuggestedFriends,
     directoryUsers,
     matchedPhoneContacts,
@@ -344,21 +346,31 @@ export function buildPeopleYouMayKnow(params: BuildPeopleYouMayKnowParams): Disc
   const directoryById = new Map<string, UserProfile>();
 
   const myPhoneNorm = currentUser.phone ? normalizePhonePlus27(currentUser.phone) : '';
-  const isSelfCandidate = (id?: string, uid?: string, phone?: string) => {
-    if (id && id === currentUser.id) return true;
-    if (uid && uid === currentUser.id) return true;
+  const myEmailNorm = (currentUser.email || '').trim().toLowerCase();
+  const isSelfCandidate = (id?: string, uid?: string, phone?: string, email?: string) => {
+    if (id && (id === currentUser.id || (currentUserFirebaseUid && id === currentUserFirebaseUid))) {
+      return true;
+    }
+    if (
+      uid &&
+      (uid === currentUser.id || (currentUserFirebaseUid && uid === currentUserFirebaseUid))
+    ) {
+      return true;
+    }
+    if (myEmailNorm && email && email.trim().toLowerCase() === myEmailNorm) return true;
     if (myPhoneNorm && phone && normalizePhonePlus27(phone) === myPhoneNorm) return true;
     return false;
   };
 
   for (const u of directoryUsers) {
     directoryById.set(u.id, u);
-    if (isSelfCandidate(u.id, undefined, u.phone)) continue;
+    if (isSelfCandidate(u.id, undefined, u.phone, u.email)) continue;
     candidateMap.set(u.id, {
       id: u.id,
       name: u.name,
       username: u.username || u.name.toLowerCase().replace(/\s+/g, ''),
       phone: u.phone || undefined,
+      email: u.email || undefined,
       accountKind: u.accountKind || 'public',
       role: u.role,
       schoolName: u.schoolName,
@@ -377,7 +389,7 @@ export function buildPeopleYouMayKnow(params: BuildPeopleYouMayKnowParams): Disc
   }
 
   for (const m of matchedPhoneContacts) {
-    if (isSelfCandidate(m.user.id, m.user.uid, m.user.phone)) continue;
+    if (isSelfCandidate(m.user.id, m.user.uid, m.user.phone, m.user.email)) continue;
     const prev = candidateMap.get(m.user.id);
     candidateMap.set(m.user.id, {
       ...prev,
@@ -389,11 +401,12 @@ export function buildPeopleYouMayKnow(params: BuildPeopleYouMayKnowParams): Disc
           ? m.user.educationHistory
           : prev?.educationHistory,
       phone: m.user.phone || prev?.phone,
+      email: m.user.email || prev?.email,
     });
   }
 
   for (const s of serverSuggestedFriends) {
-    if (isSelfCandidate(s.id, s.uid, s.phone)) continue;
+    if (isSelfCandidate(s.id, s.uid, s.phone, s.email)) continue;
     const prev = candidateMap.get(s.id);
     candidateMap.set(s.id, {
       ...prev,
@@ -431,7 +444,7 @@ export function buildPeopleYouMayKnow(params: BuildPeopleYouMayKnowParams): Disc
   const ranked: DiscoveryUser[] = [];
 
   for (const candidate of candidateMap.values()) {
-    if (candidate.id === currentUser.id) continue;
+    if (isSelfCandidate(candidate.id, candidate.uid, candidate.phone, candidate.email)) continue;
     if (blockedSet.has(candidate.id)) continue;
     if (dismissedSet.has(candidate.id)) continue;
     if (existingFriendIds.has(candidate.id)) continue;

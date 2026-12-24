@@ -1522,6 +1522,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
 
   const visibleSuggestedFriends = buildPeopleYouMayKnow({
     currentUser,
+    currentUserFirebaseUid: liveFirebaseUid || auth.currentUser?.uid || '',
     serverSuggestedFriends: [...suggestedFriends, ...cloudSameSchoolProfiles, ...directCloudUsers],
     directoryUsers,
     matchedPhoneContacts: friendsOnSchoolStage,
@@ -1687,11 +1688,22 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   };
 
   const myNormalizedPhone = currentUser.phone ? normalizePhonePlus27(currentUser.phone) : '';
+  const myNormalizedEmail = (currentUser.email || auth.currentUser?.email || '')
+    .trim()
+    .toLowerCase();
   const myFbUidForSelf = liveFirebaseUid || auth.currentUser?.uid || '';
-  const isSelfUser = (uidCandidate?: string, idCandidate?: string, phoneCandidate?: string) => {
+  const isSelfUser = (
+    uidCandidate?: string,
+    idCandidate?: string,
+    phoneCandidate?: string,
+    emailCandidate?: string
+  ) => {
     if (idCandidate && idCandidate === currentUser.id) return true;
     if (uidCandidate && uidCandidate === currentUser.id) return true;
     if (myFbUidForSelf && (uidCandidate === myFbUidForSelf || idCandidate === myFbUidForSelf)) {
+      return true;
+    }
+    if (myNormalizedEmail && emailCandidate && emailCandidate.trim().toLowerCase() === myNormalizedEmail) {
       return true;
     }
     if (myNormalizedPhone && phoneCandidate && normalizePhonePlus27(phoneCandidate) === myNormalizedPhone) {
@@ -1713,7 +1725,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     const map = new Map<string, DiscoveryUser>();
 
     for (const u of directoryUsers) {
-      if (isSelfUser(undefined, u.id, u.phone) || currentUser.blockedUserIds.includes(u.id)) continue;
+      if (isSelfUser(undefined, u.id, u.phone, u.email) || currentUser.blockedUserIds.includes(u.id)) continue;
       const fullName = (u.fullName || u.name || '').trim();
       const parts = fullName.split(/\s+/).filter(Boolean);
       const firstName = (u.firstName || parts[0] || '').trim();
@@ -1732,6 +1744,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
         searchSurname: (u.searchSurname || surname).toLowerCase() || undefined,
         username: u.username || u.name.toLowerCase().replace(/\s+/g, ''),
         phone: u.phone,
+        email: u.email,
         accountKind: u.accountKind || 'public',
         role: u.role,
         schoolName: u.schoolName,
@@ -1748,7 +1761,11 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     }
     for (const d of directCloudUsers) {
       const targetId = d.uid || d.id;
-      if (!targetId || isSelfUser(d.uid, targetId, d.phone) || currentUser.blockedUserIds.includes(targetId)) {
+      if (
+        !targetId ||
+        isSelfUser(d.uid, targetId, d.phone, d.email) ||
+        currentUser.blockedUserIds.includes(targetId)
+      ) {
         continue;
       }
       const existing = map.get(targetId);
@@ -1763,13 +1780,16 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
         fullNameLowercase: d.fullNameLowercase || existing?.fullNameLowercase,
         displayName: d.displayName || d.fullName || d.name || existing?.displayName,
         phone: d.phone || existing?.phone,
+        email: d.email || existing?.email,
         schoolName: d.schoolName || existing?.schoolName,
         photoUrl: d.photoUrl || existing?.photoUrl,
         avatarKey: d.photoUrl || d.avatarKey || existing?.avatarKey || 'avatar-parent',
       });
     }
     for (const c of cloudSameSchoolProfiles) {
-      if (isSelfUser(c.uid, c.id, c.phone) || currentUser.blockedUserIds.includes(c.id)) continue;
+      if (isSelfUser(c.uid, c.id, c.phone, c.email) || currentUser.blockedUserIds.includes(c.id)) {
+        continue;
+      }
       if (!map.has(c.id)) {
         map.set(c.id, { ...c, isCloudUser: true });
       }
@@ -1777,7 +1797,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     return Array.from(map.values());
   })();
 
-  // Unified permanently saved cloud friends list (deduplicated, excluding self and blocked users)
+  // Unified permanently saved cloud friends list (deduplicated by uid/email/phone, excluding self and blocked users)
   const myFriendsList: UserProfile[] = (() => {
     const isRealName = (val?: string) =>
       Boolean(
@@ -1802,18 +1822,36 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
       const fid = (sf.friendId || sf.id || '').trim();
       if (fid) allIds.add(fid);
     });
+    const myIds = new Set<string>(
+      [currentUser.id, liveFirebaseUid].filter((v): v is string => Boolean(v && v.trim()))
+    );
     contactRequests.forEach((r) => {
       if (r.status !== 'accepted') return;
-      if (r.fromUserId === currentUser.id && r.toUserId) allIds.add(r.toUserId);
-      if (r.toUserId === currentUser.id && r.fromUserId) allIds.add(r.fromUserId);
+      if (myIds.has(r.fromUserId) && r.toUserId) allIds.add(r.toUserId);
+      if (myIds.has(r.toUserId) && r.fromUserId) allIds.add(r.fromUserId);
     });
 
     const list: UserProfile[] = [];
+    const uidToIdx = new Map<string, number>();
+    const emailToIdx = new Map<string, number>();
+    const phoneToIdx = new Map<string, number>();
+
+    const registerFriendKeys = (u: UserProfile, idx: number) => {
+      const uId = (u.id || '').trim();
+      const uEmail = (u.email || '').trim().toLowerCase();
+      const uPhone = u.phone ? normalizePhonePlus27(u.phone) : '';
+      if (uId) uidToIdx.set(uId, idx);
+      if (uEmail && uEmail.includes('@')) emailToIdx.set(uEmail, idx);
+      if (uPhone) phoneToIdx.set(uPhone, idx);
+    };
+
     allIds.forEach((friendId) => {
-      if (!friendId || isSelfUser(undefined, friendId)) return;
-      if (currentUser.blockedUserIds.includes(friendId)) return;
+      if (!friendId || currentUser.blockedUserIds.includes(friendId)) return;
       const saved = savedById.get(friendId);
       const dirProfile = getUser(friendId);
+      if (isSelfUser(undefined, friendId, dirProfile?.phone, dirProfile?.email)) return;
+
+      let candidate: UserProfile | null = null;
       if (dirProfile) {
         const resolvedName = isRealName(dirProfile.fullName)
           ? dirProfile.fullName!
@@ -1822,7 +1860,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
           : isRealName(saved?.name)
           ? saved!.name
           : dirProfile.fullName || dirProfile.name || saved?.name || 'SchoolStage Friend';
-        list.push({
+        candidate = {
           ...dirProfile,
           name: resolvedName,
           fullName: resolvedName,
@@ -1832,9 +1870,9 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
             dirProfile.avatarKey && dirProfile.avatarKey !== 'avatar-parent'
               ? dirProfile.avatarKey
               : saved?.avatar || dirProfile.avatarKey || 'avatar-parent',
-        });
+        };
       } else if (saved) {
-        list.push({
+        candidate = {
           id: friendId,
           name: saved.name || 'SchoolStage Friend',
           fullName: saved.name || 'SchoolStage Friend',
@@ -1851,7 +1889,48 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
           acceptedContactIds: [],
           blockedUserIds: [],
           inviteCode: '',
-        });
+        };
+      }
+      if (!candidate) return;
+
+      const cEmail = (candidate.email || '').trim().toLowerCase();
+      const cPhone = candidate.phone ? normalizePhonePlus27(candidate.phone) : '';
+      let existingIdx: number | undefined;
+      if (uidToIdx.has(candidate.id)) existingIdx = uidToIdx.get(candidate.id);
+      else if (cEmail && cEmail.includes('@') && emailToIdx.has(cEmail)) existingIdx = emailToIdx.get(cEmail);
+      else if (cPhone && phoneToIdx.has(cPhone)) existingIdx = phoneToIdx.get(cPhone);
+
+      if (existingIdx === undefined) {
+        const newIdx = list.length;
+        list.push(candidate);
+        registerFriendKeys(candidate, newIdx);
+      } else {
+        const existing = list[existingIdx];
+        const existingOnline = isUserVisiblyOnline(existing);
+        const candOnline = isUserVisiblyOnline(candidate);
+        const pickCand =
+          (candOnline && !existingOnline) ||
+          (candOnline === existingOnline && Boolean(dirProfile) && !getUser(existing.id));
+        const primary = pickCand ? candidate : existing;
+        const secondary = pickCand ? existing : candidate;
+        const mergedName = isRealName(primary.fullName)
+          ? primary.fullName!
+          : isRealName(secondary.fullName)
+          ? secondary.fullName!
+          : primary.name || secondary.name || 'SchoolStage Friend';
+        const merged: UserProfile = {
+          ...secondary,
+          ...primary,
+          name: mergedName,
+          fullName: mergedName,
+          email: primary.email || secondary.email,
+          phone: primary.phone || secondary.phone || '',
+          username: primary.username || secondary.username || '',
+          schoolName: primary.schoolName || secondary.schoolName || '',
+          isOnline: existingOnline || candOnline,
+        };
+        list[existingIdx] = merged;
+        registerFriendKeys(merged, existingIdx);
       }
     });
 
@@ -1865,6 +1944,9 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
 
   const openFriendDirectChat = (friend: UserProfile, explicitChatId?: string) => {
     const resolvedFriend = resolvePeerProfile(friend.id) || friend;
+    if (isSelfUser(resolvedFriend.id, resolvedFriend.id, resolvedFriend.phone, resolvedFriend.email)) {
+      return;
+    }
     const displayName = resolvedFriend.fullName || resolvedFriend.name || 'SchoolStage Friend';
     const myCloudUid = auth.currentUser?.uid || currentUser.id;
     const existingThread = privateChats.find(
@@ -1918,17 +2000,25 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   const onlineFriendsList: DiscoveryUser[] = (() => {
     if (currentUser.hideOnlineStatus) return [];
     const seen = new Set<string>();
+    const seenEmails = new Set<string>();
+    const seenPhones = new Set<string>();
     const list: DiscoveryUser[] = [];
     const addCandidate = (person?: DiscoveryUser | null) => {
       if (!person) return;
       const targetId = person.uid || person.id;
+      const emailNorm = (person.email || '').trim().toLowerCase();
+      const phoneNorm = person.phone ? normalizePhonePlus27(person.phone) : '';
       if (!targetId || seen.has(targetId)) return;
-      if (isSelfUser(person.uid, targetId, person.phone)) return;
+      if (emailNorm && emailNorm.includes('@') && seenEmails.has(emailNorm)) return;
+      if (phoneNorm && seenPhones.has(phoneNorm)) return;
+      if (isSelfUser(person.uid, targetId, person.phone, person.email)) return;
       if (currentUser.blockedUserIds.includes(targetId) || currentUser.blockedUserIds.includes(person.id)) return;
       if (!person.isOnline) return;
       const profile = getUser(person.id) || getUser(targetId);
       if (profile?.hideOnlineStatus) return;
       seen.add(targetId);
+      if (emailNorm && emailNorm.includes('@')) seenEmails.add(emailNorm);
+      if (phoneNorm) seenPhones.add(phoneNorm);
       list.push(person);
     };
 
@@ -2702,11 +2792,16 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
         if (!cancelled) {
           const candidates = [...cloudUsers, ...apiUsers].filter(
             (u) =>
-              !isSelfUser(u.uid, u.id, u.phone) &&
+              !isSelfUser(u.uid, u.id, u.phone, u.email) &&
               !currentUser.blockedUserIds.includes(u.id) &&
               matchesUniversalNameFilter(u, rawQuery)
           );
-          setSearchResults(deduplicateSearchUsers(candidates, auth.currentUser?.uid || currentUser.id));
+          setSearchResults(
+            deduplicateSearchUsers(candidates, auth.currentUser?.uid || currentUser.id, {
+              email: currentUser.email,
+              phone: currentUser.phone,
+            })
+          );
         }
       } catch {
         if (!cancelled) {
@@ -2759,9 +2854,10 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
 
     const localMatches = deduplicateSearchUsers(
       registeredMembers.filter(
-        (u) => !isSelfUser(u.uid, u.id, u.phone) && matchesUniversalNameFilter(u, raw)
+        (u) => !isSelfUser(u.uid, u.id, u.phone, u.email) && matchesUniversalNameFilter(u, raw)
       ),
-      auth.currentUser?.uid || currentUser.id
+      auth.currentUser?.uid || currentUser.id,
+      { email: currentUser.email, phone: currentUser.phone }
     );
     setChatsBarFriendMatches(localMatches);
 
@@ -2788,12 +2884,15 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
         if (!cancelled) {
           const candidates = [...cloudUsers, ...apiUsers, ...localMatches].filter(
             (u) =>
-              !isSelfUser(u.uid, u.id, u.phone) &&
+              !isSelfUser(u.uid, u.id, u.phone, u.email) &&
               !currentUser.blockedUserIds.includes(u.id) &&
               matchesUniversalNameFilter(u, raw)
           );
           setChatsBarFriendMatches(
-            deduplicateSearchUsers(candidates, auth.currentUser?.uid || currentUser.id)
+            deduplicateSearchUsers(candidates, auth.currentUser?.uid || currentUser.id, {
+              email: currentUser.email,
+              phone: currentUser.phone,
+            })
           );
           if (raw.length >= 2 && !/^[+\d\s()-]+$/.test(raw)) {
             const updated = recordRecentFriendSearch(currentUser.id, raw);
@@ -2883,32 +2982,104 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     await handleRespondRequestTap(requestId, 'accepted');
   };
 
-  const isExistingFriend = (userId: string) =>
-    currentUser.acceptedContactIds.includes(userId) ||
-    savedFriends.some((f) => f.id === userId) ||
-    privateChats.some(
-      (c) => c.participantIds.includes(currentUser.id) && c.participantIds.includes(userId)
-    );
+  const getPeerIdentityKeys = (target: string | DiscoveryUser | UserProfile) => {
+    const ids = new Set<string>();
+    const emails = new Set<string>();
+    const phones = new Set<string>();
+    const addProfile = (p?: Partial<DiscoveryUser & UserProfile> | null) => {
+      if (!p) return;
+      if (p.id && p.id.trim()) ids.add(p.id.trim());
+      if (p.uid && p.uid.trim()) ids.add(p.uid.trim());
+      const em = (p.email || '').trim().toLowerCase();
+      if (em && em.includes('@')) emails.add(em);
+      const ph = p.phone ? normalizePhonePlus27(p.phone) : '';
+      if (ph) phones.add(ph);
+    };
+    if (typeof target === 'string') {
+      const clean = target.trim();
+      if (clean) ids.add(clean);
+      const dir = getUser(clean);
+      addProfile(dir);
+    } else {
+      addProfile(target);
+      if (target.id) addProfile(getUser(target.id));
+      if ('uid' in target && target.uid) addProfile(getUser(target.uid));
+    }
+    return { ids, emails, phones };
+  };
 
-  // Only show "Request Sent" when backed by a real Firestore pending friendRequests doc
-  const hasPendingOutgoingRequest = (userId: string) => {
+  const friendIdentityIndex = (() => {
+    const ids = new Set<string>();
+    const emails = new Set<string>();
+    const phones = new Set<string>();
+    const addFriendId = (fid?: string) => {
+      const clean = (fid || '').trim();
+      if (!clean) return;
+      ids.add(clean);
+      const dir = getUser(clean);
+      if (dir) {
+        if (dir.email && dir.email.includes('@')) emails.add(dir.email.trim().toLowerCase());
+        const ph = dir.phone ? normalizePhonePlus27(dir.phone) : '';
+        if (ph) phones.add(ph);
+      }
+    };
+    (currentUser.friends || []).forEach(addFriendId);
+    (currentUser.acceptedContactIds || []).forEach(addFriendId);
+    savedFriends.forEach((f) => addFriendId(f.friendId || f.id));
+    return { ids, emails, phones };
+  })();
+
+  const isExistingFriend = (userOrId: string | DiscoveryUser | UserProfile) => {
+    const keys = getPeerIdentityKeys(userOrId);
+    for (const id of keys.ids) {
+      if (friendIdentityIndex.ids.has(id)) return true;
+    }
+    for (const em of keys.emails) {
+      if (friendIdentityIndex.emails.has(em)) return true;
+    }
+    for (const ph of keys.phones) {
+      if (friendIdentityIndex.phones.has(ph)) return true;
+    }
+    return false;
+  };
+
+  const matchesPeerRequestUserId = (
+    reqPeerId: string,
+    keys: { ids: Set<string>; emails: Set<string>; phones: Set<string> }
+  ) => {
+    if (!reqPeerId) return false;
+    if (keys.ids.has(reqPeerId)) return true;
+    const peerDir = getUser(reqPeerId);
+    if (!peerDir) return false;
+    const em = (peerDir.email || '').trim().toLowerCase();
+    if (em && em.includes('@') && keys.emails.has(em)) return true;
+    const ph = peerDir.phone ? normalizePhonePlus27(peerDir.phone) : '';
+    if (ph && keys.phones.has(ph)) return true;
+    return false;
+  };
+
+  // Show "Request Sent" for any pending outgoing request backed by Firestore (or local pre-load state)
+  const hasPendingOutgoingRequest = (userOrId: string | DiscoveryUser | UserProfile) => {
     if (!cloudFriendRequestsReady && contactRequests.length === 0) return false;
+    const keys = getPeerIdentityKeys(userOrId);
     return contactRequests.some(
       (r) =>
         (r.fromUserId === currentUser.id || (liveFirebaseUid && r.fromUserId === liveFirebaseUid)) &&
-        r.toUserId === userId &&
         r.status === 'pending' &&
-        r.source === 'firestore'
+        (r.source === 'firestore' || !cloudFriendRequestsReady) &&
+        matchesPeerRequestUserId(r.toUserId, keys)
     );
   };
 
-  const getIncomingPendingRequest = (userId: string) =>
-    contactRequests.find(
+  const getIncomingPendingRequest = (userOrId: string | DiscoveryUser | UserProfile) => {
+    const keys = getPeerIdentityKeys(userOrId);
+    return contactRequests.find(
       (r) =>
-        r.fromUserId === userId &&
         (r.toUserId === currentUser.id || (liveFirebaseUid && r.toUserId === liveFirebaseUid)) &&
-        r.status === 'pending'
+        r.status === 'pending' &&
+        matchesPeerRequestUserId(r.fromUserId, keys)
     );
+  };
 
   const getPersonSchoolsSummary = (person: DiscoveryUser): string[] => {
     const labels: string[] = [];
@@ -3047,7 +3218,10 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
 
     const matchedById = new Map<string, MatchedSchoolStageContact>();
     for (const m of [...cloudMatches, ...(apiData.friendsOnSchoolStage || []), ...localMatched]) {
-      if (isSelfUser(m.user.uid, m.user.id, m.user.phone) || currentUser.blockedUserIds.includes(m.user.id)) {
+      if (
+        isSelfUser(m.user.uid, m.user.id, m.user.phone, m.user.email) ||
+        currentUser.blockedUserIds.includes(m.user.id)
+      ) {
         continue;
       }
       if (!matchedById.has(m.user.id)) {
@@ -5502,7 +5676,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     if (!effectiveSearchQuery) return registeredMembers;
     const merged = new Map<string, DiscoveryUser>();
     for (const u of searchResults) {
-      if (u.id !== currentUser.id && !currentUser.blockedUserIds.includes(u.id)) {
+      if (!isSelfUser(u.uid, u.id, u.phone, u.email) && !currentUser.blockedUserIds.includes(u.id)) {
         merged.set(u.id, u);
       }
     }
@@ -5750,24 +5924,41 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                 {(() => {
                   const savedFriendsById = new Map<string, SavedFriendRecord>();
                   savedFriends.forEach((sf) => {
-                    if (sf.id && !isSelfUser(undefined, sf.id)) {
-                      savedFriendsById.set(sf.id, sf);
+                    const fid = (sf.friendId || sf.id || '').trim();
+                    if (fid && !isSelfUser(undefined, fid)) {
+                      savedFriendsById.set(fid, sf);
                     }
                   });
                   const chattedPeerIds = new Set<string>();
+                  const chattedEmails = new Set<string>();
+                  const chattedPhones = new Set<string>();
                   visibleChats.forEach((chat) => {
                     const otherId = chat.participantIds.find((id) => id !== currentUser.id);
-                    if (otherId) chattedPeerIds.add(otherId);
+                    if (!otherId) return;
+                    chattedPeerIds.add(otherId);
+                    const p = getUser(otherId);
+                    if (p?.email && p.email.includes('@')) chattedEmails.add(p.email.trim().toLowerCase());
+                    if (p?.phone) {
+                      const norm = normalizePhonePlus27(p.phone);
+                      if (norm) chattedPhones.add(norm);
+                    }
                   });
-                  const acceptedIdSet = new Set<string>(currentUser.acceptedContactIds || []);
+                  const myIdsForRow = new Set<string>(
+                    [currentUser.id, liveFirebaseUid].filter((v): v is string => Boolean(v && v.trim()))
+                  );
+                  const acceptedIdSet = new Set<string>([
+                    ...(currentUser.friends || []),
+                    ...(currentUser.acceptedContactIds || []),
+                  ]);
                   savedFriends.forEach((sf) => {
-                    if (sf.id) acceptedIdSet.add(sf.id);
+                    const fid = (sf.friendId || sf.id || '').trim();
+                    if (fid) acceptedIdSet.add(fid);
                   });
                   contactRequests.forEach((r) => {
                     if (r.status !== 'accepted') return;
-                    if (r.fromUserId === currentUser.id && r.toUserId) {
+                    if (myIdsForRow.has(r.fromUserId) && r.toUserId) {
                       acceptedIdSet.add(r.toUserId);
-                    } else if (r.toUserId === currentUser.id && r.fromUserId) {
+                    } else if (myIdsForRow.has(r.toUserId) && r.fromUserId) {
                       acceptedIdSet.add(r.fromUserId);
                     }
                   });
@@ -5776,12 +5967,24 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                     lastMessage: string;
                     lastTimestamp: number;
                   }> = [];
+                  const seenFriendRowEmails = new Set<string>();
+                  const seenFriendRowPhones = new Set<string>();
                   acceptedIdSet.forEach((friendId) => {
-                    if (!friendId || isSelfUser(undefined, friendId)) return;
-                    if (currentUser.blockedUserIds.includes(friendId)) return;
+                    if (!friendId || currentUser.blockedUserIds.includes(friendId)) return;
                     if (chattedPeerIds.has(friendId)) return;
                     const saved = savedFriendsById.get(friendId);
                     const dirProfile = getUser(friendId);
+                    if (isSelfUser(undefined, friendId, dirProfile?.phone, dirProfile?.email)) return;
+                    const rowEmail = (dirProfile?.email || '').trim().toLowerCase();
+                    const rowPhone = dirProfile?.phone ? normalizePhonePlus27(dirProfile.phone) : '';
+                    if (rowEmail && rowEmail.includes('@') && (chattedEmails.has(rowEmail) || seenFriendRowEmails.has(rowEmail))) {
+                      return;
+                    }
+                    if (rowPhone && (chattedPhones.has(rowPhone) || seenFriendRowPhones.has(rowPhone))) {
+                      return;
+                    }
+                    if (rowEmail && rowEmail.includes('@')) seenFriendRowEmails.add(rowEmail);
+                    if (rowPhone) seenFriendRowPhones.add(rowPhone);
                     const isRealName = (val?: string) =>
                       Boolean(
                         val &&
@@ -6150,10 +6353,10 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                 </span>
               );
             }
-            const friend = isExistingFriend(person.id);
-            const sent = hasPendingOutgoingRequest(person.id);
+            const friend = isExistingFriend(person);
+            const sent = hasPendingOutgoingRequest(person);
             const sending = Boolean(sendingFriendIds[person.id]);
-            const incoming = getIncomingPendingRequest(person.id);
+            const incoming = getIncomingPendingRequest(person);
             const accepting = Boolean(incoming && respondingRequestIds[incoming.id]);
 
             return (
@@ -6196,11 +6399,11 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                 ) : sent ? (
                   <button
                     type="button"
-                    onClick={() => void onCancelFriendRequest(person.id)}
+                    disabled
                     className="min-h-[44px] px-3.5 rounded-xl bg-slate-100 border border-slate-200 text-slate-600 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-default"
                   >
-                    <X className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                    <span>Cancel Request</span>
+                    <Check className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                    <span>Request Sent ✓</span>
                   </button>
                 ) : (
                   <button
@@ -6482,9 +6685,9 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                       {friendsOnSchoolStage.map((item) => {
                         const restricted = isPopiaBlockedDiscovery(item.user);
-                        const friend = isExistingFriend(item.user.id);
-                        const sent = hasPendingOutgoingRequest(item.user.id);
-                        const incoming = getIncomingPendingRequest(item.user.id);
+                        const friend = isExistingFriend(item.user);
+                        const sent = hasPendingOutgoingRequest(item.user);
+                        const incoming = getIncomingPendingRequest(item.user);
                         const primarySchool = getPersonSchoolsSummary(item.user)[0];
                         return (
                           <article
@@ -6710,9 +6913,9 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                       {dedupedSameSchoolSuggestions.map((person) => {
                         const restricted = isPopiaBlockedDiscovery(person);
-                        const sent = hasPendingOutgoingRequest(person.id);
-                        const incoming = getIncomingPendingRequest(person.id);
-                        const friend = isExistingFriend(person.id);
+                        const sent = hasPendingOutgoingRequest(person);
+                        const incoming = getIncomingPendingRequest(person);
+                        const friend = isExistingFriend(person);
 
                         return (
                           <article
@@ -7694,8 +7897,8 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                           const restricted = isPopiaBlockedDiscovery(member);
                           const displayFullName = member.fullName || member.displayName || member.name;
                           const schoolSubtitle = getPersonSchoolAndYearLabel(member);
-                          const sent = hasPendingOutgoingRequest(member.id);
-                          const friend = isExistingFriend(member.id);
+                          const sent = hasPendingOutgoingRequest(member);
+                          const friend = isExistingFriend(member);
                           return (
                             <div
                               key={member.id}
@@ -7719,10 +7922,17 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                               ) : (
                                 <div className="flex items-center gap-1.5 shrink-0">
                                   {friend ? (
-                                    <span className="min-h-[38px] px-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-bold inline-flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        triggerHaptic(20);
+                                        handleStartNewChatWithUser(member);
+                                      }}
+                                      className="min-h-[38px] px-2.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-900 text-xs font-bold inline-flex items-center gap-1 transition-transform duration-100 active:scale-95"
+                                    >
                                       <UserCheck className="w-3.5 h-3.5 text-emerald-700" />
                                       <span>Friends ✓</span>
-                                    </span>
+                                    </button>
                                   ) : sendingFriendIds[member.id] ? (
                                     <button
                                       type="button"

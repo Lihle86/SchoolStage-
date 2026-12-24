@@ -29,6 +29,10 @@ service cloud.firestore {
       return isSignedIn();
     }
 
+    function isNonAnonymousSignedIn() {
+      return isSignedIn() && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
     function isVerifiedInstitutionalPageCreator(data) {
       return isVerifiedSignedIn()
         && exists(/databases/$(database)/documents/public_profiles/$(request.auth.uid))
@@ -2378,23 +2382,26 @@ service cloud.firestore {
     // WebRTC Call Signaling (Audio & Video Calls Across Devices)
     // -------------------------------------------------------------------------
     match /callSignals/{signalId} {
-      allow get: if isVerifiedSignedIn()
+      allow get: if isNonAnonymousSignedIn()
         && isValidId(signalId)
         && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
 
-      allow list: if isVerifiedSignedIn()
+      allow list: if isNonAnonymousSignedIn()
         && (resource.data.toUid == request.auth.uid || resource.data.fromUid == request.auth.uid);
 
-      allow create: if isVerifiedSignedIn()
+      allow create: if isNonAnonymousSignedIn()
         && isValidId(signalId)
         && isValidCallSignal(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/public_profiles/$(incoming().toUid));
+        && (
+          exists(/databases/$(database)/documents/public_profiles/$(incoming().toUid))
+          || exists(/databases/$(database)/documents/users/$(incoming().toUid))
+        );
 
       allow update: if false;
 
-      allow delete: if isVerifiedSignedIn()
+      allow delete: if isNonAnonymousSignedIn()
         && isValidId(signalId)
         && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
     }
@@ -2403,14 +2410,14 @@ service cloud.firestore {
     // Live WebRTC Voice & Video Calls (calls/{callId} + ICE Candidate Streams)
     // -------------------------------------------------------------------------
     match /calls/{callId} {
-      allow get: if isVerifiedSignedIn()
+      allow get: if isNonAnonymousSignedIn()
         && isValidId(callId)
         && (existing().callerUid == request.auth.uid || existing().calleeUid == request.auth.uid);
 
-      allow list: if isVerifiedSignedIn()
+      allow list: if isNonAnonymousSignedIn()
         && (resource.data.calleeUid == request.auth.uid || resource.data.callerUid == request.auth.uid);
 
-      allow create: if isVerifiedSignedIn()
+      allow create: if isNonAnonymousSignedIn()
         && isValidId(callId)
         && isValidCallSession(incoming())
         && incoming().callerUid == request.auth.uid
@@ -2418,10 +2425,13 @@ service cloud.firestore {
         && !('answer' in incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/public_profiles/$(incoming().calleeUid))
+        && (
+          exists(/databases/$(database)/documents/public_profiles/$(incoming().calleeUid))
+          || exists(/databases/$(database)/documents/users/$(incoming().calleeUid))
+        )
         && !isBlockedBetween(request.auth.uid, incoming().calleeUid);
 
-      allow update: if isVerifiedSignedIn()
+      allow update: if isNonAnonymousSignedIn()
         && isValidId(callId)
         && isValidCallSession(incoming())
         && existing().status in ['ringing', 'connected']
@@ -2467,16 +2477,16 @@ service cloud.firestore {
       allow delete: if false;
 
       match /callerCandidates/{candidateId} {
-        allow get: if isVerifiedSignedIn()
+        allow get: if isNonAnonymousSignedIn()
           && isValidId(callId)
           && isValidId(candidateId)
           && isCallParticipant(callId);
 
-        allow list: if isVerifiedSignedIn()
+        allow list: if isNonAnonymousSignedIn()
           && isValidId(callId)
           && isCallParticipant(callId);
 
-        allow create: if isVerifiedSignedIn()
+        allow create: if isNonAnonymousSignedIn()
           && isValidId(callId)
           && isValidId(candidateId)
           && isValidCallIceCandidate(incoming())
@@ -2488,16 +2498,16 @@ service cloud.firestore {
       }
 
       match /calleeCandidates/{candidateId} {
-        allow get: if isVerifiedSignedIn()
+        allow get: if isNonAnonymousSignedIn()
           && isValidId(callId)
           && isValidId(candidateId)
           && isCallParticipant(callId);
 
-        allow list: if isVerifiedSignedIn()
+        allow list: if isNonAnonymousSignedIn()
           && isValidId(callId)
           && isCallParticipant(callId);
 
-        allow create: if isVerifiedSignedIn()
+        allow create: if isNonAnonymousSignedIn()
           && isValidId(callId)
           && isValidId(candidateId)
           && isValidCallIceCandidate(incoming())

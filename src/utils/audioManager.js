@@ -6,8 +6,8 @@
  */
 
 const MESSAGE_TONE_DURATION_MS = 1000;
-const OUTGOING_RINGBACK_CYCLE_MS = 3200; // 1.2s ON, 2.0s OFF ("ring... ring...")
-const INCOMING_RINGTONE_CYCLE_MS = 2600; // two crisp classic bursts, then pause
+const OUTGOING_RINGBACK_CYCLE_MS = 3000; // Classic 440+480Hz 1.0s ON, 2.0s OFF repeating every 3 seconds
+const INCOMING_RINGTONE_CYCLE_MS = 2800; // Distinct melodic 4-note incoming ringtone cycle
 
 /** @type {AudioContext | null} */
 let sharedAudioCtx = null;
@@ -34,6 +34,42 @@ let isIncomingRingtoneActive = false;
 let incomingRingtoneTimer = null;
 /** @type {Array<{ osc?: OscillatorNode, gain?: GainNode }>} */
 let activeRingtoneNodes = [];
+let gestureResumeAttached = false;
+
+function handleRingGestureResume() {
+  if (!isOutgoingRingbackActive && !isIncomingRingtoneActive) {
+    detachRingGestureResume();
+    return;
+  }
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  const playActive = () => {
+    if (isOutgoingRingbackActive) triggerOutgoingRingbackBurst();
+    if (isIncomingRingtoneActive) triggerIncomingRingtoneCycle();
+  };
+  if (ctx.state === 'suspended') {
+    void ctx.resume().then(playActive).catch(() => {});
+  } else {
+    playActive();
+  }
+}
+
+function attachRingGestureResume() {
+  if (gestureResumeAttached || typeof window === 'undefined') return;
+  gestureResumeAttached = true;
+  window.addEventListener('pointerdown', handleRingGestureResume, { passive: true });
+  window.addEventListener('touchstart', handleRingGestureResume, { passive: true });
+  window.addEventListener('click', handleRingGestureResume, { passive: true });
+}
+
+function detachRingGestureResume() {
+  if (!gestureResumeAttached || typeof window === 'undefined') return;
+  if (isOutgoingRingbackActive || isIncomingRingtoneActive) return;
+  gestureResumeAttached = false;
+  window.removeEventListener('pointerdown', handleRingGestureResume);
+  window.removeEventListener('touchstart', handleRingGestureResume);
+  window.removeEventListener('click', handleRingGestureResume);
+}
 
 /**
  * Returns a live AudioContext when supported by the browser.
@@ -198,22 +234,19 @@ export function playMessageTone() {
 }
 
 /**
- * Plays a single classic dual-tone ringback burst (440 Hz + 480 Hz, 1.2s ON).
+ * Plays a single classic dual-tone ringback burst (440 Hz + 480 Hz, 1.0s ON).
  */
-function triggerOutgoingRingbackBurst() {
-  if (!isOutgoingRingbackActive) return;
-  const ctx = getAudioContext();
-  if (!ctx) return;
-
+function scheduleOutgoingRingbackBurst(ctx) {
+  if (!isOutgoingRingbackActive || ctx.state === 'closed') return;
   stopAndClearNodes(activeRingbackNodes);
 
   const now = ctx.currentTime;
-  const duration = 1.2;
+  const duration = 1.0;
 
   const master = ctx.createGain();
   master.gain.setValueAtTime(0.0001, now);
-  master.gain.linearRampToValueAtTime(0.14, now + 0.035);
-  master.gain.setValueAtTime(0.14, now + duration - 0.06);
+  master.gain.linearRampToValueAtTime(0.16, now + 0.03);
+  master.gain.setValueAtTime(0.16, now + duration - 0.05);
   master.gain.linearRampToValueAtTime(0.0001, now + duration);
   master.connect(ctx.destination);
   activeRingbackNodes.push({ gain: master });
@@ -235,6 +268,26 @@ function triggerOutgoingRingbackBurst() {
   activeRingbackNodes.push({ osc: oscLow }, { osc: oscHigh });
 }
 
+function triggerOutgoingRingbackBurst() {
+  if (!isOutgoingRingbackActive) return;
+  const ctx = getAudioContext();
+  if (!ctx) return;
+
+  if (ctx.state === 'suspended') {
+    void ctx
+      .resume()
+      .then(() => {
+        if (isOutgoingRingbackActive && ctx.state === 'running') {
+          scheduleOutgoingRingbackBurst(ctx);
+        }
+      })
+      .catch(() => {});
+    return;
+  }
+
+  scheduleOutgoingRingbackBurst(ctx);
+}
+
 /**
  * Stops only the outgoing ringback tone.
  */
@@ -245,18 +298,22 @@ export function stopOutgoingRingback() {
     outgoingRingbackTimer = null;
   }
   stopAndClearNodes(activeRingbackNodes);
+  detachRingGestureResume();
 }
 
 /**
- * Channel B: Classic repeating dial/ringback tone ("ring... ring...") that loops
- * while the caller waits for the receiver to answer.
+ * Channel B: Classic repeating dial/ringback tone (440 Hz + 480 Hz) that loops
+ * continuously every 3 seconds while the caller waits for the receiver to answer.
  */
 export function startOutgoingRingback() {
   if (typeof window === 'undefined') return;
-  if (isOutgoingRingbackActive && !isIncomingRingtoneActive) return;
+  if (isOutgoingRingbackActive && outgoingRingbackTimer !== null && !isIncomingRingtoneActive) {
+    return;
+  }
 
   stopAllCallTones();
   isOutgoingRingbackActive = true;
+  attachRingGestureResume();
   triggerOutgoingRingbackBurst();
   outgoingRingbackTimer = window.setInterval(() => {
     if (!isOutgoingRingbackActive) return;
@@ -272,79 +329,83 @@ function triggerIncomingRingtoneCycle() {
   const ctx = getAudioContext();
   if (!ctx) return;
 
+  if (ctx.state === 'suspended') {
+    void ctx
+      .resume()
+      .then(() => {
+        if (isIncomingRingtoneActive && ctx.state === 'running') {
+          scheduleIncomingRingtoneCycle(ctx);
+        }
+      })
+      .catch(() => {});
+    return;
+  }
+
+  scheduleIncomingRingtoneCycle(ctx);
+}
+
+function scheduleIncomingRingtoneCycle(ctx) {
+  if (!isIncomingRingtoneActive || ctx.state === 'closed') return;
   stopAndClearNodes(activeRingtoneNodes);
 
   const now = ctx.currentTime;
   const master = ctx.createGain();
-  master.gain.setValueAtTime(0.22, now);
+  master.gain.setValueAtTime(0.24, now);
   master.connect(ctx.destination);
   activeRingtoneNodes.push({ gain: master });
 
   /**
-   * Classic dual-harmonic telephone ring burst with subtle 20 Hz trill.
+   * Schedules a single warm melodic bell note with a gentle harmonic overtone.
+   * @param {number} freq
    * @param {number} startOffset
    * @param {number} duration
+   * @param {number} peakGain
    */
-  const scheduleRingBurst = (startOffset, duration) => {
-    const burstGain = ctx.createGain();
-    burstGain.gain.setValueAtTime(0.0001, now + startOffset);
-    burstGain.gain.linearRampToValueAtTime(1.0, now + startOffset + 0.02);
-    burstGain.gain.setValueAtTime(1.0, now + startOffset + duration - 0.03);
-    burstGain.gain.linearRampToValueAtTime(0.0001, now + startOffset + duration);
-    burstGain.connect(master);
+  const scheduleMelodyNote = (freq, startOffset, duration, peakGain = 0.85) => {
+    const startAt = now + startOffset;
+    const stopAt = startAt + duration + 0.04;
 
-    const oscA = ctx.createOscillator();
-    oscA.type = 'triangle';
-    oscA.frequency.setValueAtTime(784, now + startOffset);
+    const noteGain = ctx.createGain();
+    noteGain.gain.setValueAtTime(0.0001, startAt);
+    noteGain.gain.linearRampToValueAtTime(peakGain, startAt + 0.018);
+    noteGain.gain.exponentialRampToValueAtTime(0.0001, startAt + duration);
+    noteGain.connect(master);
 
-    const oscB = ctx.createOscillator();
-    oscB.type = 'sine';
-    oscB.frequency.setValueAtTime(988, now + startOffset);
+    const primary = ctx.createOscillator();
+    primary.type = 'triangle';
+    primary.frequency.setValueAtTime(freq, startAt);
+    primary.connect(noteGain);
 
-    // Subtle classic 20 Hz frequency warble for an authentic ringing bell feel
-    const lfo = ctx.createOscillator();
-    const lfoGainA = ctx.createGain();
-    const lfoGainB = ctx.createGain();
-    lfo.type = 'square';
-    lfo.frequency.setValueAtTime(18, now + startOffset);
-    lfoGainA.gain.setValueAtTime(28, now + startOffset);
-    lfoGainB.gain.setValueAtTime(36, now + startOffset);
-    lfo.connect(lfoGainA);
-    lfo.connect(lfoGainB);
-    lfoGainA.connect(oscA.frequency);
-    lfoGainB.connect(oscB.frequency);
+    const shimmerGain = ctx.createGain();
+    shimmerGain.gain.setValueAtTime(0.28, startAt);
+    shimmerGain.connect(noteGain);
 
-    const oscAGain = ctx.createGain();
-    oscAGain.gain.setValueAtTime(0.42, now + startOffset);
-    const oscBGain = ctx.createGain();
-    oscBGain.gain.setValueAtTime(0.58, now + startOffset);
+    const overtone = ctx.createOscillator();
+    overtone.type = 'sine';
+    overtone.frequency.setValueAtTime(freq * 2, startAt);
+    overtone.connect(shimmerGain);
 
-    oscA.connect(oscAGain);
-    oscB.connect(oscBGain);
-    oscAGain.connect(burstGain);
-    oscBGain.connect(burstGain);
-
-    oscA.start(now + startOffset);
-    oscB.start(now + startOffset);
-    lfo.start(now + startOffset);
-
-    const stopAt = now + startOffset + duration + 0.02;
-    oscA.stop(stopAt);
-    oscB.stop(stopAt);
-    lfo.stop(stopAt);
+    primary.start(startAt);
+    overtone.start(startAt);
+    primary.stop(stopAt);
+    overtone.stop(stopAt);
 
     activeRingtoneNodes.push(
-      { gain: burstGain },
-      { osc: oscA, gain: oscAGain },
-      { osc: oscB, gain: oscBGain },
-      { osc: lfo, gain: lfoGainA },
-      { gain: lfoGainB }
+      { osc: primary, gain: noteGain },
+      { osc: overtone, gain: shimmerGain }
     );
   };
 
-  // Classic double ring burst ("brrring - brrring")
-  scheduleRingBurst(0.0, 0.42);
-  scheduleRingBurst(0.56, 0.42);
+  // Distinct warm ascending 4-note phone melody (G5 -> B5 -> D6 -> G6), clearly
+  // different from the caller's classic 440Hz + 480Hz outgoing ringback pulse.
+  scheduleMelodyNote(783.99, 0.0, 0.34, 0.72); // G5
+  scheduleMelodyNote(987.77, 0.16, 0.34, 0.78); // B5
+  scheduleMelodyNote(1174.66, 0.32, 0.36, 0.84); // D6
+  scheduleMelodyNote(1567.98, 0.48, 0.62, 0.92); // G6
+
+  // Gentle echoing cadence repeat inside the cycle
+  scheduleMelodyNote(1174.66, 1.02, 0.28, 0.58); // D6
+  scheduleMelodyNote(1567.98, 1.18, 0.56, 0.72); // G6
 }
 
 /**
@@ -357,6 +418,7 @@ export function stopIncomingCallRingtoneTone() {
     incomingRingtoneTimer = null;
   }
   stopAndClearNodes(activeRingtoneNodes);
+  detachRingGestureResume();
 }
 
 /**
@@ -365,10 +427,13 @@ export function stopIncomingCallRingtoneTone() {
  */
 export function startIncomingCallRingtone() {
   if (typeof window === 'undefined') return;
-  if (isIncomingRingtoneActive && !isOutgoingRingbackActive) return;
+  if (isIncomingRingtoneActive && incomingRingtoneTimer !== null && !isOutgoingRingbackActive) {
+    return;
+  }
 
   stopAllCallTones();
   isIncomingRingtoneActive = true;
+  attachRingGestureResume();
   triggerIncomingRingtoneCycle();
   incomingRingtoneTimer = window.setInterval(() => {
     if (!isIncomingRingtoneActive) return;

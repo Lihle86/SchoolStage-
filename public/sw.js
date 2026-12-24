@@ -1,11 +1,10 @@
 /* SchoolStage Root PWA Service Worker (Offline Shell + Top-Bar Notifications & Call Alerts) */
 /* eslint-disable no-restricted-globals */
 
-const CACHE_NAME = 'schoolstage-app-v6';
+const CACHE_NAME = 'schoolstage-app-__SCHOOLSTAGE_BUILD_ID__';
 const DEFAULT_ICON = '/icon-192.png';
 const DEFAULT_BADGE = '/icon-192.png';
 const SHELL_ASSETS = [
-  '/',
   '/manifest.json',
   '/icon-192.png',
   '/icons/icon-192.png',
@@ -92,11 +91,28 @@ self.addEventListener('activate', (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((k) => k.startsWith('schoolstage-app-') && k !== CACHE_NAME)
+            .filter(
+              (k) =>
+                k !== CACHE_NAME &&
+                (k.startsWith('schoolstage-app-') ||
+                  k.startsWith('workbox-precache-') ||
+                  k.startsWith('workbox-runtime-'))
+            )
             .map((k) => caches.delete(k))
         )
       )
       .then(() => self.clients.claim())
+      .then(() =>
+        self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientsList) => {
+          clientsList.forEach((client) => {
+            try {
+              client.postMessage({ type: 'SCHOOLSTAGE_SW_UPDATED', version: CACHE_NAME });
+            } catch {
+              // ignore
+            }
+          });
+        })
+      )
   );
 });
 
@@ -109,14 +125,16 @@ self.addEventListener('fetch', (event) => {
   if (
     url.pathname.startsWith('/api/') ||
     url.pathname.startsWith('/ws') ||
+    url.pathname === '/sw.js' ||
     url.pathname === '/firebase-messaging-sw.js'
   ) {
     return;
   }
 
+  // HTML navigations: STRICT Network-First (never serve stale index.html when online)
   if (req.mode === 'navigate') {
     event.respondWith(
-      fetch(req)
+      fetch(new Request(req.url, { cache: 'no-store' }))
         .then((response) => {
           if (response && response.ok) {
             const copy = response.clone();
@@ -134,7 +152,27 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  if (/\.(?:png|jpg|jpeg|webp|svg|ico|woff2?|css|js|json|webmanifest)$/i.test(url.pathname)) {
+  // JS / CSS / JSON / WebManifest: STRICT Network-First so phones always run latest deployed code
+  if (/\.(?:css|js|mjs|json|webmanifest)$/i.test(url.pathname)) {
+    event.respondWith(
+      fetch(req, { cache: 'no-cache' })
+        .then((response) => {
+          if (response && response.ok) {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => {});
+          }
+          return response;
+        })
+        .catch(async () => {
+          const cached = await caches.match(req);
+          return cached || Response.error();
+        })
+    );
+    return;
+  }
+
+  // Static media / icons / fonts: Stale-While-Revalidate for fast rendering with background refresh
+  if (/\.(?:png|jpg|jpeg|webp|svg|ico|woff2?)$/i.test(url.pathname)) {
     event.respondWith(
       caches.match(req).then((cached) => {
         const networkFetch = fetch(req)
@@ -223,6 +261,11 @@ self.addEventListener('push', (event) => {
 self.addEventListener('message', (event) => {
   const msg = event.data;
   if (!msg) return;
+
+  if (msg.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+    return;
+  }
 
   if (msg.type === 'SCHOOLSTAGE_CLOSE_NOTIFICATION' && msg.tag) {
     event.waitUntil(
