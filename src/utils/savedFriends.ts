@@ -177,3 +177,67 @@ export function removeSavedFriend(userId: string, friendId: string): SavedFriend
   return writeSavedFriends(userId, next);
 }
 
+const REMOVED_FRIENDS_STORAGE_PREFIX = 'schoolstage_removed_friends_';
+
+function removedStorageKey(userId: string): string {
+  return `${REMOVED_FRIENDS_STORAGE_PREFIX}${userId.trim()}`;
+}
+
+export function isPlaceholderFriendName(value?: string | null): boolean {
+  const clean = (value || '').trim().toLowerCase();
+  if (!clean) return true;
+  return (
+    clean === 'schoolstage member' ||
+    clean === 'schoolstage friend' ||
+    clean === 'blocked schoolstage member' ||
+    clean === 'schoolstage contact'
+  );
+}
+
+export function readRemovedFriendIds(userId: string): string[] {
+  if (typeof window === 'undefined' || !userId || !userId.trim()) return [];
+  try {
+    const raw = window.localStorage.getItem(removedStorageKey(userId));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return Array.from(
+      new Set(
+        parsed
+          .filter((v): v is string => typeof v === 'string' && Boolean(v.trim()))
+          .map((v) => v.trim())
+      )
+    ).slice(0, 500);
+  } catch {
+    return [];
+  }
+}
+
+export function writeRemovedFriendIds(userId: string, ids: string[]): string[] {
+  const clean = Array.from(
+    new Set(ids.map((v) => (v || '').trim()).filter(Boolean))
+  ).slice(0, 500);
+  if (typeof window !== 'undefined' && userId && userId.trim()) {
+    try {
+      window.localStorage.setItem(removedStorageKey(userId), JSON.stringify(clean));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+  return clean;
+}
+
+export function addRemovedFriendId(userId: string, friendId: string): string[] {
+  const cleanId = (friendId || '').trim();
+  if (!userId || !userId.trim() || !cleanId) return readRemovedFriendIds(userId);
+  return writeRemovedFriendIds(userId, [...readRemovedFriendIds(userId), cleanId]);
+}
+
+export function clearRemovedFriendId(userId: string, friendId: string): string[] {
+  const cleanId = (friendId || '').trim();
+  if (!userId || !userId.trim() || !cleanId) return readRemovedFriendIds(userId);
+  return writeRemovedFriendIds(
+    userId,
+    readRemovedFriendIds(userId).filter((id) => id !== cleanId)
+  );
+}

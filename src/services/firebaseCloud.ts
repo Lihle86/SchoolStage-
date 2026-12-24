@@ -175,6 +175,11 @@ import {
   normalizePhonePlus27,
   STRICT_SA_PHONE_REGEX,
 } from '../utils/phone';
+import {
+  canonicalEmailKey,
+  canonicalPhoneMatchKey,
+  deduplicateCanonicalPeople,
+} from '../utils/canonicalIdentity';
 
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 const E164_GENERAL_REGEX = /^\+[1-9][0-9]{7,14}$/;
@@ -560,200 +565,17 @@ export function deduplicateSearchUsers<T extends DiscoveryUser>(
 ): T[] {
   const authUid = (auth.currentUser?.uid || '').trim();
   const authEmail = (auth.currentUser?.email || '').trim().toLowerCase();
-  const authPhoneNorm = auth.currentUser?.phoneNumber
-    ? normalizePhonePlus27(auth.currentUser.phoneNumber)
-    : '';
-  const excludedEmails = new Set(
-    [authEmail, (excludeMeta?.email || '').trim().toLowerCase()].filter(Boolean)
-  );
-  const excludedPhones = new Set(
-    [
-      authPhoneNorm,
-      excludeMeta?.phone ? normalizePhonePlus27(excludeMeta.phone) : '',
-    ].filter(Boolean)
-  );
-  const excluded = new Set([excludeUid, authUid].filter((id): id is string => Boolean(id && id.trim())));
-
-  // Track canonical cluster indices by uid, email, normalized phone, and fallback name
-  const clusters: T[] = [];
-  const uidToIdx = new Map<string, number>();
-  const emailToIdx = new Map<string, number>();
-  const phoneToIdx = new Map<string, number>();
-  const nameToIdx = new Map<string, number>();
-
-  const getRecency = (u: T): number => Math.max(u.lastSeenMs || 0, u.updatedAtMs || 0);
-  const getNormalizedName = (u: T): string =>
-    (u.fullName || u.displayName || u.name || '')
-      .trim()
-      .toLowerCase()
-      .replace(/\s+/g, ' ');
-  const getPhoneNorm = (u: T): string => (u.phone ? normalizePhonePlus27(u.phone) : '');
-  const getEmailNorm = (u: T): string =>
-    typeof u.email === 'string' && u.email.trim().includes('@') ? u.email.trim().toLowerCase() : '';
-  const isGoodDisplayName = (val?: string) => {
-    const clean = (val || '').trim();
-    return Boolean(
-      clean &&
-        clean !== 'SchoolStage Friend' &&
-        clean !== 'SchoolStage Member' &&
-        !clean.includes('@')
-    );
-  };
-
-  const mergeUsers = (a: T, b: T): T => {
-    const aTime = getRecency(a);
-    const bTime = getRecency(b);
-    const aScore = (a.isCloudUser ? 4 : 0) + (a.uid ? 2 : 0) + (a.isOnline ? 1 : 0);
-    const bScore = (b.isCloudUser ? 4 : 0) + (b.uid ? 2 : 0) + (b.isOnline ? 1 : 0);
-
-    // Prefer the cloud-backed / more recent record as primary, keeping best metadata from both
-    const primary =
-      b.isCloudUser && !a.isCloudUser
-        ? b
-        : a.isCloudUser && !b.isCloudUser
-        ? a
-        : bTime > aTime
-        ? b
-        : aTime > bTime
-        ? a
-        : bScore > aScore
-        ? b
-        : a;
-    const secondary = primary === a ? b : a;
-
-    const bestName = isGoodDisplayName(primary.fullName)
-      ? primary.fullName!
-      : isGoodDisplayName(secondary.fullName)
-      ? secondary.fullName!
-      : isGoodDisplayName(primary.displayName)
-      ? primary.displayName!
-      : isGoodDisplayName(secondary.displayName)
-      ? secondary.displayName!
-      : isGoodDisplayName(primary.name)
-      ? primary.name
-      : isGoodDisplayName(secondary.name)
-      ? secondary.name
-      : primary.fullName || primary.name || secondary.fullName || secondary.name || 'SchoolStage Member';
-
-    const bestAvatar =
-      primary.photoUrl ||
-      secondary.photoUrl ||
-      (primary.avatarKey && primary.avatarKey !== 'avatar-parent' ? primary.avatarKey : '') ||
-      (secondary.avatarKey && secondary.avatarKey !== 'avatar-parent' ? secondary.avatarKey : '') ||
-      primary.avatarKey ||
-      secondary.avatarKey ||
-      'avatar-parent';
-
-    // When merging duplicates of the same real account, prefer live online status if either record is online
-    // (unless the newer record is explicitly marked offline and substantially fresher > 2 min).
-    const freshestTime = Math.max(aTime, bTime);
-    const staleThresholdMs = 2 * 60 * 1000;
-    const mergedIsOnline = primary.isOnline
-      ? true
-      : Boolean(secondary.isOnline && freshestTime - Math.min(aTime, bTime) <= staleThresholdMs);
-
-    return {
-      ...secondary,
-      ...primary,
-      id: primary.uid || primary.id || secondary.uid || secondary.id,
-      uid: primary.uid || secondary.uid || primary.id || secondary.id,
-      name: bestName,
-      fullName: bestName,
-      displayName: primary.displayName || secondary.displayName || bestName,
-      email: primary.email || secondary.email,
-      phone: primary.phone || secondary.phone || '',
-      username: primary.username || secondary.username || '',
-      schoolName: primary.schoolName || secondary.schoolName || '',
-      avatarKey: bestAvatar,
-      photoUrl: primary.photoUrl || secondary.photoUrl,
-      isCloudUser: Boolean(primary.isCloudUser || secondary.isCloudUser),
-      isOnline: mergedIsOnline,
-      lastSeenMs: Math.max(a.lastSeenMs || 0, b.lastSeenMs || 0),
-      updatedAtMs: Math.max(a.updatedAtMs || 0, b.updatedAtMs || 0),
-      lastSeen: mergedIsOnline
-        ? 'Online'
-        : primary.lastSeen || secondary.lastSeen || 'Offline',
-    };
-  };
-
-  const registerKeys = (u: T, idx: number) => {
-    const uUid = (u.uid || '').trim();
-    const uId = (u.id || '').trim();
-    const uEmail = getEmailNorm(u);
-    const uPhone = getPhoneNorm(u);
-    const uName = getNormalizedName(u);
-    if (uUid) uidToIdx.set(uUid, idx);
-    if (uId) uidToIdx.set(uId, idx);
-    if (uEmail) emailToIdx.set(uEmail, idx);
-    if (uPhone) phoneToIdx.set(uPhone, idx);
-    if (uName && !uName.includes('@') && uName !== 'schoolstage friend' && uName !== 'schoolstage member') {
-      if (!nameToIdx.has(uName)) nameToIdx.set(uName, idx);
-    }
-  };
-
-  for (const entry of users) {
-    const entryUid = (entry.uid || '').trim();
-    const entryId = (entry.id || '').trim();
-    if ((entryUid && excluded.has(entryUid)) || (entryId && excluded.has(entryId))) {
-      continue;
-    }
-    const entryEmail = getEmailNorm(entry);
-    if (entryEmail && excludedEmails.has(entryEmail)) {
-      continue;
-    }
-    const entryPhoneNorm = getPhoneNorm(entry);
-    if (entryPhoneNorm && excludedPhones.has(entryPhoneNorm)) {
-      continue;
-    }
-
-    const entryName = getNormalizedName(entry);
-    let matchIdx: number | undefined;
-    if (entryUid && uidToIdx.has(entryUid)) {
-      matchIdx = uidToIdx.get(entryUid);
-    } else if (entryId && uidToIdx.has(entryId)) {
-      matchIdx = uidToIdx.get(entryId);
-    } else if (entryEmail && emailToIdx.has(entryEmail)) {
-      matchIdx = emailToIdx.get(entryEmail);
-    } else if (entryPhoneNorm && phoneToIdx.has(entryPhoneNorm)) {
-      matchIdx = phoneToIdx.get(entryPhoneNorm);
-    } else if (
-      entryName &&
-      !entryName.includes('@') &&
-      entryName !== 'schoolstage friend' &&
-      entryName !== 'schoolstage member' &&
-      nameToIdx.has(entryName)
-    ) {
-      const candidateIdx = nameToIdx.get(entryName)!;
-      const candidate = clusters[candidateIdx];
-      const candEmail = getEmailNorm(candidate);
-      const candPhone = getPhoneNorm(candidate);
-      // Only collapse by name when no unique email or phone conflicts
-      const emailConflict = Boolean(entryEmail && candEmail && entryEmail !== candEmail);
-      const phoneConflict = Boolean(entryPhoneNorm && candPhone && entryPhoneNorm !== candPhone);
-      const bothDifferentCloudUids = Boolean(
-        entry.isCloudUser &&
-          candidate.isCloudUser &&
-          (entryUid || entryId) &&
-          (candidate.uid || candidate.id) &&
-          (entryUid || entryId) !== (candidate.uid || candidate.id)
-      );
-      if (!emailConflict && !phoneConflict && !bothDifferentCloudUids) {
-        matchIdx = candidateIdx;
-      }
-    }
-
-    if (matchIdx === undefined) {
-      const newIdx = clusters.length;
-      clusters.push(entry);
-      registerKeys(entry, newIdx);
-    } else {
-      const merged = mergeUsers(clusters[matchIdx], entry);
-      clusters[matchIdx] = merged;
-      registerKeys(merged, matchIdx);
-    }
-  }
-
-  return clusters;
+  const authPhone = (auth.currentUser?.phoneNumber || '').trim();
+  return deduplicateCanonicalPeople(users, {
+    excludeSelf: {
+      uid: authUid || excludeUid,
+      id: excludeUid || authUid,
+      email: excludeMeta?.email || authEmail,
+      phone: excludeMeta?.phone || authPhone,
+    },
+    excludeIds: [excludeUid, authUid].filter((id): id is string => Boolean(id && id.trim())),
+    matchByNameFallback: true,
+  });
 }
 
 export function makeCloudThreadId(uid1: string, uid2: string): string {
@@ -5173,7 +4995,7 @@ function mapCloudCallSession(id: string, data: Record<string, unknown>): CloudCa
 }
 
 export function subscribeIncomingCloudCalls(
-  onIncomingCall: (session: CloudCallSession) => void
+  onIncomingCall: (session: CloudCallSession) => boolean | void
 ): Unsubscribe {
   const user = auth.currentUser;
   if (!isFirebaseConfigured || !user || user.isAnonymous) return () => {};
@@ -5195,8 +5017,10 @@ export function subscribeIncomingCloudCalls(
         if (!session) return;
         // Ignore stale ringing docs older than 2 minutes
         if (now - session.createdAtMs > 120_000) return;
-        seenCallIds.add(d.id);
-        onIncomingCall(session);
+        const accepted = onIncomingCall(session);
+        if (accepted !== false) {
+          seenCallIds.add(d.id);
+        }
       });
     },
     (error) => {
@@ -7036,6 +6860,8 @@ export async function sendCloudFriendRequest(input: {
   receiverId: string;
   senderName: string;
   senderSchool?: string;
+  receiverEmail?: string;
+  receiverPhone?: string;
 }): Promise<
   | { ok: true; request: CloudFriendRequestDoc }
   | {
@@ -7060,6 +6886,9 @@ export async function sendCloudFriendRequest(input: {
   if (senderId === receiverId) {
     return { ok: false, error: 'You cannot send a friend request to yourself.' };
   }
+  const targetEmailKey = canonicalEmailKey(input.receiverEmail);
+  const targetPhoneKey = canonicalPhoneMatchKey(input.receiverPhone);
+  const targetPhoneE164 = input.receiverPhone ? normalizePhonePlus27(input.receiverPhone) : '';
   const senderName = clampStr(input.senderName || 'SchoolStage Member', 100) || 'SchoolStage Member';
   const senderSchool = clampStr(input.senderSchool || '', 140);
   const requestId = buildFriendRequestDocId(senderId, receiverId);
@@ -7079,23 +6908,119 @@ export async function sendCloudFriendRequest(input: {
       };
     }
 
-    const [friendEdgeSnap, myUserSnap, existing, reverseExisting] = await Promise.all([
-      getDoc(doc(db, 'users', senderId, 'friends', receiverId)).catch(() => null),
-      getDoc(doc(db, 'users', senderId)).catch(() => null),
-      getDoc(reqRef).catch(() => null),
-      getDoc(reverseReqRef).catch(() => null),
-    ]);
+    // Collect all candidate UIDs representing the same person (receiverId + any duplicate account matching email/phone)
+    const candidatePeerIds = new Set<string>([receiverId]);
+    if (targetEmailKey || targetPhoneKey) {
+      const lookupPromises: Array<Promise<{ docs: Array<{ id: string; data: () => Record<string, unknown> }> }>> = [];
+      if (targetEmailKey) {
+        lookupPromises.push(
+          getDocs(query(collection(db, 'users'), where('email', '==', targetEmailKey), limit(5))).catch(() => ({
+            docs: [],
+          })) as Promise<{ docs: Array<{ id: string; data: () => Record<string, unknown> }> }>
+        );
+      }
+      if (targetPhoneE164) {
+        lookupPromises.push(
+          getDocs(query(collection(db, 'users'), where('normalizedPhone', '==', targetPhoneE164), limit(5))).catch(
+            () => ({ docs: [] })
+          ) as Promise<{ docs: Array<{ id: string; data: () => Record<string, unknown> }> }>
+        );
+      }
+      const lookupSnaps = await Promise.all(lookupPromises);
+      for (const snap of lookupSnaps) {
+        for (const d of snap.docs) {
+          if (d.id && d.id !== senderId) {
+            candidatePeerIds.add(d.id);
+          }
+        }
+      }
+    }
+
+    const [friendEdgeSnap, myUserSnap, existing, reverseExisting, outPendingSnap, inPendingSnap] =
+      await Promise.all([
+        getDoc(doc(db, 'users', senderId, 'friends', receiverId)).catch(() => null),
+        getDoc(doc(db, 'users', senderId)).catch(() => null),
+        getDoc(reqRef).catch(() => null),
+        getDoc(reverseReqRef).catch(() => null),
+        candidatePeerIds.size > 1
+          ? getDocs(
+              query(
+                collection(db, FRIEND_REQUESTS_COLLECTION),
+                where('senderId', '==', senderId),
+                limit(100)
+              )
+            ).catch(() => null)
+          : Promise.resolve(null),
+        candidatePeerIds.size > 1
+          ? getDocs(
+              query(
+                collection(db, FRIEND_REQUESTS_COLLECTION),
+                where('receiverId', '==', senderId),
+                limit(100)
+              )
+            ).catch(() => null)
+          : Promise.resolve(null),
+      ]);
 
     const myFriendsArr =
       myUserSnap?.exists() && Array.isArray(myUserSnap.data()?.friends)
-        ? (myUserSnap.data()?.friends as unknown[])
+        ? (myUserSnap.data()?.friends as unknown[]).filter((v): v is string => typeof v === 'string')
         : [];
-    if (friendEdgeSnap?.exists() || myFriendsArr.includes(receiverId)) {
+    const hasFriendByAlias = Array.from(candidatePeerIds).some((cid) => myFriendsArr.includes(cid));
+    if (friendEdgeSnap?.exists() || hasFriendByAlias) {
       return {
         ok: false,
         reason: 'already_friends',
         error: 'You are already friends with this member.',
       };
+    }
+
+    // Check alias docs across friend_requests matching any UID for the same email/phone
+    if (outPendingSnap) {
+      for (const d of outPendingSnap.docs) {
+        const data = d.data() as Record<string, unknown>;
+        const recId = String(data.receiverId || '');
+        if (!candidatePeerIds.has(recId)) continue;
+        const parsed = parseCloudFriendRequestSnap(d.id, data);
+        if (data.status === 'accepted') {
+          return {
+            ok: false,
+            reason: 'already_friends',
+            error: 'You are already friends with this member.',
+          };
+        }
+        if (data.status === 'pending') {
+          return {
+            ok: false,
+            reason: 'already_pending',
+            request: parsed || undefined,
+            error: 'Friend request already sent.',
+          };
+        }
+      }
+    }
+    if (inPendingSnap) {
+      for (const d of inPendingSnap.docs) {
+        const data = d.data() as Record<string, unknown>;
+        const sndId = String(data.senderId || '');
+        if (!candidatePeerIds.has(sndId)) continue;
+        const parsed = parseCloudFriendRequestSnap(d.id, data);
+        if (data.status === 'accepted') {
+          return {
+            ok: false,
+            reason: 'already_friends',
+            error: 'You are already friends with this member.',
+          };
+        }
+        if (data.status === 'pending') {
+          return {
+            ok: false,
+            reason: 'incoming_pending',
+            request: parsed || undefined,
+            error: 'This member has already sent you a friend request.',
+          };
+        }
+      }
     }
 
     if (reverseExisting?.exists()) {
@@ -7304,10 +7229,17 @@ export async function respondCloudFriendRequest(
         updatedAt: serverTimestamp(),
       });
       if (receiverSnap?.exists() && senderId && senderId !== receiverId) {
-        batch.update(doc(db, 'users', receiverId), {
+        const receiverRemoved = Array.isArray(receiverData.removedFriendIds)
+          ? (receiverData.removedFriendIds as unknown[]).filter((v): v is string => typeof v === 'string')
+          : [];
+        const receiverUpdate: Record<string, unknown> = {
           friends: arrayUnion(senderId),
           updatedAt: serverTimestamp(),
-        });
+        };
+        if (receiverRemoved.includes(senderId)) {
+          receiverUpdate.removedFriendIds = arrayRemove(senderId);
+        }
+        batch.update(doc(db, 'users', receiverId), receiverUpdate);
         batch.set(
           doc(db, 'users', receiverId, 'friends', senderId),
           {
@@ -7326,10 +7258,17 @@ export async function respondCloudFriendRequest(
         );
       }
       if (senderSnap?.exists() && senderId && senderId !== receiverId) {
-        batch.update(doc(db, 'users', senderId), {
+        const senderRemoved = Array.isArray(senderData.removedFriendIds)
+          ? (senderData.removedFriendIds as unknown[]).filter((v): v is string => typeof v === 'string')
+          : [];
+        const senderUpdate: Record<string, unknown> = {
           friends: arrayUnion(receiverId),
           updatedAt: serverTimestamp(),
-        });
+        };
+        if (senderRemoved.includes(receiverId)) {
+          senderUpdate.removedFriendIds = arrayRemove(receiverId);
+        }
+        batch.update(doc(db, 'users', senderId), senderUpdate);
         batch.set(
           doc(db, 'users', senderId, 'friends', receiverId),
           {
@@ -7360,6 +7299,7 @@ export async function respondCloudFriendRequest(
           await Promise.allSettled([
             updateDoc(doc(db, 'users', receiverId), {
               friends: arrayUnion(senderId),
+              removedFriendIds: arrayRemove(senderId),
               updatedAt: serverTimestamp(),
             }),
             setDoc(
@@ -8125,9 +8065,72 @@ export function subscribeCloudUserBlockState(
 }
 
 /**
- * Removes a friendship from BOTH users' Firestore friend lists (`users/{uid}/friends/{peer}`
- * subcollections, `users/{uid}.friends` arrays, and accepted `friend_requests` records)
- * without deleting `chats/{chatId}` message history.
+ * Subscribes in real time to `users/{userUid}.removedFriendIds` so unfriended peers
+ * never re-sync onto MY FRIENDS or Chats across refreshes or other devices.
+ */
+export function subscribeCloudRemovedFriends(
+  userUid: string,
+  onRemovedUids: (removedUids: string[]) => void
+): Unsubscribe {
+  const user = auth.currentUser;
+  const safeUid = sanitizeSafeId(userUid || '');
+  if (!isFirebaseConfigured || !user || user.isAnonymous || !safeUid) {
+    return () => {};
+  }
+  return onSnapshot(
+    doc(db, 'users', safeUid),
+    (snap) => {
+      if (!snap.exists()) {
+        onRemovedUids([]);
+        return;
+      }
+      const raw = snap.data()?.removedFriendIds;
+      if (!Array.isArray(raw)) {
+        onRemovedUids([]);
+        return;
+      }
+      const uids = Array.from(
+        new Set(
+          raw
+            .filter((v): v is string => typeof v === 'string' && Boolean(v.trim()))
+            .map((v) => v.trim())
+            .filter((v) => v !== safeUid)
+        )
+      );
+      onRemovedUids(uids);
+    },
+    () => {
+      // ignore transient listener error
+    }
+  );
+}
+
+/**
+ * Removes a UID from `users/{myUid}.removedFriendIds` when a brand-new friend request
+ * is explicitly accepted later.
+ */
+export async function clearRemovedFriendFromCloud(friendUid: string): Promise<void> {
+  const user = auth.currentUser;
+  const safeFriend = sanitizeSafeId(friendUid || '');
+  if (!isFirebaseConfigured || !user || user.isAnonymous || !safeFriend || safeFriend === user.uid) {
+    return;
+  }
+  try {
+    await updateDoc(doc(db, 'users', sanitizeSafeId(user.uid)), {
+      removedFriendIds: arrayRemove(safeFriend),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // ignore if doc does not exist yet
+  }
+}
+
+/**
+ * Removes a friendship permanently from BOTH users' Firestore friend lists
+ * (`users/{uid}/friends/{peer}`, `users/{uid}.friends`, `users/{uid}/contacts/{peer}`,
+ * matching `friend_requests` AND legacy `contactRequests` docs in either direction)
+ * and persists the ID in `users/{myUid}.removedFriendIds` so cloud sync never
+ * re-adds a deleted friend on page refresh unless a brand-new request is accepted.
  */
 export async function removeCloudFriend(
   friendUid: string
@@ -8142,10 +8145,41 @@ export async function removeCloudFriend(
     return { ok: false, error: 'Invalid friend ID.' };
   }
 
+  const deleteMatchingQueries = async (
+    colName: string,
+    fieldA: string,
+    fieldB: string
+  ): Promise<void> => {
+    const q1 = query(
+      collection(db, colName),
+      where(fieldA, '==', myUid),
+      where(fieldB, '==', safeFriend),
+      limit(50)
+    );
+    const q2 = query(
+      collection(db, colName),
+      where(fieldA, '==', safeFriend),
+      where(fieldB, '==', myUid),
+      limit(50)
+    );
+    const snaps = await Promise.allSettled([getDocs(q1), getDocs(q2)]);
+    const deletes: Promise<unknown>[] = [];
+    for (const s of snaps) {
+      if (s.status !== 'fulfilled') continue;
+      s.value.docs.forEach((d) => {
+        deletes.push(deleteDoc(d.ref));
+      });
+    }
+    if (deletes.length > 0) {
+      await Promise.allSettled(deletes);
+    }
+  };
+
   const ops: Promise<unknown>[] = [
     deleteDoc(doc(db, 'users', myUid, 'friends', safeFriend)),
     updateDoc(doc(db, 'users', myUid), {
       friends: arrayRemove(safeFriend),
+      removedFriendIds: arrayUnion(safeFriend),
       updatedAt: serverTimestamp(),
     }),
     // Peer-side cleanup (allowed by firestore.rules when request.auth.uid == friendId / removing own UID)
@@ -8154,25 +8188,18 @@ export async function removeCloudFriend(
       friends: arrayRemove(myUid),
       updatedAt: serverTimestamp(),
     }),
-    // Remove accepted friend_requests in either direction so they disappear from accepted listeners
+    // Remove deterministic friend_requests in either direction
     deleteDoc(doc(db, FRIEND_REQUESTS_COLLECTION, buildFriendRequestDocId(myUid, safeFriend))),
     deleteDoc(doc(db, FRIEND_REQUESTS_COLLECTION, buildFriendRequestDocId(safeFriend, myUid))),
+    // Remove own contacts subcollection edge (accepted) for all non-anonymous users
+    deleteDoc(doc(db, 'users', myUid, 'contacts', safeFriend)),
+    // Remove any legacy/non-standard friend_requests and contactRequests docs between both users
+    deleteMatchingQueries(FRIEND_REQUESTS_COLLECTION, 'senderId', 'receiverId'),
+    deleteMatchingQueries('contactRequests', 'fromUid', 'toUid'),
   ];
 
-  if (user.emailVerified) {
-    const edgeRef = doc(db, 'users', myUid, 'contacts', safeFriend);
-    ops.push(
-      getDoc(edgeRef).then((snap) => {
-        if (snap.exists() && snap.data()?.relation === 'accepted') {
-          return deleteDoc(edgeRef);
-        }
-        return undefined;
-      })
-    );
-  }
-
   const results = await Promise.allSettled(ops);
-  // At least our own side (deleteDoc on own friends edge or arrayRemove on own doc) should succeed
+  // At least our own side (deleteDoc on own friends edge or arrayRemove+removedFriendIds on own doc) should succeed
   const mySideSucceeded =
     results[0].status === 'fulfilled' || results[1].status === 'fulfilled';
   if (!mySideSucceeded) {
@@ -8181,3 +8208,170 @@ export async function removeCloudFriend(
   return { ok: true };
 }
 
+/**
+ * Deduplicates the signed-in user's Cloud Firestore `friends` array,
+ * `friend_requests` documents, and legacy `contactRequests` documents so
+ * duplicate entries are permanently cleaned up across all devices.
+ * Only writes/deletes when actual duplicates exist (zero no-op writes).
+ */
+export async function cleanupCloudDuplicateFriendsAndRequests(
+  explicitUid?: string
+): Promise<void> {
+  const fbUser = auth.currentUser;
+  if (!isFirebaseConfigured || !fbUser || fbUser.isAnonymous) return;
+  const myUid = (explicitUid || fbUser.uid || '').trim();
+  if (!myUid || myUid !== fbUser.uid || !SAFE_ID_REGEX.test(myUid)) return;
+
+  const statusRank = (s: unknown): number => {
+    if (s === 'accepted') return 3;
+    if (s === 'pending') return 2;
+    if (s === 'declined') return 1;
+    return 0;
+  };
+
+  try {
+    const userRef = doc(db, 'users', myUid);
+    const [userSnap, outReqSnap, inReqSnap, outLegacySnap, inLegacySnap] = await Promise.all([
+      getDoc(userRef).catch(() => null),
+      getDocs(
+        query(collection(db, FRIEND_REQUESTS_COLLECTION), where('senderId', '==', myUid), limit(100))
+      ).catch(() => null),
+      getDocs(
+        query(collection(db, FRIEND_REQUESTS_COLLECTION), where('receiverId', '==', myUid), limit(100))
+      ).catch(() => null),
+      getDocs(
+        query(collection(db, 'contactRequests'), where('fromUid', '==', myUid), limit(50))
+      ).catch(() => null),
+      getDocs(
+        query(collection(db, 'contactRequests'), where('toUid', '==', myUid), limit(50))
+      ).catch(() => null),
+    ]);
+
+    const ops: Array<Promise<unknown>> = [];
+
+    // 1. Deduplicate `users/{uid}.friends` array (remove duplicates, self UID, and removedFriendIds)
+    if (userSnap?.exists()) {
+      const data = userSnap.data() as Record<string, unknown>;
+      const rawFriends = Array.isArray(data.friends) ? data.friends : [];
+      const removedSet = new Set<string>(
+        Array.isArray(data.removedFriendIds)
+          ? data.removedFriendIds.filter((v): v is string => typeof v === 'string' && Boolean(v.trim()))
+          : []
+      );
+      const dedupedFriends: string[] = [];
+      const seenFriendIds = new Set<string>();
+      for (const raw of rawFriends) {
+        if (typeof raw !== 'string') continue;
+        const clean = raw.trim();
+        if (!clean || clean === myUid || removedSet.has(clean) || seenFriendIds.has(clean)) continue;
+        seenFriendIds.add(clean);
+        dedupedFriends.push(clean);
+      }
+      if (dedupedFriends.length !== rawFriends.length) {
+        ops.push(
+          updateDoc(userRef, {
+            friends: dedupedFriends,
+            updatedAt: serverTimestamp(),
+          }).catch(() => {})
+        );
+      }
+    }
+
+    // 2. Deduplicate `friend_requests` docs pointing to the same peer UID across both directions
+    const bestReqByPeer = new Map<
+      string,
+      { id: string; rank: number; ts: number; isCanonical: boolean }
+    >();
+    const toDeleteFriendReqIds = new Set<string>();
+
+    const inspectFriendReqDoc = (id: string, data: Record<string, unknown>) => {
+      const senderId = String(data.senderId || '').trim();
+      const receiverId = String(data.receiverId || '').trim();
+      if (!senderId || !receiverId) return;
+      if (senderId === receiverId) {
+        toDeleteFriendReqIds.add(id);
+        return;
+      }
+      const peerId = senderId === myUid ? receiverId : senderId;
+      const rank = statusRank(data.status);
+      const ts =
+        data.createdAt instanceof Timestamp
+          ? data.createdAt.toMillis()
+          : typeof data.updatedAt === 'number'
+          ? data.updatedAt
+          : 0;
+      const isCanonical = id === buildFriendRequestDocId(senderId, receiverId);
+
+      const current = bestReqByPeer.get(peerId);
+      if (!current) {
+        bestReqByPeer.set(peerId, { id, rank, ts, isCanonical });
+        return;
+      }
+      const newWins =
+        rank > current.rank ||
+        (rank === current.rank && isCanonical && !current.isCanonical) ||
+        (rank === current.rank && isCanonical === current.isCanonical && ts > current.ts);
+      if (newWins) {
+        toDeleteFriendReqIds.add(current.id);
+        bestReqByPeer.set(peerId, { id, rank, ts, isCanonical });
+      } else {
+        toDeleteFriendReqIds.add(id);
+      }
+    };
+
+    outReqSnap?.docs.forEach((d) =>
+      inspectFriendReqDoc(d.id, d.data() as Record<string, unknown>)
+    );
+    inReqSnap?.docs.forEach((d) =>
+      inspectFriendReqDoc(d.id, d.data() as Record<string, unknown>)
+    );
+
+    toDeleteFriendReqIds.forEach((dupId) => {
+      ops.push(deleteDoc(doc(db, FRIEND_REQUESTS_COLLECTION, dupId)).catch(() => {}));
+    });
+
+    // 3. Deduplicate legacy `contactRequests` docs for the same peer UID
+    const bestLegacyByPeer = new Map<string, { id: string; rank: number; ts: number }>();
+    const toDeleteLegacyIds = new Set<string>();
+    const inspectLegacyDoc = (id: string, data: Record<string, unknown>) => {
+      const fromUid = String(data.fromUid || '').trim();
+      const toUid = String(data.toUid || '').trim();
+      if (!fromUid || !toUid) return;
+      if (fromUid === toUid) {
+        toDeleteLegacyIds.add(id);
+        return;
+      }
+      const peerId = fromUid === myUid ? toUid : fromUid;
+      const rank = statusRank(data.status);
+      const ts = data.createdAt instanceof Timestamp ? data.createdAt.toMillis() : 0;
+      const current = bestLegacyByPeer.get(peerId);
+      if (!current) {
+        bestLegacyByPeer.set(peerId, { id, rank, ts });
+        return;
+      }
+      if (rank > current.rank || (rank === current.rank && ts > current.ts)) {
+        toDeleteLegacyIds.add(current.id);
+        bestLegacyByPeer.set(peerId, { id, rank, ts });
+      } else {
+        toDeleteLegacyIds.add(id);
+      }
+    };
+
+    outLegacySnap?.docs.forEach((d) =>
+      inspectLegacyDoc(d.id, d.data() as Record<string, unknown>)
+    );
+    inLegacySnap?.docs.forEach((d) =>
+      inspectLegacyDoc(d.id, d.data() as Record<string, unknown>)
+    );
+
+    toDeleteLegacyIds.forEach((dupId) => {
+      ops.push(deleteDoc(doc(db, 'contactRequests', dupId)).catch(() => {}));
+    });
+
+    if (ops.length > 0) {
+      await Promise.allSettled(ops);
+    }
+  } catch {
+    // non-fatal cleanup failure
+  }
+}

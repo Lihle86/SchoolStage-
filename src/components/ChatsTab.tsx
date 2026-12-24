@@ -112,9 +112,16 @@ import { saveMediaToPhone } from '../utils/mediaSave';
 import { readCachedPrivateChats, saveCachedPrivateChats } from '../utils/offlineMessageStore';
 import {
   type SavedFriendRecord,
+  isPlaceholderFriendName,
   readSavedFriends,
   writeSavedFriends,
 } from '../utils/savedFriends';
+import {
+  canonicalEmailKey,
+  canonicalPhoneMatchKey,
+  deduplicateCanonicalChats,
+  deduplicateCanonicalPeople,
+} from '../utils/canonicalIdentity';
 import { UserAvatar } from './MediaArtwork';
 import { StrictPhoneInput } from './StrictPhoneInput';
 import { SuggestedFriendCard } from './SuggestedFriendCard';
@@ -143,6 +150,7 @@ interface ChatsTabProps {
   groups: CommunityGroup[];
   contactRequests: ContactRequest[];
   savedFriends?: SavedFriendRecord[];
+  removedFriendIds?: string[];
   cloudFriendRequestsReady?: boolean;
   authSessionToken: string | null;
   cloudConnected?: boolean;
@@ -634,6 +642,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   groups,
   contactRequests,
   savedFriends = [],
+  removedFriendIds = [],
   cloudFriendRequestsReady = false,
   authSessionToken,
   cloudConnected = false,
@@ -1294,24 +1303,81 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     (r) => r.toUserId === currentUser.id && r.status === 'pending'
   );
 
-  const visibleChats = privateChats
-    .filter((c) => {
+  const removedFriendIdSet = new Set(removedFriendIds);
+
+  const myNormalizedPhone = canonicalPhoneMatchKey(currentUser.phone);
+  const myNormalizedEmail = canonicalEmailKey(currentUser.email || auth.currentUser?.email || '');
+  const myFbUidForSelf = liveFirebaseUid || auth.currentUser?.uid || '';
+  const myNormalizedDisplayNames = new Set(
+    [
+      currentUser.fullName,
+      currentUser.name,
+      currentUser.displayName,
+      auth.currentUser?.displayName,
+    ]
+      .map((v) => (v || '').trim().toLowerCase())
+      .filter((v) => Boolean(v) && !isPlaceholderFriendName(v))
+  );
+  const isSelfUser = (
+    uidCandidate?: string,
+    idCandidate?: string,
+    phoneCandidate?: string,
+    emailCandidate?: string,
+    nameCandidate?: string
+  ) => {
+    if (idCandidate && idCandidate === currentUser.id) return true;
+    if (uidCandidate && uidCandidate === currentUser.id) return true;
+    if (myFbUidForSelf && (uidCandidate === myFbUidForSelf || idCandidate === myFbUidForSelf)) {
+      return true;
+    }
+    const candEmail = canonicalEmailKey(emailCandidate);
+    if (myNormalizedEmail && candEmail && candEmail === myNormalizedEmail) {
+      return true;
+    }
+    const candPhone = canonicalPhoneMatchKey(phoneCandidate);
+    if (myNormalizedPhone && candPhone && candPhone === myNormalizedPhone) {
+      return true;
+    }
+    const nameNorm = (nameCandidate || '').trim().toLowerCase();
+    if (nameNorm && !isPlaceholderFriendName(nameNorm) && myNormalizedDisplayNames.has(nameNorm)) {
+      return true;
+    }
+    return false;
+  };
+
+  const visibleChats = deduplicateCanonicalChats(
+    privateChats.filter((c) => {
       if (!c.participantIds.includes(currentUser.id)) return false;
       const otherId = c.participantIds.find((id) => id !== currentUser.id);
       if (!otherId || currentUser.blockedUserIds.includes(otherId)) return false;
+      if (isSelfUser(undefined, otherId)) return false;
+      const otherProfile = getUser(otherId);
+      const displayCandidate =
+        otherProfile?.fullName ||
+        otherProfile?.name ||
+        c.messages.find((m) => m.senderId !== currentUser.id)?.senderName ||
+        '';
+      if (isSelfUser(undefined, otherId, otherProfile?.phone, otherProfile?.email, displayCandidate)) {
+        return false;
+      }
+      if (displayCandidate && isPlaceholderFriendName(displayCandidate) && c.messages.length === 0) {
+        return false;
+      }
       return true;
-    })
-    .sort((a, b) => {
-      const aTime =
-        (typeof a.updatedAtMs === 'number' && a.updatedAtMs > 0
-          ? a.updatedAtMs
-          : a.messages[a.messages.length - 1]?.createdAtMs) || 0;
-      const bTime =
-        (typeof b.updatedAtMs === 'number' && b.updatedAtMs > 0
-          ? b.updatedAtMs
-          : b.messages[b.messages.length - 1]?.createdAtMs) || 0;
-      return bTime - aTime;
-    });
+    }),
+    currentUser.id,
+    (peerId) => getUser(peerId)
+  ).sort((a, b) => {
+    const aTime =
+      (typeof a.updatedAtMs === 'number' && a.updatedAtMs > 0
+        ? a.updatedAtMs
+        : a.messages[a.messages.length - 1]?.createdAtMs) || 0;
+    const bTime =
+      (typeof b.updatedAtMs === 'number' && b.updatedAtMs > 0
+        ? b.updatedAtMs
+        : b.messages[b.messages.length - 1]?.createdAtMs) || 0;
+    return bTime - aTime;
+  });
 
   const normalizedChatSearch = chatListSearch.trim().toLowerCase();
   const filteredVisibleChats = normalizedChatSearch
@@ -1687,31 +1753,6 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     onToast('Restored hidden friend suggestions.');
   };
 
-  const myNormalizedPhone = currentUser.phone ? normalizePhonePlus27(currentUser.phone) : '';
-  const myNormalizedEmail = (currentUser.email || auth.currentUser?.email || '')
-    .trim()
-    .toLowerCase();
-  const myFbUidForSelf = liveFirebaseUid || auth.currentUser?.uid || '';
-  const isSelfUser = (
-    uidCandidate?: string,
-    idCandidate?: string,
-    phoneCandidate?: string,
-    emailCandidate?: string
-  ) => {
-    if (idCandidate && idCandidate === currentUser.id) return true;
-    if (uidCandidate && uidCandidate === currentUser.id) return true;
-    if (myFbUidForSelf && (uidCandidate === myFbUidForSelf || idCandidate === myFbUidForSelf)) {
-      return true;
-    }
-    if (myNormalizedEmail && emailCandidate && emailCandidate.trim().toLowerCase() === myNormalizedEmail) {
-      return true;
-    }
-    if (myNormalizedPhone && phoneCandidate && normalizePhonePlus27(phoneCandidate) === myNormalizedPhone) {
-      return true;
-    }
-    return false;
-  };
-
   const matchesUniversalNameFilter = (user: DiscoveryUser, queryText: string): boolean => {
     const words = queryText.trim().toLowerCase().split(/\s+/).filter(Boolean);
     if (words.length === 0) return true;
@@ -1722,15 +1763,14 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   };
 
   const registeredMembers: DiscoveryUser[] = (() => {
-    const map = new Map<string, DiscoveryUser>();
+    const candidates: DiscoveryUser[] = [];
 
     for (const u of directoryUsers) {
-      if (isSelfUser(undefined, u.id, u.phone, u.email) || currentUser.blockedUserIds.includes(u.id)) continue;
       const fullName = (u.fullName || u.name || '').trim();
       const parts = fullName.split(/\s+/).filter(Boolean);
       const firstName = (u.firstName || parts[0] || '').trim();
       const surname = (u.surname || (parts.length > 1 ? parts.slice(1).join(' ') : '')).trim();
-      map.set(u.id, {
+      candidates.push({
         id: u.id,
         uid: u.id,
         name: fullName || u.name,
@@ -1761,52 +1801,40 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     }
     for (const d of directCloudUsers) {
       const targetId = d.uid || d.id;
-      if (
-        !targetId ||
-        isSelfUser(d.uid, targetId, d.phone, d.email) ||
-        currentUser.blockedUserIds.includes(targetId)
-      ) {
-        continue;
-      }
-      const existing = map.get(targetId);
-      map.set(targetId, {
-        ...existing,
+      if (!targetId) continue;
+      candidates.push({
         ...d,
         id: targetId,
         uid: targetId,
         isCloudUser: true,
-        name: d.fullName || d.displayName || d.name || existing?.name || 'SchoolStage Member',
-        fullName: d.fullName || d.displayName || d.name || existing?.fullName,
-        fullNameLowercase: d.fullNameLowercase || existing?.fullNameLowercase,
-        displayName: d.displayName || d.fullName || d.name || existing?.displayName,
-        phone: d.phone || existing?.phone,
-        email: d.email || existing?.email,
-        schoolName: d.schoolName || existing?.schoolName,
-        photoUrl: d.photoUrl || existing?.photoUrl,
-        avatarKey: d.photoUrl || d.avatarKey || existing?.avatarKey || 'avatar-parent',
+        name: d.fullName || d.displayName || d.name || 'SchoolStage Member',
+        fullName: d.fullName || d.displayName || d.name,
+        displayName: d.displayName || d.fullName || d.name,
+        avatarKey: d.photoUrl || d.avatarKey || 'avatar-parent',
       });
     }
     for (const c of cloudSameSchoolProfiles) {
-      if (isSelfUser(c.uid, c.id, c.phone, c.email) || currentUser.blockedUserIds.includes(c.id)) {
-        continue;
-      }
-      if (!map.has(c.id)) {
-        map.set(c.id, { ...c, isCloudUser: true });
-      }
+      candidates.push({ ...c, isCloudUser: true });
     }
-    return Array.from(map.values());
+
+    return deduplicateCanonicalPeople(candidates, {
+      excludeSelf: {
+        uid: myFbUidForSelf,
+        id: currentUser.id,
+        email: myNormalizedEmail,
+        phone: currentUser.phone,
+        displayNames: Array.from(myNormalizedDisplayNames),
+      },
+      excludeIds: currentUser.blockedUserIds,
+      excludePlaceholders: true,
+      matchByNameFallback: true,
+    });
   })();
 
-  // Unified permanently saved cloud friends list (deduplicated by uid/email/phone, excluding self and blocked users)
+  // Unified permanently saved cloud friends list (deduplicated by canonical uid/email/SA phone, excluding self, blocked & removed users)
   const myFriendsList: UserProfile[] = (() => {
     const isRealName = (val?: string) =>
-      Boolean(
-        val &&
-          val.trim() &&
-          val !== 'SchoolStage Friend' &&
-          val !== 'SchoolStage Member' &&
-          !val.includes('@')
-      );
+      Boolean(val && val.trim() && !isPlaceholderFriendName(val) && !val.includes('@'));
     const savedById = new Map<string, SavedFriendRecord>();
     savedFriends.forEach((sf) => {
       const fid = (sf.friendId || sf.id || '').trim();
@@ -1831,27 +1859,13 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
       if (myIds.has(r.toUserId) && r.fromUserId) allIds.add(r.fromUserId);
     });
 
-    const list: UserProfile[] = [];
-    const uidToIdx = new Map<string, number>();
-    const emailToIdx = new Map<string, number>();
-    const phoneToIdx = new Map<string, number>();
-
-    const registerFriendKeys = (u: UserProfile, idx: number) => {
-      const uId = (u.id || '').trim();
-      const uEmail = (u.email || '').trim().toLowerCase();
-      const uPhone = u.phone ? normalizePhonePlus27(u.phone) : '';
-      if (uId) uidToIdx.set(uId, idx);
-      if (uEmail && uEmail.includes('@')) emailToIdx.set(uEmail, idx);
-      if (uPhone) phoneToIdx.set(uPhone, idx);
-    };
-
+    const candidates: UserProfile[] = [];
     allIds.forEach((friendId) => {
-      if (!friendId || currentUser.blockedUserIds.includes(friendId)) return;
+      if (!friendId || currentUser.blockedUserIds.includes(friendId) || removedFriendIdSet.has(friendId)) {
+        return;
+      }
       const saved = savedById.get(friendId);
       const dirProfile = getUser(friendId);
-      if (isSelfUser(undefined, friendId, dirProfile?.phone, dirProfile?.email)) return;
-
-      let candidate: UserProfile | null = null;
       if (dirProfile) {
         const resolvedName = isRealName(dirProfile.fullName)
           ? dirProfile.fullName!
@@ -1859,8 +1873,9 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
           ? dirProfile.name
           : isRealName(saved?.name)
           ? saved!.name
-          : dirProfile.fullName || dirProfile.name || saved?.name || 'SchoolStage Friend';
-        candidate = {
+          : dirProfile.fullName || dirProfile.name || saved?.name || '';
+        if (isPlaceholderFriendName(resolvedName)) return;
+        candidates.push({
           ...dirProfile,
           name: resolvedName,
           fullName: resolvedName,
@@ -1870,12 +1885,12 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
             dirProfile.avatarKey && dirProfile.avatarKey !== 'avatar-parent'
               ? dirProfile.avatarKey
               : saved?.avatar || dirProfile.avatarKey || 'avatar-parent',
-        };
-      } else if (saved) {
-        candidate = {
+        });
+      } else if (saved && !isPlaceholderFriendName(saved.name)) {
+        candidates.push({
           id: friendId,
-          name: saved.name || 'SchoolStage Friend',
-          fullName: saved.name || 'SchoolStage Friend',
+          name: saved.name,
+          fullName: saved.name,
           username: saved.handle || '',
           role: 'Public / Parent / Elder',
           phone: '',
@@ -1889,52 +1904,21 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
           acceptedContactIds: [],
           blockedUserIds: [],
           inviteCode: '',
-        };
-      }
-      if (!candidate) return;
-
-      const cEmail = (candidate.email || '').trim().toLowerCase();
-      const cPhone = candidate.phone ? normalizePhonePlus27(candidate.phone) : '';
-      let existingIdx: number | undefined;
-      if (uidToIdx.has(candidate.id)) existingIdx = uidToIdx.get(candidate.id);
-      else if (cEmail && cEmail.includes('@') && emailToIdx.has(cEmail)) existingIdx = emailToIdx.get(cEmail);
-      else if (cPhone && phoneToIdx.has(cPhone)) existingIdx = phoneToIdx.get(cPhone);
-
-      if (existingIdx === undefined) {
-        const newIdx = list.length;
-        list.push(candidate);
-        registerFriendKeys(candidate, newIdx);
-      } else {
-        const existing = list[existingIdx];
-        const existingOnline = isUserVisiblyOnline(existing);
-        const candOnline = isUserVisiblyOnline(candidate);
-        const pickCand =
-          (candOnline && !existingOnline) ||
-          (candOnline === existingOnline && Boolean(dirProfile) && !getUser(existing.id));
-        const primary = pickCand ? candidate : existing;
-        const secondary = pickCand ? existing : candidate;
-        const mergedName = isRealName(primary.fullName)
-          ? primary.fullName!
-          : isRealName(secondary.fullName)
-          ? secondary.fullName!
-          : primary.name || secondary.name || 'SchoolStage Friend';
-        const merged: UserProfile = {
-          ...secondary,
-          ...primary,
-          name: mergedName,
-          fullName: mergedName,
-          email: primary.email || secondary.email,
-          phone: primary.phone || secondary.phone || '',
-          username: primary.username || secondary.username || '',
-          schoolName: primary.schoolName || secondary.schoolName || '',
-          isOnline: existingOnline || candOnline,
-        };
-        list[existingIdx] = merged;
-        registerFriendKeys(merged, existingIdx);
+        });
       }
     });
 
-    return list.sort((a, b) => {
+    return deduplicateCanonicalPeople(candidates, {
+      excludeSelf: {
+        uid: myFbUidForSelf,
+        id: currentUser.id,
+        email: myNormalizedEmail,
+        phone: currentUser.phone,
+        displayNames: Array.from(myNormalizedDisplayNames),
+      },
+      excludeIds: [...currentUser.blockedUserIds, ...removedFriendIds],
+      excludePlaceholders: true,
+    }).sort((a, b) => {
       const aOnline = isUserVisiblyOnline(a) ? 1 : 0;
       const bOnline = isUserVisiblyOnline(b) ? 1 : 0;
       if (bOnline !== aOnline) return bOnline - aOnline;
@@ -1996,43 +1980,23 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     );
   };
 
-  // Strictly online friends (excluding the current user's own account and blocked users)
+  // Strictly online friends (deduplicated by canonical uid/email/SA phone, excluding self, blocked & removed users)
   const onlineFriendsList: DiscoveryUser[] = (() => {
     if (currentUser.hideOnlineStatus) return [];
-    const seen = new Set<string>();
-    const seenEmails = new Set<string>();
-    const seenPhones = new Set<string>();
-    const list: DiscoveryUser[] = [];
-    const addCandidate = (person?: DiscoveryUser | null) => {
-      if (!person) return;
-      const targetId = person.uid || person.id;
-      const emailNorm = (person.email || '').trim().toLowerCase();
-      const phoneNorm = person.phone ? normalizePhonePlus27(person.phone) : '';
-      if (!targetId || seen.has(targetId)) return;
-      if (emailNorm && emailNorm.includes('@') && seenEmails.has(emailNorm)) return;
-      if (phoneNorm && seenPhones.has(phoneNorm)) return;
-      if (isSelfUser(person.uid, targetId, person.phone, person.email)) return;
-      if (currentUser.blockedUserIds.includes(targetId) || currentUser.blockedUserIds.includes(person.id)) return;
-      if (!person.isOnline) return;
-      const profile = getUser(person.id) || getUser(targetId);
-      if (profile?.hideOnlineStatus) return;
-      seen.add(targetId);
-      if (emailNorm && emailNorm.includes('@')) seenEmails.add(emailNorm);
-      if (phoneNorm) seenPhones.add(phoneNorm);
-      list.push(person);
-    };
+    const candidates: DiscoveryUser[] = [];
 
     for (const chat of visibleChats) {
       const otherId = chat.participantIds.find((id) => id !== currentUser.id);
       if (!otherId) continue;
       const p = getUser(otherId);
-      if (p && !isSelfUser(undefined, p.id, p.phone) && isUserVisiblyOnline(p)) {
-        addCandidate({
+      if (p && isUserVisiblyOnline(p)) {
+        candidates.push({
           id: p.id,
           uid: p.id,
           name: p.fullName || p.name,
           fullName: p.fullName || p.name,
           displayName: p.fullName || p.name,
+          email: p.email,
           phone: p.phone,
           avatarKey: p.avatarKey,
           role: p.role,
@@ -2047,11 +2011,28 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
       }
     }
     for (const member of registeredMembers) {
-      if (isExistingFriendOrChatted(member.id) || friendsOnSchoolStage.some((m) => m.user.id === member.id)) {
-        addCandidate(member);
+      if (!member.isOnline) continue;
+      const profile = getUser(member.id) || (member.uid ? getUser(member.uid) : undefined);
+      if (profile?.hideOnlineStatus) continue;
+      if (
+        isExistingFriendOrChatted(member.id) ||
+        friendsOnSchoolStage.some((m) => m.user.id === member.id)
+      ) {
+        candidates.push(member);
       }
     }
-    return list;
+
+    return deduplicateCanonicalPeople(candidates, {
+      excludeSelf: {
+        uid: myFbUidForSelf,
+        id: currentUser.id,
+        email: myNormalizedEmail,
+        phone: currentUser.phone,
+        displayNames: Array.from(myNormalizedDisplayNames),
+      },
+      excludeIds: [...currentUser.blockedUserIds, ...removedFriendIds],
+      excludePlaceholders: true,
+    });
   })();
 
   useEffect(() => {
@@ -2990,9 +2971,9 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
       if (!p) return;
       if (p.id && p.id.trim()) ids.add(p.id.trim());
       if (p.uid && p.uid.trim()) ids.add(p.uid.trim());
-      const em = (p.email || '').trim().toLowerCase();
-      if (em && em.includes('@')) emails.add(em);
-      const ph = p.phone ? normalizePhonePlus27(p.phone) : '';
+      const em = canonicalEmailKey(p.email);
+      if (em) emails.add(em);
+      const ph = canonicalPhoneMatchKey(p.phone);
       if (ph) phones.add(ph);
     };
     if (typeof target === 'string') {
@@ -3014,18 +2995,29 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     const phones = new Set<string>();
     const addFriendId = (fid?: string) => {
       const clean = (fid || '').trim();
-      if (!clean) return;
+      if (!clean || removedFriendIdSet.has(clean) || currentUser.blockedUserIds.includes(clean)) {
+        return;
+      }
       ids.add(clean);
       const dir = getUser(clean);
       if (dir) {
-        if (dir.email && dir.email.includes('@')) emails.add(dir.email.trim().toLowerCase());
-        const ph = dir.phone ? normalizePhonePlus27(dir.phone) : '';
+        const em = canonicalEmailKey(dir.email);
+        if (em) emails.add(em);
+        const ph = canonicalPhoneMatchKey(dir.phone);
         if (ph) phones.add(ph);
       }
     };
     (currentUser.friends || []).forEach(addFriendId);
     (currentUser.acceptedContactIds || []).forEach(addFriendId);
     savedFriends.forEach((f) => addFriendId(f.friendId || f.id));
+    const myIds = new Set<string>(
+      [currentUser.id, liveFirebaseUid].filter((v): v is string => Boolean(v && v.trim()))
+    );
+    contactRequests.forEach((r) => {
+      if (r.status !== 'accepted') return;
+      if (myIds.has(r.fromUserId) && r.toUserId) addFriendId(r.toUserId);
+      if (myIds.has(r.toUserId) && r.fromUserId) addFriendId(r.fromUserId);
+    });
     return { ids, emails, phones };
   })();
 
@@ -3051,9 +3043,9 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     if (keys.ids.has(reqPeerId)) return true;
     const peerDir = getUser(reqPeerId);
     if (!peerDir) return false;
-    const em = (peerDir.email || '').trim().toLowerCase();
-    if (em && em.includes('@') && keys.emails.has(em)) return true;
-    const ph = peerDir.phone ? normalizePhonePlus27(peerDir.phone) : '';
+    const em = canonicalEmailKey(peerDir.email);
+    if (em && keys.emails.has(em)) return true;
+    const ph = canonicalPhoneMatchKey(peerDir.phone);
     if (ph && keys.phones.has(ph)) return true;
     return false;
   };
@@ -5937,11 +5929,10 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                     if (!otherId) return;
                     chattedPeerIds.add(otherId);
                     const p = getUser(otherId);
-                    if (p?.email && p.email.includes('@')) chattedEmails.add(p.email.trim().toLowerCase());
-                    if (p?.phone) {
-                      const norm = normalizePhonePlus27(p.phone);
-                      if (norm) chattedPhones.add(norm);
-                    }
+                    const em = canonicalEmailKey(p?.email);
+                    if (em) chattedEmails.add(em);
+                    const ph = canonicalPhoneMatchKey(p?.phone);
+                    if (ph) chattedPhones.add(ph);
                   });
                   const myIdsForRow = new Set<string>(
                     [currentUser.id, liveFirebaseUid].filter((v): v is string => Boolean(v && v.trim()))
@@ -5970,27 +5961,38 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                   const seenFriendRowEmails = new Set<string>();
                   const seenFriendRowPhones = new Set<string>();
                   acceptedIdSet.forEach((friendId) => {
-                    if (!friendId || currentUser.blockedUserIds.includes(friendId)) return;
+                    if (
+                      !friendId ||
+                      currentUser.blockedUserIds.includes(friendId) ||
+                      removedFriendIdSet.has(friendId)
+                    ) {
+                      return;
+                    }
                     if (chattedPeerIds.has(friendId)) return;
                     const saved = savedFriendsById.get(friendId);
                     const dirProfile = getUser(friendId);
-                    if (isSelfUser(undefined, friendId, dirProfile?.phone, dirProfile?.email)) return;
-                    const rowEmail = (dirProfile?.email || '').trim().toLowerCase();
-                    const rowPhone = dirProfile?.phone ? normalizePhonePlus27(dirProfile.phone) : '';
-                    if (rowEmail && rowEmail.includes('@') && (chattedEmails.has(rowEmail) || seenFriendRowEmails.has(rowEmail))) {
+                    const checkName = dirProfile?.fullName || dirProfile?.name || saved?.name || '';
+                    if (
+                      isPlaceholderFriendName(checkName) ||
+                      isSelfUser(undefined, friendId, dirProfile?.phone, dirProfile?.email, checkName)
+                    ) {
+                      return;
+                    }
+                    const rowEmail = canonicalEmailKey(dirProfile?.email);
+                    const rowPhone = canonicalPhoneMatchKey(dirProfile?.phone);
+                    if (rowEmail && (chattedEmails.has(rowEmail) || seenFriendRowEmails.has(rowEmail))) {
                       return;
                     }
                     if (rowPhone && (chattedPhones.has(rowPhone) || seenFriendRowPhones.has(rowPhone))) {
                       return;
                     }
-                    if (rowEmail && rowEmail.includes('@')) seenFriendRowEmails.add(rowEmail);
+                    if (rowEmail) seenFriendRowEmails.add(rowEmail);
                     if (rowPhone) seenFriendRowPhones.add(rowPhone);
                     const isRealName = (val?: string) =>
                       Boolean(
                         val &&
                           val.trim() &&
-                          val !== 'SchoolStage Friend' &&
-                          val !== 'SchoolStage Member' &&
+                          !isPlaceholderFriendName(val) &&
                           !val.includes('@')
                       );
                     const resolvedProfile: UserProfile | null = dirProfile
@@ -6010,11 +6012,11 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                               ? dirProfile.avatarKey
                               : saved?.avatar || dirProfile.avatarKey || 'avatar-parent',
                         }
-                      : saved
+                      : saved && !isPlaceholderFriendName(saved.name)
                       ? {
                           id: saved.id,
-                          name: saved.name || 'SchoolStage Friend',
-                          fullName: saved.name || 'SchoolStage Friend',
+                          name: saved.name,
+                          fullName: saved.name,
                           role: 'Public / Parent / Elder',
                           phone: '',
                           schoolName: saved.school || '',
@@ -6543,9 +6545,38 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
             </section>
           );
 
-          const phoneContactIdsSet = new Set<string>(friendsOnSchoolStage.map((m) => m.user.id));
-          const dedupedSameSchoolSuggestions = sameSchoolSuggestions.filter(
-            (s) => !phoneContactIdsSet.has(s.id)
+          const phoneContactIdsSet = new Set<string>();
+          const phoneContactEmailsSet = new Set<string>();
+          const phoneContactPhonesSet = new Set<string>();
+          friendsOnSchoolStage.forEach((m) => {
+            if (m.user.id) phoneContactIdsSet.add(m.user.id);
+            if (m.user.uid) phoneContactIdsSet.add(m.user.uid);
+            const em = canonicalEmailKey(m.user.email);
+            if (em) phoneContactEmailsSet.add(em);
+            const ph = canonicalPhoneMatchKey(m.user.phone);
+            if (ph) phoneContactPhonesSet.add(ph);
+          });
+          const dedupedSameSchoolSuggestions = deduplicateCanonicalPeople(
+            sameSchoolSuggestions.filter((s) => {
+              if (phoneContactIdsSet.has(s.id) || (s.uid && phoneContactIdsSet.has(s.uid))) return false;
+              const em = canonicalEmailKey(s.email);
+              if (em && phoneContactEmailsSet.has(em)) return false;
+              const ph = canonicalPhoneMatchKey(s.phone);
+              if (ph && phoneContactPhonesSet.has(ph)) return false;
+              return true;
+            }),
+            {
+              excludeSelf: {
+                uid: myFbUidForSelf,
+                id: currentUser.id,
+                email: myNormalizedEmail,
+                phone: currentUser.phone,
+                displayNames: Array.from(myNormalizedDisplayNames),
+              },
+              excludeIds: currentUser.blockedUserIds,
+              excludePlaceholders: true,
+              matchByNameFallback: true,
+            }
           );
           const totalSuggestionsCount =
             friendsOnSchoolStage.length + dedupedSameSchoolSuggestions.length;

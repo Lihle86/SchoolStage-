@@ -295,6 +295,7 @@ service cloud.firestore {
           'phoneVerified',
           'verified',
           'friends',
+          'removedFriendIds',
           'blockedUsers',
           'email',
           'authEmail',
@@ -358,6 +359,7 @@ service cloud.firestore {
         && (!('phoneVerified' in data) || data.phoneVerified is bool)
         && (!('verified' in data) || data.verified is bool)
         && (!('friends' in data) || (data.friends is list && data.friends.size() <= 500))
+        && (!('removedFriendIds' in data) || (data.removedFriendIds is list && data.removedFriendIds.size() <= 500))
         && (!('blockedUsers' in data) || (data.blockedUsers is list && data.blockedUsers.size() <= 500))
         && data.email is string && data.email.size() <= 120
         && (!('authEmail' in data) || (data.authEmail is string && data.authEmail.size() <= 160))
@@ -1585,6 +1587,7 @@ service cloud.firestore {
             'phoneVerified',
             'verified',
             'friends',
+            'removedFriendIds',
             'blockedUsers',
             'email',
             'authEmail',
@@ -1603,6 +1606,11 @@ service cloud.firestore {
             'updatedAt'
           ])
           ||
+          // Action: Update Friends / Removed Friends List
+          incoming().diff(existing()).affectedKeys().hasOnly(['friends', 'removedFriendIds', 'updatedAt'])
+          ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['removedFriendIds', 'updatedAt'])
+          ||
           // Action: Update Blocked Members List
           incoming().diff(existing()).affectedKeys().hasOnly(['blockedUsers', 'updatedAt'])
           ||
@@ -1612,10 +1620,23 @@ service cloud.firestore {
       )
         || (
           // Action: Receiver accepting a friend_requests doc appends ONLY their own UID to sender's friends array
+          // and optionally removes ONLY their own UID from sender's removedFriendIds list
           request.auth != null
           && request.auth.uid != userId
           && isValidId(userId)
-          && incoming().diff(existing()).affectedKeys().hasOnly(['friends', 'updatedAt'])
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['friends', 'updatedAt'])
+            || (
+              incoming().diff(existing()).affectedKeys().hasOnly(['friends', 'removedFriendIds', 'updatedAt'])
+              && ('removedFriendIds' in existing())
+              && existing().removedFriendIds is list
+              && incoming().removedFriendIds is list
+              && incoming().removedFriendIds.size() <= existing().removedFriendIds.size()
+              && existing().removedFriendIds.hasAll(incoming().removedFriendIds)
+              && !incoming().removedFriendIds.hasAny([request.auth.uid])
+              && existing().removedFriendIds.toSet().difference(incoming().removedFriendIds.toSet()).hasOnly([request.auth.uid])
+            )
+          )
           && incoming().updatedAt == request.time
           && incoming().friends is list
           && incoming().friends.size() <= 500
@@ -1743,7 +1764,10 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['relation', 'updatedAt']);
 
-        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(peerUid);
+        allow delete: if isNonAnonymousSignedIn()
+          && request.auth.uid == userId
+          && isValidId(userId)
+          && isValidId(peerUid);
       }
 
       match /friends/{friendId} {
@@ -2346,11 +2370,11 @@ service cloud.firestore {
     // Friend Contact Requests (Terminal State Locking)
     // -------------------------------------------------------------------------
     match /contactRequests/{requestId} {
-      allow get: if isVerifiedSignedIn()
+      allow get: if isNonAnonymousSignedIn()
         && isValidId(requestId)
         && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
 
-      allow list: if isVerifiedSignedIn()
+      allow list: if isNonAnonymousSignedIn()
         && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
 
       allow create: if isVerifiedSignedIn()
@@ -2375,7 +2399,9 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
 
-      allow delete: if false;
+      allow delete: if isNonAnonymousSignedIn()
+        && isValidId(requestId)
+        && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
     }
 
     // -------------------------------------------------------------------------

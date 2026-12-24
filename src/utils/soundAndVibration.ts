@@ -595,7 +595,7 @@ export function stopIncomingCallRingtone(): void {
 
 /**
  * Loops the classic incoming call ringtone (or user's chosen custom audio file
- * at full volume) and vibrates with the call pattern ([500, 200, 500, 200, 500])
+ * at full volume) and vibrates with the call pattern ([500, 300, 500, 300])
  * until answered, declined, or timed out.
  */
 export async function startIncomingCallRingtone(
@@ -610,11 +610,11 @@ export async function startIncomingCallRingtone(
   const ringId = overrideRingtoneId || prefs.ringtoneId;
 
   if (prefs.vibrationEnabled && typeof window !== 'undefined') {
-    triggerVibration([500, 200, 500, 200, 500]);
+    triggerVibration([500, 300, 500, 300]);
     activeRingtoneVibrateLoop = window.setInterval(() => {
       if (!activeRingtoneRequested) return;
-      triggerVibration([500, 200, 500, 200, 500]);
-    }, 2000);
+      triggerVibration([500, 300, 500, 300]);
+    }, 1600);
   }
 
   if (!prefs.soundEnabled) {

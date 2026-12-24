@@ -47,7 +47,7 @@ function handleRingGestureResume() {
     if (isOutgoingRingbackActive) triggerOutgoingRingbackBurst();
     if (isIncomingRingtoneActive) triggerIncomingRingtoneCycle();
   };
-  if (ctx.state === 'suspended') {
+  if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
     void ctx.resume().then(playActive).catch(() => {});
   } else {
     playActive();
@@ -57,18 +57,18 @@ function handleRingGestureResume() {
 function attachRingGestureResume() {
   if (gestureResumeAttached || typeof window === 'undefined') return;
   gestureResumeAttached = true;
-  window.addEventListener('pointerdown', handleRingGestureResume, { passive: true });
-  window.addEventListener('touchstart', handleRingGestureResume, { passive: true });
-  window.addEventListener('click', handleRingGestureResume, { passive: true });
+  window.addEventListener('pointerdown', handleRingGestureResume, { passive: true, capture: true });
+  window.addEventListener('touchstart', handleRingGestureResume, { passive: true, capture: true });
+  window.addEventListener('click', handleRingGestureResume, { passive: true, capture: true });
 }
 
 function detachRingGestureResume() {
   if (!gestureResumeAttached || typeof window === 'undefined') return;
   if (isOutgoingRingbackActive || isIncomingRingtoneActive) return;
   gestureResumeAttached = false;
-  window.removeEventListener('pointerdown', handleRingGestureResume);
-  window.removeEventListener('touchstart', handleRingGestureResume);
-  window.removeEventListener('click', handleRingGestureResume);
+  window.removeEventListener('pointerdown', handleRingGestureResume, true);
+  window.removeEventListener('touchstart', handleRingGestureResume, true);
+  window.removeEventListener('click', handleRingGestureResume, true);
 }
 
 /**
@@ -86,7 +86,7 @@ function getAudioContext() {
       return null;
     }
   }
-  if (sharedAudioCtx.state === 'suspended') {
+  if (sharedAudioCtx.state === 'suspended' || sharedAudioCtx.state === 'interrupted') {
     void sharedAudioCtx.resume().catch(() => {});
   }
   return sharedAudioCtx;
@@ -146,7 +146,7 @@ export function unlockAudioManager() {
   const ctx = getAudioContext();
   if (!ctx) return;
   try {
-    if (ctx.state === 'suspended') {
+    if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
       void ctx.resume().catch(() => {});
     }
     const silentGain = ctx.createGain();
@@ -273,7 +273,7 @@ function triggerOutgoingRingbackBurst() {
   const ctx = getAudioContext();
   if (!ctx) return;
 
-  if (ctx.state === 'suspended') {
+  if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
     void ctx
       .resume()
       .then(() => {
@@ -329,7 +329,7 @@ function triggerIncomingRingtoneCycle() {
   const ctx = getAudioContext();
   if (!ctx) return;
 
-  if (ctx.state === 'suspended') {
+  if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
     void ctx
       .resume()
       .then(() => {

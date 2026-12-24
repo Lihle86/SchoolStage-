@@ -22,6 +22,7 @@ export interface SchoolStagePushPayload {
   url?: string;
   threadId?: string;
   chatId?: string;
+  messageId?: string;
   pageId?: string;
   callId?: string;
   callType?: 'audio' | 'video';
@@ -33,9 +34,13 @@ export interface SchoolStagePushPayload {
 }
 
 export interface SchoolStageNotificationActionEvent {
-  action: 'open' | 'answer' | 'decline' | 'callback';
+  action: 'open' | 'answer' | 'decline' | 'callback' | 'reply' | 'mark_read';
   url: string;
   threadId?: string;
+  messageId?: string;
+  senderUid?: string;
+  replyText?: string;
+  replyFallback?: boolean;
   pageId?: string;
   callId?: string;
   incomingCallId?: string;
@@ -423,9 +428,61 @@ export function subscribeServiceWorkerNotificationActions(
   const handler = (event: MessageEvent) => {
     const data = event.data;
     if (!data) return;
+
+    if (
+      data.type === 'SCHOOLSTAGE_NOTIFICATION_REPLIED' ||
+      data.type === 'SCHOOLSTAGE_INLINE_REPLY_FALLBACK'
+    ) {
+      const chatId =
+        typeof data.chatId === 'string' && data.chatId
+          ? data.chatId
+          : typeof data.threadId === 'string'
+          ? data.threadId
+          : '';
+      if (chatId) {
+        void closeSchoolStageNotification(`msg-${chatId}`);
+      }
+      onAction({
+        action: 'reply',
+        url: chatId ? `/?chat=${encodeURIComponent(chatId)}` : '/chats',
+        threadId: chatId || undefined,
+        messageId: typeof data.messageId === 'string' ? data.messageId : undefined,
+        senderUid: typeof data.senderUid === 'string' ? data.senderUid : undefined,
+        replyText: typeof data.replyText === 'string' ? data.replyText : undefined,
+        replyFallback: data.type === 'SCHOOLSTAGE_INLINE_REPLY_FALLBACK',
+        kind: 'message',
+      });
+      return;
+    }
+
+    if (data.type === 'SCHOOLSTAGE_NOTIFICATION_MARKED_READ') {
+      const chatId =
+        typeof data.chatId === 'string' && data.chatId
+          ? data.chatId
+          : typeof data.threadId === 'string'
+          ? data.threadId
+          : '';
+      if (chatId) {
+        void closeSchoolStageNotification(`msg-${chatId}`);
+      }
+      onAction({
+        action: 'mark_read',
+        url: chatId ? `/?chat=${encodeURIComponent(chatId)}` : '/chats',
+        threadId: chatId || undefined,
+        messageId: typeof data.messageId === 'string' ? data.messageId : undefined,
+        pageId: typeof data.pageId === 'string' ? data.pageId : undefined,
+        kind: typeof data.kind === 'string' ? data.kind : 'message',
+      });
+      return;
+    }
+
     if (data.type === 'OPEN_CHAT') {
       const chatId = typeof data.chatId === 'string' ? data.chatId : '';
-      clearAllSchoolStageNotifications();
+      if (chatId) {
+        void closeSchoolStageNotification(`msg-${chatId}`);
+      } else {
+        clearAllSchoolStageNotifications();
+      }
       onAction({
         action: 'open',
         url: chatId ? `/?chatId=${encodeURIComponent(chatId)}` : '/chats',
@@ -435,14 +492,29 @@ export function subscribeServiceWorkerNotificationActions(
       return;
     }
     if (data.type !== 'SCHOOLSTAGE_NOTIFICATION_CLICK') return;
-    clearAllSchoolStageNotifications();
+    const targetThreadId =
+      typeof data.threadId === 'string' && data.threadId
+        ? data.threadId
+        : typeof data.chatId === 'string'
+        ? data.chatId
+        : '';
+    if (targetThreadId && data.kind !== 'call') {
+      void closeSchoolStageNotification(`msg-${targetThreadId}`);
+    } else if (data.kind !== 'call') {
+      clearAllSchoolStageNotifications();
+    }
     onAction({
       action:
-        data.action === 'answer' || data.action === 'decline' || data.action === 'callback'
+        data.action === 'answer' ||
+        data.action === 'decline' ||
+        data.action === 'callback' ||
+        data.action === 'reply' ||
+        data.action === 'mark_read'
           ? data.action
           : 'open',
       url: typeof data.url === 'string' ? data.url : '/chats',
-      threadId: typeof data.threadId === 'string' ? data.threadId : undefined,
+      threadId: targetThreadId || undefined,
+      messageId: typeof data.messageId === 'string' ? data.messageId : undefined,
       pageId: typeof data.pageId === 'string' ? data.pageId : undefined,
       callId: typeof data.callId === 'string' ? data.callId : undefined,
       incomingCallId:
@@ -464,10 +536,8 @@ export function subscribeServiceWorkerNotificationActions(
 
 export async function closeSchoolStageNotification(tag: string): Promise<void> {
   if (typeof window === 'undefined' || !tag) return;
-  const isCallTag = tag === 'incoming-call' || tag.startsWith('call-');
-  if (!isCallTag) {
-    clearAllSchoolStageNotifications();
-  }
+  const isSpecificTag =
+    tag === 'incoming-call' || tag.startsWith('call-') || tag.startsWith('msg-');
   const regs = await Promise.all([
     ensureRootAppServiceWorker(),
     ensurePushServiceWorker(),
@@ -478,7 +548,7 @@ export async function closeSchoolStageNotification(tag: string): Promise<void> {
     if (worker) {
       try {
         worker.postMessage({
-          type: isCallTag
+          type: isSpecificTag
             ? 'SCHOOLSTAGE_CLOSE_NOTIFICATION'
             : 'SCHOOLSTAGE_CLOSE_ALL_NOTIFICATIONS',
           tag,
@@ -489,7 +559,7 @@ export async function closeSchoolStageNotification(tag: string): Promise<void> {
     }
     if (typeof swReg.getNotifications === 'function') {
       try {
-        const existing = isCallTag
+        const existing = isSpecificTag
           ? await swReg.getNotifications({ tag })
           : await swReg.getNotifications();
         existing.forEach((n) => n.close());
@@ -533,10 +603,17 @@ export function updateSchoolStageAppBadge(totalCount: number): void {
   }
 }
 
+type ExtendedNotificationAction = {
+  action: string;
+  title: string;
+  type?: 'button' | 'text';
+  placeholder?: string;
+};
+
 type ExtendedNotificationOptions = NotificationOptions & {
   vibrate?: number[];
   renotify?: boolean;
-  actions?: Array<{ action: string; title: string }>;
+  actions?: ExtendedNotificationAction[];
 };
 
 export async function dispatchSchoolStageNotification(
@@ -555,6 +632,7 @@ export async function dispatchSchoolStageNotification(
 
   const prefs = readSoundPrefs();
   const kind = payload.kind || 'message';
+  const chatId = payload.chatId || payload.threadId || '';
   const displayBody =
     prefs.showMessagePreview === false
       ? kind === 'page' || kind === 'event'
@@ -570,17 +648,19 @@ export async function dispatchSchoolStageNotification(
   const requireInteraction = Boolean(
     payload.requireInteraction || kind === 'call' || kind === 'missed_call'
   );
-  const resolvedTag = payload.tag || payload.callId || 'schoolstage-alert';
+  const resolvedTag =
+    payload.tag ||
+    (kind === 'call' ? 'incoming-call' : payload.callId || (chatId ? `msg-${chatId}` : 'schoolstage-alert'));
   const resolvedUrl =
     payload.url ||
     (kind === 'call' && payload.callId
-      ? `/?call=${encodeURIComponent(payload.callId)}${
-          payload.threadId ? `&chat=${encodeURIComponent(payload.threadId)}` : ''
-        }`
+      ? `/?incomingCallId=${encodeURIComponent(payload.callId)}&autoAnswer=1&callType=${encodeURIComponent(
+          payload.callType === 'video' ? 'video' : 'audio'
+        )}${chatId ? `&chat=${encodeURIComponent(chatId)}` : ''}`
       : kind === 'friend_request'
       ? '/find-friends'
-      : payload.threadId
-      ? `/?chat=${encodeURIComponent(payload.threadId)}`
+      : chatId
+      ? `/?chat=${encodeURIComponent(chatId)}`
       : kind === 'page'
       ? payload.pageId
         ? `/school/${encodeURIComponent(payload.pageId)}`
@@ -588,12 +668,12 @@ export async function dispatchSchoolStageNotification(
       : '/chats');
   const vibrate =
     kind === 'call'
-      ? [500, 200, 500, 200, 500]
+      ? [500, 300, 500, 300]
       : kind === 'missed_call'
       ? [280, 120, 280]
-      : [200, 100, 200];
+      : [300, 150, 300];
 
-  const actions =
+  const actions: ExtendedNotificationAction[] | undefined =
     kind === 'call'
       ? [
           { action: 'answer', title: 'Answer' },
@@ -603,6 +683,11 @@ export async function dispatchSchoolStageNotification(
       ? [
           { action: 'callback', title: 'Call Back' },
           { action: 'open', title: 'Open Chat' },
+        ]
+      : kind === 'message' && chatId
+      ? [
+          { action: 'reply', type: 'text', title: 'Reply', placeholder: 'Type a message...' },
+          { action: 'mark_read', title: 'Mark as read' },
         ]
       : undefined;
 
@@ -635,7 +720,12 @@ export async function dispatchSchoolStageNotification(
         vibrate,
         data: {
           url: resolvedUrl,
-          threadId: payload.threadId || '',
+          threadId: chatId,
+          chatId,
+          messageId: payload.messageId || '',
+          senderUid: payload.senderUid || '',
+          senderName: payload.senderName || '',
+          senderAvatarKey: payload.senderAvatarKey || '',
           pageId: payload.pageId || '',
           callId: payload.callId || '',
           callType: payload.callType || 'audio',
@@ -660,7 +750,12 @@ export async function dispatchSchoolStageNotification(
         icon: '/icon-192.png',
         tag: resolvedTag,
         url: resolvedUrl,
-        threadId: payload.threadId || '',
+        threadId: chatId,
+        chatId,
+        messageId: payload.messageId || '',
+        senderUid: payload.senderUid || '',
+        senderName: payload.senderName || '',
+        senderAvatarKey: payload.senderAvatarKey || '',
         pageId: payload.pageId || '',
         callId: payload.callId || '',
         callType: payload.callType || 'audio',
