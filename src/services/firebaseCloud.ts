@@ -28,6 +28,7 @@ import {
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
@@ -5272,32 +5273,88 @@ export async function toggleCloudFollowOfficialPage(
   const safePageId = sanitizeSafeId(page.id);
   const edgeRef = doc(db, 'users', uid, 'followedPages', safePageId);
   const pageRef = doc(db, 'officialPages', safePageId);
+  const followerRef = doc(db, 'officialPages', safePageId, 'followers', uid);
 
   try {
-    const pageSnap = await getDoc(pageRef);
-    if (!pageSnap.exists()) return;
-    const currentCount = Number(pageSnap.data().followersCount) || 0;
-    const batch = writeBatch(db);
-    if (currentlyFollowing) {
-      batch.delete(edgeRef);
-      batch.update(pageRef, {
-        followersCount: Math.max(0, currentCount - 1),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      batch.set(edgeRef, {
-        ownerUid: uid,
-        pageId: safePageId,
-        pageName: clampStr(page.name, 120) || 'Official Page',
-        pageType: page.pageType || 'school',
-        createdAt: serverTimestamp(),
-      });
-      batch.update(pageRef, {
-        followersCount: currentCount + 1,
-        updatedAt: serverTimestamp(),
-      });
-    }
-    await batch.commit();
+    const [privateProfileSnap, publicProfileSnap] = await Promise.all([
+      getDoc(doc(db, 'users', uid)).catch(() => null),
+      getDoc(doc(db, 'public_profiles', uid)).catch(() => null),
+    ]);
+    const privateProfile = privateProfileSnap?.data() || {};
+    const publicProfile = publicProfileSnap?.data() || {};
+    const follower = {
+      ownerUid: uid,
+      pageId: safePageId,
+      displayName: clampStr(
+        String(
+          privateProfile.fullName ||
+            privateProfile.displayName ||
+            privateProfile.name ||
+            publicProfile.fullName ||
+            publicProfile.name ||
+            user.displayName ||
+            'SchoolStage Member'
+        ),
+        80
+      ),
+      handle: clampStr(
+        String(privateProfile.username || privateProfile.handle || publicProfile.username || ''),
+        80
+      ),
+      photoUrl: clampStr(
+        String(
+          privateProfile.photoUrl ||
+            privateProfile.avatarKey ||
+            publicProfile.photoUrl ||
+            publicProfile.avatarKey ||
+            user.photoURL ||
+            ''
+        ),
+        2048
+      ),
+      createdAt: serverTimestamp(),
+    };
+    const shouldFollow = !currentlyFollowing;
+
+    await runTransaction(db, async (transaction) => {
+      const [pageSnap, edgeSnap, followerSnap] = await Promise.all([
+        transaction.get(pageRef),
+        transaction.get(edgeRef),
+        transaction.get(followerRef),
+      ]);
+      if (!pageSnap.exists()) return;
+
+      const isFollowing = edgeSnap.exists();
+      if (isFollowing !== shouldFollow) {
+        if (shouldFollow) {
+          transaction.set(edgeRef, {
+            ownerUid: uid,
+            pageId: safePageId,
+            pageName: clampStr(page.name, 120) || 'Official Page',
+            pageType: page.pageType || 'school',
+            createdAt: serverTimestamp(),
+          });
+          if (!followerSnap.exists()) {
+            transaction.set(followerRef, follower);
+          }
+        } else {
+          transaction.delete(edgeRef);
+          if (followerSnap.exists()) {
+            transaction.delete(followerRef);
+          }
+        }
+
+        const currentCount = Number(pageSnap.data().followersCount) || 0;
+        transaction.update(pageRef, {
+          followersCount: currentCount + (shouldFollow ? 1 : -1),
+          updatedAt: serverTimestamp(),
+        });
+      } else if (shouldFollow && !followerSnap.exists()) {
+        transaction.set(followerRef, follower);
+      } else if (!shouldFollow && followerSnap.exists()) {
+        transaction.delete(followerRef);
+      }
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `officialPages/${safePageId}`);
   }
