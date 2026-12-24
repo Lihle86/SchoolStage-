@@ -603,8 +603,7 @@ export function deduplicateSearchUsers<T extends DiscoveryUser>(
 }
 
 export function makeCloudThreadId(uid1: string, uid2: string): string {
-  const sorted = [sanitizeSafeId(uid1), sanitizeSafeId(uid2)].sort();
-  return `${sorted[0]}__${sorted[1]}`.slice(0, 128);
+  return buildSharedChatId(uid1, uid2);
 }
 
 export async function hashPhoneE164(e164: string): Promise<string> {
@@ -3539,6 +3538,12 @@ export function extractPeerUidFromChatId(chatId: string, myUid: string): string 
   const cleanMy = (myUid || '').trim();
   if (!cleanId) return '';
   if (cleanId.includes('__')) {
+    if (cleanMy && cleanId.startsWith(`${cleanMy}__`)) {
+      return cleanId.slice(cleanMy.length + 2);
+    }
+    if (cleanMy && cleanId.endsWith(`__${cleanMy}`)) {
+      return cleanId.slice(0, -(cleanMy.length + 2));
+    }
     return cleanId.split('__').find((part) => part && part !== cleanMy) || '';
   }
   if (cleanMy && cleanId.startsWith(`${cleanMy}_`)) {
@@ -3560,10 +3565,10 @@ function normalizeToCanonicalChatId(rawThreadId: string, myUid: string): string 
     }
   }
   if (safe.includes('__')) {
+    const peer = extractPeerUidFromChatId(safe, myUid);
+    if (myUid && peer && peer !== myUid) return buildSharedChatId(myUid, peer);
     const parts = safe.split('__').filter(Boolean);
-    if (parts.length === 2) {
-      return buildSharedChatId(parts[0], parts[1]);
-    }
+    if (parts.length === 2) return buildSharedChatId(parts[0], parts[1]);
   }
   if (safe.includes('_')) {
     const peer = extractPeerUidFromChatId(safe, myUid);
@@ -4840,7 +4845,10 @@ export async function createCloudCallSession(params: {
   if (!params.offer?.sdp) return false;
 
   const safeCallId = sanitizeSafeId(params.callId, `call_${Date.now()}`);
-  const safeThreadId = sanitizeSafeId(params.threadId || makeCloudThreadId(callerUid, calleeUid));
+  const safeThreadId = normalizeToCanonicalChatId(
+    params.threadId || makeCloudThreadId(callerUid, calleeUid),
+    callerUid
+  );
   const path = `calls/${safeCallId}`;
 
   try {
