@@ -3689,7 +3689,7 @@ export async function resolveActiveFriendAccount(friend: {
     }
   }
 
-  // 4. Fallback lookup by matching display name (fullName / name / displayName)
+    // 4. Fallback lookup by matching display name in public_profiles (directory-readable) & users
   const rawName = (friend.displayName || '').trim();
   const cleanNameLower = rawName.toLowerCase();
   if (
@@ -3700,61 +3700,67 @@ export async function resolveActiveFriendAccount(friend: {
     cleanNameLower !== 'member'
   ) {
     const nameQueries: Array<[string, string]> = [
-      ['fullNameLowercase', cleanNameLower],
-      ['searchName', cleanNameLower],
       ['nameLower', cleanNameLower],
+      ['searchName', cleanNameLower],
+      ['fullNameLowercase', cleanNameLower],
       ['fullName', rawName],
       ['displayName', rawName],
       ['name', rawName],
     ];
-    for (const [field, val] of nameQueries) {
-      try {
-        const byName = await getDocs(
-          query(collection(db, 'users'), where(field, '==', val), limit(5))
-        );
-        const hit = byName.docs.find((d) => d.id !== myUid);
-        if (hit) {
-          return toResolved(hit.id, hit.data() as Record<string, unknown>);
+    for (const colName of ['public_profiles', 'users'] as const) {
+      for (const [field, val] of nameQueries) {
+        try {
+          const byName = await getDocs(
+            query(collection(db, colName), where(field, '==', val), limit(5))
+          );
+          const hit = byName.docs.find((d) => d.id !== myUid);
+          if (hit) {
+            return toResolved(hit.id, hit.data() as Record<string, unknown>);
+          }
+        } catch {
+          // Continue trying next field/collection
         }
-      } catch {
-        // Continue trying next name field
       }
     }
 
-    // Bounded case-insensitive fallback scan when stored name casing or whitespace differs
-    try {
-      const scanSnap = await getDocs(query(collection(db, 'users'), limit(100)));
-      const normalizedTarget = cleanNameLower.replace(/\s+/g, ' ');
-      const matchedDoc = scanSnap.docs.find((d) => {
-        if (d.id === myUid) return false;
-        const data = d.data() as Record<string, unknown>;
-        const candidates = [
-          typeof data.fullName === 'string' ? data.fullName : '',
-          typeof data.displayName === 'string' ? data.displayName : '',
-          typeof data.name === 'string' ? data.name : '',
-          [
-            typeof data.firstName === 'string' ? data.firstName : '',
-            typeof (data.surname ?? data.lastName) === 'string'
-              ? String(data.surname ?? data.lastName)
-              : '',
+    // Bounded case-insensitive fallback scan on public_profiles
+    for (const colName of ['public_profiles', 'users'] as const) {
+      try {
+        const scanSnap = await getDocs(query(collection(db, colName), limit(100)));
+        const normalizedTarget = cleanNameLower.replace(/\s+/g, ' ');
+        const matchedDoc = scanSnap.docs.find((d) => {
+          if (d.id === myUid) return false;
+          const data = d.data() as Record<string, unknown>;
+          const candidates = [
+            typeof data.fullName === 'string' ? data.fullName : '',
+            typeof data.displayName === 'string' ? data.displayName : '',
+            typeof data.name === 'string' ? data.name : '',
+            [
+              typeof data.firstName === 'string' ? data.firstName : '',
+              typeof (data.surname ?? data.lastName) === 'string'
+                ? String(data.surname ?? data.lastName)
+                : '',
+            ]
+              .filter(Boolean)
+              .join(' '),
           ]
-            .filter(Boolean)
-            .join(' '),
-        ]
-          .map((s) => s.trim().toLowerCase().replace(/\s+/g, ' '))
-          .filter(Boolean);
-        return candidates.includes(normalizedTarget);
-      });
-      if (matchedDoc) {
-        return toResolved(matchedDoc.id, matchedDoc.data() as Record<string, unknown>);
+            .map((s) => s.trim().toLowerCase().replace(/\s+/g, ' '))
+            .filter(Boolean);
+          return candidates.includes(normalizedTarget);
+        });
+        if (matchedDoc) {
+          return toResolved(matchedDoc.id, matchedDoc.data() as Record<string, unknown>);
+        }
+      } catch {
+        // Ignore scan failure
       }
-    } catch {
-      // Ignore scan failure
     }
   }
 
   return { uid: '', matched: false };
 }
+
+  
 
 export async function resolveActiveFriendUid(friend: {
   uid?: string;
