@@ -263,7 +263,45 @@ import {
 import {
   canonicalEmailKey,
   canonicalPhoneMatchKey,
+  isRealFirebaseUid,
 } from './utils/canonicalIdentity';
+
+function formatFirestoreUserError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || 'Unknown error');
+  try {
+    const parsed = JSON.parse(raw) as { error?: string };
+    if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
+      return parsed.error.trim();
+    }
+  } catch {
+    // Not JSON-wrapped
+  }
+  if (raw.toLowerCase().includes('missing or insufficient permissions') || raw.includes('permission-denied')) {
+    return 'Missing or insufficient Firestore permissions.';
+  }
+  if (raw.toLowerCase().includes('unauthenticated')) {
+    return 'Please sign in again to continue.';
+  }
+  if (raw.toLowerCase().includes('quota exceeded')) {
+    return 'Daily Firestore quota exceeded. Please try again tomorrow.';
+  }
+  return raw.slice(0, 140);
+}
+
+function isLegacyFriendOrThreadId(rawId?: string | null): boolean {
+  const clean = (rawId || '').trim();
+  if (!clean) return false;
+  if (clean.startsWith('user-') || clean.startsWith('usr-') || clean.startsWith('local-') || clean.startsWith('temp-')) {
+    return true;
+  }
+  if (clean.includes('_')) {
+    const parts = clean.split(/__|_/).filter(Boolean);
+    if (parts.some((p) => p.startsWith('user-') || p.startsWith('usr-') || p.startsWith('local-') || p.startsWith('temp-'))) {
+      return true;
+    }
+  }
+  return false;
+}
 
 const TAB_TO_PATH: Record<MainTab, string> = {
   chats: '/chats',
@@ -576,6 +614,7 @@ export default function App() {
   const seenCloudFriendRequestIdsRef = useRef<Set<string>>(new Set());
   const friendRequestsInitializedRef = useRef(false);
   const cleanedDuplicateFriendsForUidRef = useRef<string | null>(null);
+  const repairedLegacyFriendIdsRef = useRef<Set<string>>(new Set());
   const [reports, setReports] = useState<ModerationReport[]>(INITIAL_REPORTS);
   const [alerts, setAlerts] = useState<AppAlert[]>(INITIAL_ALERTS);
   const [headlineNews, setHeadlineNews] = useState<HeadlineNewsItem[]>(INITIAL_HEADLINE_NEWS);
@@ -3507,6 +3546,194 @@ useEffect(() => {
     if (!fbUser.isAnonymous && cleanedDuplicateFriendsForUidRef.current !== myFbUid) {
       cleanedDuplicateFriendsForUidRef.current = myFbUid;
       void cleanupCloudDuplicateFriendsAndRequests(myFbUid);
+    }
+
+    // Startup auto-repair for legacy `user-...` / `usr-...` / non-Firebase-UID friend & chat IDs
+    if (!fbUser.isAnonymous) {
+      const legacyCandidates = new Map<string, { oldId: string; email?: string; phone?: string; name?: string }>();
+      const addIfLegacy = (rawId?: string | null, meta?: { email?: string; phone?: string; name?: string }) => {
+        const oldId = (rawId || '').trim();
+        if (!oldId || oldId === myFbUid || oldId === currentUser.id) return;
+        if (recentlyRemovedFriendIdsRef.current.has(oldId)) return;
+        if (!isLegacyFriendOrThreadId(oldId) && isRealFirebaseUid(oldId)) return;
+        if (repairedLegacyFriendIdsRef.current.has(oldId)) return;
+        if (!legacyCandidates.has(oldId)) {
+          legacyCandidates.set(oldId, { oldId, ...meta });
+        }
+      };
+
+      for (const sf of readSavedFriends(currentUser.id)) {
+        const dir = directoryUsersRef.current.find((u) => u.id === sf.id || u.id === sf.friendId);
+        addIfLegacy(sf.friendId || sf.id, {
+          email: dir?.email,
+          phone: dir?.phone,
+          name: sf.name || dir?.fullName || dir?.name,
+        });
+      }
+      for (const fid of currentUser.acceptedContactIds || []) {
+        const dir = directoryUsersRef.current.find((u) => u.id === fid);
+        addIfLegacy(fid, {
+          email: dir?.email,
+          phone: dir?.phone,
+          name: dir?.fullName || dir?.name,
+        });
+      }
+      for (const chat of privateChatsRef.current) {
+        const peerId = chat.participantIds.find((p) => p !== currentUser.id && p !== myFbUid);
+        if (peerId && (isLegacyFriendOrThreadId(peerId) || isLegacyFriendOrThreadId(chat.id) || !isRealFirebaseUid(peerId))) {
+          const dir = directoryUsersRef.current.find((u) => u.id === peerId);
+          addIfLegacy(peerId, {
+            email: dir?.email,
+            phone: dir?.phone,
+            name: dir?.fullName || dir?.name,
+          });
+        }
+      }
+
+      const toRepair = Array.from(legacyCandidates.values()).slice(0, 10);
+      if (toRepair.length > 0) {
+        void (async () => {
+          for (const item of toRepair) {
+            repairedLegacyFriendIdsRef.current.add(item.oldId);
+            try {
+              const resolved = await resolveActiveFriendAccount({
+                uid: item.oldId,
+                email: item.email,
+                phone: item.phone,
+                displayName: item.name,
+              });
+              if (!resolved.matched || !resolved.uid || resolved.uid === item.oldId || !isRealFirebaseUid(resolved.uid)) {
+                continue;
+              }
+              const activePeerUid = resolved.uid;
+              const repairedChatId = await repairCloudChatLink({
+                oldPeerId: item.oldId,
+                activePeerUid,
+                activeProfile: resolved.profile,
+                localProfile: {
+                  id: currentUserRef.current.id,
+                  name: currentUserRef.current.name,
+                  fullName: currentUserRef.current.fullName,
+                  displayName: currentUserRef.current.displayName,
+                  firstName: currentUserRef.current.firstName,
+                  surname: currentUserRef.current.surname,
+                  email: currentUserRef.current.email,
+                  schoolName: currentUserRef.current.schoolName,
+                  phone: currentUserRef.current.phone,
+                },
+              }).catch(() => null);
+              const targetChatId = repairedChatId || buildSharedChatId(myFbUid, activePeerUid);
+              const resolvedName =
+                resolved.profile?.fullName ||
+                resolved.profile?.displayName ||
+                resolved.profile?.name ||
+                item.name ||
+                'SchoolStage Friend';
+
+              setDirectoryUsers((prev) => {
+                const withoutOld = prev.filter((u) => u.id !== item.oldId);
+                const existing = withoutOld.find((u) => u.id === activePeerUid);
+                const upgraded = discoveryToUserProfile(
+                  {
+                    id: activePeerUid,
+                    uid: activePeerUid,
+                    name: resolvedName,
+                    fullName: resolvedName,
+                    displayName: resolvedName,
+                    username: resolved.profile?.username || existing?.username || '',
+                    phone: resolved.profile?.phone || item.phone || existing?.phone || '',
+                    schoolName: resolved.profile?.schoolName || existing?.schoolName || '',
+                    avatarKey: resolved.profile?.photoUrl || resolved.profile?.avatarKey || existing?.avatarKey || 'avatar-parent',
+                    role: existing?.role || 'Public / Parent / Elder',
+                    isOnline: Boolean(resolved.profile?.isOnline ?? existing?.isOnline),
+                    lastSeen: resolved.profile?.lastSeen || existing?.lastSeen || 'Online',
+                    isUnder18: resolved.profile?.isUnder18 ?? existing?.isUnder18 ?? false,
+                    isVerifiedAdult: resolved.profile?.isVerifiedAdult ?? existing?.isVerifiedAdult ?? false,
+                    accountKind: existing?.accountKind || 'public',
+                    isCloudUser: true,
+                  },
+                  existing,
+                  currentUserRef.current.id
+                );
+                return existing
+                  ? withoutOld.map((u) => (u.id === activePeerUid ? upgraded : u))
+                  : [upgraded, ...withoutOld];
+              });
+
+              setSavedFriends((prev) => {
+                const existingOld = prev.find((f) => f.id === item.oldId || f.friendId === item.oldId);
+                const filtered = prev.filter((f) => f.id !== item.oldId && f.friendId !== item.oldId && f.id !== activePeerUid);
+                const next = [
+                  {
+                    id: activePeerUid,
+                    friendId: activePeerUid,
+                    name: resolvedName,
+                    handle: resolved.profile?.username || existingOld?.handle || '',
+                    school: resolved.profile?.schoolName || existingOld?.school || '',
+                    avatar: resolved.profile?.photoUrl || resolved.profile?.avatarKey || existingOld?.avatar || 'avatar-parent',
+                    lastMessage: existingOld?.lastMessage || '',
+                    lastTimestamp: existingOld?.lastTimestamp || Date.now(),
+                  },
+                  ...filtered,
+                ];
+                writeSavedFriends(currentUserRef.current.id, next);
+                return next;
+              });
+
+              updateCurrentUser((u) => ({
+                ...u,
+                acceptedContactIds: Array.from(
+                  new Set([
+                    ...(u.acceptedContactIds || []).filter((id) => id !== item.oldId),
+                    activePeerUid,
+                  ])
+                ),
+                friends: Array.from(
+                  new Set([
+                    ...(u.friends || []).filter((id) => id !== item.oldId),
+                    activePeerUid,
+                  ])
+                ),
+              }));
+
+              if (targetChatId) {
+                setPrivateChats((prev) => {
+                  const oldThread = prev.find(
+                    (c) => c.participantIds.includes(item.oldId) || c.id === `chat-${item.oldId}` || isLegacyFriendOrThreadId(c.id)
+                  );
+                  const existingReal = prev.find((c) => c.id === targetChatId);
+                  if (!oldThread && existingReal) return prev;
+                  const mergedMessages = [
+                    ...(existingReal?.messages || []),
+                    ...(oldThread?.messages || []),
+                  ];
+                  const dedupedMsgs = Array.from(new Map(mergedMessages.map((m) => [m.id, m])).values());
+                  const repairedThread: PrivateChatThread = {
+                    id: targetChatId,
+                    participantIds: [currentUserRef.current.id, activePeerUid],
+                    messages: dedupedMsgs,
+                    unreadCount: Math.max(existingReal?.unreadCount || 0, oldThread?.unreadCount || 0),
+                    lastMessageText: existingReal?.lastMessageText || oldThread?.lastMessageText,
+                    lastMessageAt: existingReal?.lastMessageAt || oldThread?.lastMessageAt,
+                    updatedAtMs: Math.max(existingReal?.updatedAtMs || 0, oldThread?.updatedAtMs || Date.now()),
+                  };
+                  const rest = prev.filter(
+                    (c) =>
+                      c.id !== targetChatId &&
+                      c.id !== oldThread?.id &&
+                      !c.participantIds.includes(item.oldId)
+                  );
+                  const next = sortPrivateThreadsNewestFirst([repairedThread, ...rest]);
+                  saveCachedPrivateChats(currentUserRef.current.id, next);
+                  return next;
+                });
+              }
+            } catch {
+              // Non-fatal background migration error; will retry before chat/call open
+            }
+          }
+        })();
+      }
     }
     let latestIncoming: ContactRequest[] = [];
     let latestOutgoing: ContactRequest[] = [];
@@ -7193,11 +7420,49 @@ useEffect(() => {
       return;
     }
 
-    const effectiveCloudChatId = isSharedCloudChatId(chatId)
+    let effectiveCloudChatId = isSharedCloudChatId(chatId)
       ? chatId
       : peerIdForSave && myCloudUid && peerIdForSave !== myCloudUid
       ? buildSharedChatId(myCloudUid, peerIdForSave)
       : '';
+
+    // Auto-repair legacy `user-...` / `usr-...` / non-Firebase-UID peer IDs before sending to Firestore
+    if (
+      myCloudUid &&
+      (isLegacyFriendOrThreadId(effectiveCloudChatId) ||
+        isLegacyFriendOrThreadId(peerIdForSave) ||
+        (peerIdForSave && !isRealFirebaseUid(peerIdForSave)))
+    ) {
+      try {
+        const resolved = await resolveActiveFriendAccount({
+          uid: peerIdForSave,
+          email: peerDirForSave?.email,
+          phone: peerDirForSave?.phone,
+          displayName: peerDirForSave?.fullName || peerDirForSave?.name || peerSavedForSave?.name,
+        });
+        if (resolved.matched && resolved.uid && isRealFirebaseUid(resolved.uid) && resolved.uid !== myCloudUid) {
+          const repairedId = await repairCloudChatLink({
+            oldPeerId: peerIdForSave,
+            activePeerUid: resolved.uid,
+            activeProfile: resolved.profile,
+            localProfile: {
+              id: currentUser.id,
+              name: currentUser.name,
+              fullName: currentUser.fullName,
+              displayName: currentUser.displayName,
+              firstName: currentUser.firstName,
+              surname: currentUser.surname,
+              email: currentUser.email,
+              schoolName: currentUser.schoolName,
+              phone: currentUser.phone,
+            },
+          }).catch(() => null);
+          effectiveCloudChatId = repairedId || buildSharedChatId(myCloudUid, resolved.uid);
+        }
+      } catch {
+        // Proceed with existing ID and surface any Firestore error below
+      }
+    }
 
     const tryCloudSend = async (targetCloudChatId: string): Promise<boolean> => {
       const sentId = await sendCloudPrivateMessage(
@@ -7209,7 +7474,7 @@ useEffect(() => {
       if (!sentId) return false;
       setPrivateChats((prev) =>
         prev.map((c) =>
-          c.id === chatId
+          c.id === chatId || c.id === targetCloudChatId
             ? {
                 ...c,
                 messages: c.messages.map((m) =>
@@ -7237,23 +7502,30 @@ useEffect(() => {
       return true;
     };
 
-    const queueFailedCloudSend = async (toastMsg: string) => {
+    const queueFailedCloudSend = async (toastMsg: string, removeFromStuckTick = false) => {
       const queuedMsg: ChatMessage = { ...optimisticMsg, status: 'sending', pendingOffline: true };
       setPrivateChats((prev) =>
         prev.map((c) =>
           c.id === chatId
-            ? { ...c, messages: c.messages.map((m) => (m.id === clientMsgId ? queuedMsg : m)) }
+            ? {
+                ...c,
+                messages: removeFromStuckTick
+                  ? c.messages.filter((m) => m.id !== clientMsgId)
+                  : c.messages.map((m) => (m.id === clientMsgId ? queuedMsg : m)),
+              }
             : c
         )
       );
-      await enqueueOfflineOutboxMessage({
-        clientMsgId,
-        ownerUserId: currentUser.id,
-        scope: 'private',
-        targetId: effectiveCloudChatId || chatId,
-        message: queuedMsg,
-        queuedAtMs: nowMs,
-      });
+      if (!removeFromStuckTick) {
+        await enqueueOfflineOutboxMessage({
+          clientMsgId,
+          ownerUserId: currentUser.id,
+          scope: 'private',
+          targetId: effectiveCloudChatId || chatId,
+          message: queuedMsg,
+          queuedAtMs: nowMs,
+        });
+      }
       showToast(toastMsg);
     };
 
@@ -7264,10 +7536,21 @@ useEffect(() => {
       try {
         const sent = await tryCloudSend(effectiveCloudChatId || chatId);
         if (!sent) {
-          await queueFailedCloudSend('Message queued and will retry automatically.');
+          await queueFailedCloudSend(
+            'Message could not be sent to Firestore. Check your connection and try again.',
+            true
+          );
         }
-      } catch {
-        await queueFailedCloudSend('Network interrupted — message queued and will retry automatically.');
+      } catch (err) {
+        const detail = formatFirestoreUserError(err);
+        const isPermissionOrAuthError =
+          detail.toLowerCase().includes('permission') ||
+          detail.toLowerCase().includes('sign in') ||
+          detail.toLowerCase().includes('quota');
+        await queueFailedCloudSend(
+          `Message failed to send: ${detail}`,
+          isPermissionOrAuthError
+        );
       }
       return;
     }
@@ -7903,18 +8186,68 @@ useEffect(() => {
     unlockNotificationAudio();
     unlockAudioManager();
 
-    if (targetType === 'private' && peerUserId) {
-      if (peerUserId === firebaseUidRef.current || peerUserId === currentUser.id) {
+    let effectivePeerUserId = peerUserId;
+    let effectiveTargetId = targetId;
+
+    if (targetType === 'private' && effectivePeerUserId) {
+      // Auto-repair legacy `user-...` / `usr-...` / non-Firebase-UID peer before placing a call
+      if (
+        firebaseUidRef.current &&
+        (isLegacyFriendOrThreadId(effectivePeerUserId) ||
+          isLegacyFriendOrThreadId(effectiveTargetId) ||
+          !isRealFirebaseUid(effectivePeerUserId))
+      ) {
+        const peerDir = directoryUsersRef.current.find((u) => u.id === effectivePeerUserId);
+        const savedMatch = readSavedFriends(currentUser.id).find(
+          (f) => f.id === effectivePeerUserId || f.friendId === effectivePeerUserId
+        );
+        try {
+          const resolved = await resolveActiveFriendAccount({
+            uid: effectivePeerUserId,
+            email: peerDir?.email,
+            phone: peerDir?.phone,
+            displayName: peerName || peerDir?.fullName || peerDir?.name || savedMatch?.name,
+          });
+          if (resolved.matched && resolved.uid && isRealFirebaseUid(resolved.uid)) {
+            const repairedChatId = await repairCloudChatLink({
+              oldPeerId: effectivePeerUserId,
+              activePeerUid: resolved.uid,
+              activeProfile: resolved.profile,
+              localProfile: {
+                id: currentUser.id,
+                name: currentUser.name,
+                fullName: currentUser.fullName,
+                displayName: currentUser.displayName,
+                firstName: currentUser.firstName,
+                surname: currentUser.surname,
+                email: currentUser.email,
+                schoolName: currentUser.schoolName,
+                phone: currentUser.phone,
+              },
+            }).catch(() => null);
+            effectivePeerUserId = resolved.uid;
+            effectiveTargetId =
+              repairedChatId || buildSharedChatId(firebaseUidRef.current, resolved.uid) || effectiveTargetId;
+          }
+        } catch {
+          // Proceed and surface Firestore error below if still unresolvable
+        }
+      }
+
+      if (effectivePeerUserId === firebaseUidRef.current || effectivePeerUserId === currentUser.id) {
+        stopAllCallTones();
         showToast('You cannot call yourself.');
         return;
       }
-      if (currentUser.blockedUserIds.includes(peerUserId)) {
+      if (currentUser.blockedUserIds.includes(effectivePeerUserId)) {
+        stopAllCallTones();
         showToast('Calls are blocked. Unblock this member first to call them.');
         return;
       }
       if (cloudAuthState.firebaseUser && !cloudAuthState.firebaseUser.isAnonymous) {
-        const blockState = await checkCloudBlockRelationship(peerUserId);
+        const blockState = await checkCloudBlockRelationship(effectivePeerUserId);
         if (blockState.eitherBlocked) {
+          stopAllCallTones();
           showToast(
             blockState.iBlockedThem
               ? 'Calls are blocked. Unblock this member first to call them.'
@@ -7929,12 +8262,10 @@ useEffect(() => {
     const isCloudPeer = Boolean(
       firebaseUidRef.current &&
         targetType === 'private' &&
-        peerUserId &&
-        peerUserId !== firebaseUidRef.current &&
-        (cloudDirectoryIdsRef.current.has(peerUserId) ||
-          targetId.includes('__') ||
-          targetId.includes('_') ||
-          !peerUserId.startsWith('usr-'))
+        effectivePeerUserId &&
+        effectivePeerUserId !== firebaseUidRef.current &&
+        (cloudDirectoryIdsRef.current.has(effectivePeerUserId) ||
+          isRealFirebaseUid(effectivePeerUserId))
     );
     if (isCloudPeer) {
       activeCloudCallIdRef.current = callId;
@@ -7947,8 +8278,8 @@ useEffect(() => {
       callId,
       callType,
       targetType,
-      targetId,
-      peerUserId,
+      targetId: effectiveTargetId,
+      peerUserId: effectivePeerUserId,
       peerName,
       peerAvatarKey,
       direction: 'outgoing',
@@ -7963,7 +8294,7 @@ useEffect(() => {
     localStreamRef.current = stream;
     setLocalStream(stream);
 
-    const pc = createPeerConnection(callId, peerUserId, targetType, 'caller');
+    const pc = createPeerConnection(callId, effectivePeerUserId, targetType, 'caller');
     if (stream) {
       stream.getTracks().forEach((tr) => pc.addTrack(tr, stream));
     }
@@ -7980,8 +8311,8 @@ useEffect(() => {
         callId,
         callType,
         targetType,
-        targetId,
-        toUserId: peerUserId,
+        targetId: effectiveTargetId,
+        toUserId: effectivePeerUserId,
         fromUserId: currentUser.id,
         fromName: currentUser.name,
         fromAvatarKey: currentUser.avatarKey,
@@ -7989,29 +8320,46 @@ useEffect(() => {
       });
 
       if (isCloudPeer) {
-        const created = await createCloudCallSession({
-          callId,
-          calleeUid: peerUserId,
-          threadId: targetId,
-          callType,
-          callerName: currentUser.name,
-          callerAvatarKey: currentUser.avatarKey,
-          offer,
-        });
+        let created = false;
+        try {
+          created = await createCloudCallSession({
+            callId,
+            calleeUid: effectivePeerUserId,
+            threadId: effectiveTargetId,
+            callType,
+            callerName: currentUser.name,
+            callerAvatarKey: currentUser.avatarKey,
+            offer,
+          });
+        } catch (callErr) {
+          stopAllCallTones();
+          cleanupCallMedia();
+          setCallSession(null);
+          showToast(`Could not place call: ${formatFirestoreUserError(callErr)}`);
+          return;
+        }
+
+        if (!created) {
+          stopAllCallTones();
+          cleanupCallMedia();
+          setCallSession(null);
+          showToast('Could not place call. Please check your connection and try again.');
+          return;
+        }
 
         if (authSessionToken) {
           void dispatchPushAlertViaBackend({
             authSessionToken,
-            recipientUid: peerUserId,
+            recipientUid: effectivePeerUserId,
             title: `Incoming SchoolStage Call from ${currentUser.name}`,
             body: `${callType === 'video' ? 'Video' : 'Voice'} call · Tap to Answer or Decline`,
             kind: 'call',
             callId,
             callType,
-            threadId: targetId,
+            threadId: effectiveTargetId,
             tag: callId,
             url: `/?call=${encodeURIComponent(callId)}${
-              targetId ? `&chat=${encodeURIComponent(targetId)}` : ''
+              effectiveTargetId ? `&chat=${encodeURIComponent(effectiveTargetId)}` : ''
             }`,
           });
         }
@@ -8105,8 +8453,11 @@ useEffect(() => {
           cloudCallUnsubsRef.current.push(unsubSession, unsubCalleeCands);
         }
       }
-    } catch {
-      setCallSession((prev) => (prev ? { ...prev, status: 'local-preview' } : null));
+    } catch (err) {
+      stopAllCallTones();
+      cleanupCallMedia();
+      setCallSession(null);
+      showToast(`Could not start call: ${formatFirestoreUserError(err)}`);
     }
   };
 

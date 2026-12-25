@@ -88,6 +88,7 @@ export function isRealFirebaseUid(rawId?: string | null): boolean {
   const id = (rawId || '').trim();
   if (!id || id.length < 6) return false;
   return !(
+    id.startsWith('user-') ||
     id.startsWith('usr-') ||
     id.startsWith('local-') ||
     id.startsWith('temp-') ||

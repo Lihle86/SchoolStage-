@@ -93,7 +93,7 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
     }
   });
 
-  window.addEventListener('load', () => {
+  const registerServiceWorkers = () => {
     navigator.serviceWorker
       .register('/sw.js', { scope: '/', updateViaCache: 'none' })
       .then((reg) => {
@@ -109,13 +109,15 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
         updateViaCache: 'none',
       })
       .then((reg) => {
-        void reg.update().catch(() => {});
-        window.addEventListener('focus', () => {
+        const checkFcmUpdate = () => {
           void reg.update().catch(() => {});
-        });
+        };
+        checkFcmUpdate();
+        window.addEventListener('focus', checkFcmUpdate);
+        window.addEventListener('pageshow', checkFcmUpdate);
         document.addEventListener('visibilitychange', () => {
           if (document.visibilityState === 'visible') {
-            void reg.update().catch(() => {});
+            checkFcmUpdate();
           }
         });
         if (reg.waiting && navigator.serviceWorker.controller) {
@@ -125,11 +127,41 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
             // ignore
           }
         }
+        reg.addEventListener('updatefound', () => {
+          const installing = reg.installing;
+          if (!installing) return;
+          installing.addEventListener('statechange', () => {
+            if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+              try {
+                installing.postMessage({ type: 'SKIP_WAITING' });
+              } catch {
+                // ignore
+              }
+            }
+          });
+        });
       })
       .catch(() => {
         // Ignore FCM SW registration error in restricted frames
       });
+  };
+
+  window.addEventListener('pageshow', () => {
+    void navigator.serviceWorker
+      .getRegistrations()
+      .then((regs) => {
+        regs.forEach((r) => {
+          void r.update().catch(() => {});
+        });
+      })
+      .catch(() => {});
   });
+
+  if (document.readyState === 'complete') {
+    registerServiceWorkers();
+  } else {
+    window.addEventListener('load', registerServiceWorkers, { once: true });
+  }
 }
 
 createRoot(document.getElementById('root')!).render(

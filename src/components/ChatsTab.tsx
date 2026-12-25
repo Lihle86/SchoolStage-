@@ -102,6 +102,9 @@ import {
   fetchCloudSameSchoolProfiles,
   matchCloudContactsByPhone,
   deduplicateSearchUsers,
+  removeStaleChatRowFromFirestore,
+  repairCloudChatLink,
+  resolveActiveFriendAccount,
   searchCloudMembers,
   subscribeAllCloudUsersDirect,
   subscribeCloudUserBlockState,
@@ -121,6 +124,7 @@ import {
   canonicalPhoneMatchKey,
   deduplicateCanonicalChats,
   deduplicateCanonicalPeople,
+  isRealFirebaseUid,
 } from '../utils/canonicalIdentity';
 import { UserAvatar } from './MediaArtwork';
 import { StrictPhoneInput } from './StrictPhoneInput';
@@ -1957,6 +1961,65 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     });
     setActiveChatId(targetChatId);
     onOpenChatThread?.(targetChatId);
+
+    const needsRepair =
+      resolvedFriend.id.startsWith('user-') ||
+      resolvedFriend.id.startsWith('usr-') ||
+      targetChatId.includes('user-') ||
+      targetChatId.includes('usr-') ||
+      !isRealFirebaseUid(resolvedFriend.id);
+
+    if (needsRepair && myCloudUid) {
+      void (async () => {
+        try {
+          const resolved = await resolveActiveFriendAccount({
+            uid: resolvedFriend.id,
+            email: resolvedFriend.email,
+            phone: resolvedFriend.phone,
+            displayName,
+          });
+          if (resolved.matched && resolved.uid && isRealFirebaseUid(resolved.uid) && resolved.uid !== myCloudUid) {
+            const repairedChatId = await repairCloudChatLink({
+              oldPeerId: resolvedFriend.id,
+              activePeerUid: resolved.uid,
+              activeProfile: resolved.profile,
+              localProfile: {
+                id: currentUser.id,
+                name: currentUser.name,
+                fullName: currentUser.fullName,
+                displayName: currentUser.displayName,
+                firstName: currentUser.firstName,
+                surname: currentUser.surname,
+                email: currentUser.email,
+                schoolName: currentUser.schoolName,
+                phone: currentUser.phone,
+              },
+            }).catch(() => null);
+            const finalChatId = repairedChatId || buildSharedChatId(myCloudUid, resolved.uid);
+            const repairedName =
+              resolved.profile?.fullName || resolved.profile?.displayName || resolved.profile?.name || displayName;
+            if (finalChatId) {
+              setPendingActiveChatFallback({
+                chatId: finalChatId,
+                peer: {
+                  ...resolvedFriend,
+                  id: resolved.uid,
+                  name: repairedName,
+                  fullName: repairedName,
+                  phone: resolved.profile?.phone || resolvedFriend.phone,
+                  schoolName: resolved.profile?.schoolName || resolvedFriend.schoolName,
+                  avatarKey: resolved.profile?.photoUrl || resolved.profile?.avatarKey || resolvedFriend.avatarKey,
+                },
+              });
+              setActiveChatId(finalChatId);
+              onOpenChatThread?.(finalChatId);
+            }
+          }
+        } catch {
+          // Non-fatal fallback: onConnectDiscoveryUser below also attempts resolution
+        }
+      })();
+    }
 
     onConnectDiscoveryUser(
       {
@@ -8341,18 +8404,10 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                     const activeAuthUid = auth.currentUser?.uid || '';
                     if (target.kind === 'thread') {
                       if (activeAuthUid) {
-                        try {
-                          await deleteDoc(doc(db, 'privateThreads', target.id));
-                        } catch (err) {
-                          console.error('Failed to delete privateThreads doc:', target.id, err);
-                        }
-                        if (target.peerId && target.peerId !== activeAuthUid) {
-                          try {
-                            await deleteDoc(doc(db, 'users', activeAuthUid, 'friends', target.peerId));
-                          } catch {
-                            // Peer friend edge may not exist
-                          }
-                        }
+                        await removeStaleChatRowFromFirestore({
+                          chatId: target.id,
+                          peerId: target.peerId && target.peerId !== activeAuthUid ? target.peerId : '',
+                        });
                       }
                       if (currentUser.id) {
                         const cached = readCachedPrivateChats(currentUser.id);

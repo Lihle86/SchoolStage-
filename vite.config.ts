@@ -25,6 +25,12 @@ export default defineConfig(() => {
             const stamped = raw.replace(/__SCHOOLSTAGE_BUILD_ID__/g, buildId);
             fs.writeFileSync(distSwPath, stamped, 'utf8');
           }
+          const distFcmSwPath = path.resolve(__dirname, 'dist/firebase-messaging-sw.js');
+          if (fs.existsSync(distFcmSwPath)) {
+            const rawFcm = fs.readFileSync(distFcmSwPath, 'utf8');
+            const stampedFcm = `${rawFcm}\n// build:${buildId}\n`;
+            fs.writeFileSync(distFcmSwPath, stampedFcm, 'utf8');
+          }
         },
       },
       // Copies src/assets into dist/ so root-relative URLs like
