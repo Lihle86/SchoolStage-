@@ -101,13 +101,20 @@ import { getTranslations } from './i18n/translations';
 import { getLanguageByCode } from './i18n/worldLanguages';
 import { onIdTokenChanged, type User as FirebaseUser } from 'firebase/auth';
 import { auth } from './firebase';
-import { clearSwAuthSession, saveSwAuthSession } from './utils/swAuthBridge';
+import {
+  clearSwAuthSession,
+  clearSwAuthSessionIfLegacyOrAnonymous,
+  saveSwAuthSession,
+} from './utils/swAuthBridge';
 import {
   buildProfileFromRememberedDevice,
+  clearAllUserLocalStorage,
   clearRememberedDevice,
   clearRememberedDeviceFingerprint,
+  detectAndWipeLegacyOrAnonymousCache,
   getRememberedFirstName,
   hashAppLockPasswordLocal,
+  isLegacyPlaceholderName,
   readCachedDeviceContacts,
   readMissedCalls,
   readPersistedAuthToken,
@@ -507,34 +514,16 @@ function sortPrivateThreadsNewestFirst(threads: PrivateChatThread[]): PrivateCha
   return [...threads].sort((a, b) => getThreadSortTimestamp(b) - getThreadSortTimestamp(a));
 }
 
-function readInstantLaunchBootstrap() {
-  const remembered = readRememberedDevice();
-  const rawSnapshot = readProfileSnapshot();
-  const token = readPersistedAuthToken();
-  const snapshot =
-    rawSnapshot && rawSnapshot.id
-      ? rawSnapshot
-      : remembered
-      ? buildProfileFromRememberedDevice(remembered)
-      : null;
-  const canOpenDirectlyToChats = Boolean(
-    remembered && !remembered.appLockEnabled && snapshot && snapshot.id
-  );
-  return { remembered, snapshot, token, canOpenDirectlyToChats };
-}
-
 export default function App() {
-  const initialBootstrapRef = useRef<ReturnType<typeof readInstantLaunchBootstrap> | null>(null);
-  if (!initialBootstrapRef.current) {
-    initialBootstrapRef.current = readInstantLaunchBootstrap();
+  const startupLegacyCleanupDoneRef = useRef(false);
+  if (!startupLegacyCleanupDoneRef.current) {
+    startupLegacyCleanupDoneRef.current = true;
+    detectAndWipeLegacyOrAnonymousCache();
   }
-  const initialBootstrap = initialBootstrapRef.current;
 
-  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(
-    initialBootstrap.canOpenDirectlyToChats
-  );
+  // Never auto-login from localStorage alone — always wait for Firebase onAuthStateChanged.
+  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<MainTab>(() => {
-    if (initialBootstrap.canOpenDirectlyToChats) return 'chats';
     return pathToTab(readLocationState().pathname) || 'chats';
   });
   const [chatResetSignal, setChatResetSignal] = useState(0);
@@ -552,63 +541,24 @@ export default function App() {
   const [removingStaleAccount, setRemovingStaleAccount] = useState(false);
 
   // Core live data state
-  const [directoryUsers, setDirectoryUsers] = useState<UserProfile[]>(() => {
-    if (initialBootstrap.canOpenDirectlyToChats && initialBootstrap.snapshot) {
-      return [
-        initialBootstrap.snapshot,
-        ...INITIAL_DIRECTORY_USERS.filter((u) => u.id !== initialBootstrap.snapshot!.id),
-      ];
-    }
-    return INITIAL_DIRECTORY_USERS;
-  });
+  const [directoryUsers, setDirectoryUsers] = useState<UserProfile[]>(INITIAL_DIRECTORY_USERS);
   const [blockedUsers, setBlockedUsers] = useState<DiscoveryUser[]>([]);
   const blockedUserIdsRef = useRef<Set<string>>(new Set());
-  const [currentUserId, setCurrentUserId] = useState<string>(
-    initialBootstrap.canOpenDirectlyToChats && initialBootstrap.snapshot
-      ? initialBootstrap.snapshot.id
-      : ''
-  );
+  const [currentUserId, setCurrentUserId] = useState<string>('');
   const [schools, setSchools] = useState<School[]>(INITIAL_SCHOOLS);
   const [posts, setPosts] = useState<TalentPost[]>(INITIAL_POSTS);
   const [statuses, setStatuses] = useState<StatusUpdate[]>(INITIAL_STATUSES);
-  const [privateChats, setPrivateChats] = useState<PrivateChatThread[]>(() => {
-    if (initialBootstrap.canOpenDirectlyToChats && initialBootstrap.snapshot?.id) {
-      const cached = readCachedPrivateChats(initialBootstrap.snapshot.id);
-      if (cached.length > 0) return cached;
-    }
-    return INITIAL_PRIVATE_CHATS;
-  });
-  const [savedFriends, setSavedFriends] = useState<SavedFriendRecord[]>(() => {
-    if (initialBootstrap.canOpenDirectlyToChats && initialBootstrap.snapshot?.id) {
-      return readSavedFriends(initialBootstrap.snapshot.id);
-    }
-    return [];
-  });
+  const [privateChats, setPrivateChats] = useState<PrivateChatThread[]>(INITIAL_PRIVATE_CHATS);
+  const [savedFriends, setSavedFriends] = useState<SavedFriendRecord[]>([]);
   const recordSavedFriendRef = useRef<
     ((entry: Partial<SavedFriendRecord> & { id: string }) => void) | null
   >(null);
   const updateExistingSavedFriendMetaRef = useRef<
     ((entry: Partial<SavedFriendRecord> & { id: string }) => void) | null
   >(null);
-  const recentlyRemovedFriendIdsRef = useRef<Set<string>>(
-    new Set(
-      initialBootstrap.canOpenDirectlyToChats && initialBootstrap.snapshot?.id
-        ? readRemovedFriendIds(initialBootstrap.snapshot.id)
-        : []
-    )
-  );
-  const [removedFriendIds, setRemovedFriendIds] = useState<string[]>(() =>
-    initialBootstrap.canOpenDirectlyToChats && initialBootstrap.snapshot?.id
-      ? readRemovedFriendIds(initialBootstrap.snapshot.id)
-      : []
-  );
-  const [groups, setGroups] = useState<CommunityGroup[]>(() => {
-    if (initialBootstrap.canOpenDirectlyToChats && initialBootstrap.snapshot?.id) {
-      const cached = readCachedGroups(initialBootstrap.snapshot.id);
-      if (cached.length > 0) return cached;
-    }
-    return INITIAL_GROUPS;
-  });
+  const recentlyRemovedFriendIdsRef = useRef<Set<string>>(new Set());
+  const [removedFriendIds, setRemovedFriendIds] = useState<string[]>([]);
+  const [groups, setGroups] = useState<CommunityGroup[]>(INITIAL_GROUPS);
   const [contactRequests, setContactRequests] = useState<ContactRequest[]>(INITIAL_CONTACT_REQUESTS);
   const [cloudFriendRequestsReady, setCloudFriendRequestsReady] = useState(false);
   const seenCloudFriendRequestIdsRef = useRef<Set<string>>(new Set());
@@ -624,17 +574,9 @@ export default function App() {
   );
   const [auditLog, setAuditLog] = useState<AuditLogEntry[]>(INITIAL_AUDIT_LOG);
   const [suggestedFriends, setSuggestedFriends] = useState<DiscoveryUser[]>([]);
-  const [authSessionToken, setAuthSessionToken] = useState<string | null>(
-    initialBootstrap.canOpenDirectlyToChats ? initialBootstrap.token : null
-  );
-  const authSessionTokenRef = useRef<string | null>(
-    initialBootstrap.canOpenDirectlyToChats ? initialBootstrap.token : null
-  );
-  const currentUserIdRef = useRef<string>(
-    initialBootstrap.canOpenDirectlyToChats && initialBootstrap.snapshot
-      ? initialBootstrap.snapshot.id
-      : ''
-  );
+  const [authSessionToken, setAuthSessionToken] = useState<string | null>(null);
+  const authSessionTokenRef = useRef<string | null>(null);
+  const currentUserIdRef = useRef<string>('');
   const groupsRef = useRef<CommunityGroup[]>(groups);
   groupsRef.current = groups;
   const openPrivateChatIdRef = useRef<string | null>(null);
@@ -746,10 +688,8 @@ export default function App() {
   const handledInitialChatParamRef = useRef<string | null>(null);
   const handledInitialSchoolPathRef = useRef<string | null>(null);
   const [recentFingerprintRawIds, setRecentFingerprintRawIds] = useState<string[]>([]);
-  const [rememberedDevice, setRememberedDevice] = useState<RememberedDeviceSession | null>(
-    () => initialBootstrap.remembered
-  );
-  const [restoringSession, setRestoringSession] = useState<boolean>(false);
+  const [rememberedDevice, setRememberedDevice] = useState<RememberedDeviceSession | null>(null);
+  const [restoringSession, setRestoringSession] = useState<boolean>(true);
   const backgroundSessionCheckedRef = useRef(false);
   const firebaseAutoRestoreAttemptedRef = useRef(false);
 
@@ -1287,7 +1227,7 @@ useEffect(() => {
         pageId: 'friend-requests',
         postId: r.id,
         organizationCode: '',
-        organizationName: r.senderName || 'SchoolStage Member',
+        organizationName: r.senderName || 'Member',
         organizationType: 'School',
         title: 'New Friend Request',
         previewText: `${r.senderName || 'Someone'} sent you a friend request`,
@@ -1961,7 +1901,7 @@ useEffect(() => {
                   : msg.kind === 'location'
                   ? `Shared location: ${msg.location?.placeName || 'Map pin'}`
                   : msg.text || 'New message on SchoolStage';
-              const senderTitle = msg.senderName || 'SchoolStage Member';
+              const senderTitle = msg.senderName || 'Member';
               stampForegroundPushDedup(
                 `msg-fg:message:${targetId}:${senderTitle}:${previewBody.slice(0, 60)}`
               );
@@ -2632,7 +2572,11 @@ useEffect(() => {
   useEffect(() => {
     if (!auth) return;
     const unsub = onIdTokenChanged(auth, (fbUser) => {
-      if (!fbUser) {
+      if (!fbUser || fbUser.isAnonymous) {
+        if (fbUser?.isAnonymous) {
+          clearAllUserLocalStorage();
+          void signOutGoogleCloudSync();
+        }
         void clearSwAuthSession();
         return;
       }
@@ -2640,10 +2584,16 @@ useEffect(() => {
         .getIdToken()
         .then((idToken) => {
           const me = currentUserRef.current;
+          const resolvedName =
+            (me.name && !isLegacyPlaceholderName(me.name) ? me.name : '') ||
+            (fbUser.displayName && !isLegacyPlaceholderName(fbUser.displayName)
+              ? fbUser.displayName
+              : '');
+          if (!resolvedName) return;
           return saveSwAuthSession({
             uid: fbUser.uid,
             idToken,
-            name: me.name || fbUser.displayName || 'Member',
+            name: resolvedName,
             avatarKey: me.avatarKey || 'avatar-parent',
             email: me.email || fbUser.email || '',
             updatedAt: Date.now(),
@@ -2656,14 +2606,18 @@ useEffect(() => {
 
   useEffect(() => {
     const fbUser = cloudAuthState.firebaseUser;
-    if (!isAuthenticated || !fbUser) return;
+    if (!isAuthenticated || !fbUser || fbUser.isAnonymous) return;
+    const resolvedName =
+      (currentUser.name && !isLegacyPlaceholderName(currentUser.name) ? currentUser.name : '') ||
+      (fbUser.displayName && !isLegacyPlaceholderName(fbUser.displayName) ? fbUser.displayName : '');
+    if (!resolvedName) return;
     void fbUser
       .getIdToken()
       .then((idToken) =>
         saveSwAuthSession({
           uid: fbUser.uid,
           idToken,
-          name: currentUser.name || fbUser.displayName || 'Member',
+          name: resolvedName,
           avatarKey: currentUser.avatarKey || 'avatar-parent',
           email: currentUser.email || fbUser.email || '',
           updatedAt: Date.now(),
@@ -2846,7 +2800,7 @@ useEffect(() => {
         const peerName =
           userById.get(otherId)?.name ||
           chat.messages.find((m) => m.senderId !== myId)?.senderName ||
-          'SchoolStage Member';
+          'Member';
         const preview =
           lastMsg?.kind === 'voice'
             ? 'Voice Note'
@@ -3000,154 +2954,41 @@ useEffect(() => {
     seenCloudPagePostIds,
   ]);
 
-  // Automatic WhatsApp-style permanent session restore when schoolstage_session_user exists and App Lock is OFF
+  // Never auto-login from localStorage alone. Wait strictly for Firebase onAuthStateChanged.
   useEffect(() => {
-    const shouldRun =
-      restoringSession ||
-      (!backgroundSessionCheckedRef.current &&
-        Boolean(initialBootstrap.canOpenDirectlyToChats));
-    if (!shouldRun) return;
-    backgroundSessionCheckedRef.current = true;
-    let cancelled = false;
-
-    const persistedToken = readPersistedAuthToken();
-    const remembered = readRememberedDevice();
-    const snapshot =
-      readProfileSnapshot() || (remembered ? buildProfileFromRememberedDevice(remembered) : null);
-
-    if (initialBootstrap.canOpenDirectlyToChats && persistedToken && snapshot?.id) {
-      // Immediately fetch live chats & friends without waiting for a splash screen
-      void loadLiveSocialData(persistedToken, snapshot.id);
+    void clearSwAuthSessionIfLegacyOrAnonymous();
+    if (!cloudAuthState.authReady) {
+      return;
     }
-
-    const applyPayload = (data: {
-      authenticated?: boolean;
-      accountKind?: 'public' | 'org';
-      token?: string;
-      user?: PublicAuthSessionPayload['user'] | OrgAuthSessionPayload['user'];
-      stats?: CommunityStats;
-    }) => {
-      if (cancelled) return false;
-      if (!data?.authenticated || !data.token || !data.user) return false;
-      if (data.accountKind === 'org') {
-        handleOrgAuthenticated(
-          {
-            token: data.token,
-            user: data.user as OrgAuthSessionPayload['user'],
-            stats: data.stats,
-          },
-          'chats'
-        );
-      } else {
-        handlePublicAuthenticated({
-          token: data.token,
-          user: data.user as PublicAuthSessionPayload['user'],
-          stats: data.stats,
-        });
+    const fbUser = cloudAuthState.firebaseUser;
+    if (!fbUser || fbUser.isAnonymous) {
+      if (fbUser?.isAnonymous) {
+        void signOutGoogleCloudSync();
       }
-      return true;
-    };
-
-    const restoreSession = async () => {
-      try {
-        const res = await fetch('/api/auth/session', {
-          method: 'GET',
-          credentials: 'include',
-          headers: persistedToken ? { Authorization: `Bearer ${persistedToken}` } : undefined,
-        });
-        if (res.ok) {
-          const data = (await res.json()) as {
-            authenticated?: boolean;
-            accountKind?: 'public' | 'org';
-            token?: string;
-            user?: PublicAuthSessionPayload['user'] | OrgAuthSessionPayload['user'];
-            stats?: CommunityStats;
-          };
-          if (applyPayload(data)) {
-            setRestoringSession(false);
-            return;
-          }
+      if (!isAuthenticated) {
+        const previousId = currentUserIdRef.current;
+        if (previousId) {
+          clearOfflineChatCachesForUser(previousId);
         }
-      } catch {
-        // Fall through to remembered device restore
-      }
-
-      if (remembered) {
-        try {
-          const restoreRes = await fetch('/api/auth/session/restore', {
-            method: 'POST',
-            credentials: 'include',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              userId: remembered.userId,
-              name: remembered.userName,
-              firstName: remembered.firstName || snapshot?.firstName,
-              surname: remembered.surname ?? snapshot?.surname,
-              username: remembered.username,
-              phone: remembered.phone || snapshot?.phone,
-              email: snapshot?.email || snapshot?.verifiedOrgEmail,
-              schoolName: remembered.schoolName || snapshot?.schoolName,
-              educationLevel: remembered.educationLevel || snapshot?.educationLevel,
-              graduationYear: remembered.graduationYear || snapshot?.graduationYear,
-              educationHistory: remembered.educationHistory || snapshot?.educationHistory,
-              avatarKey: remembered.avatarKey || snapshot?.avatarKey,
-              accountKind: remembered.accountKind,
-              role: remembered.role || snapshot?.role,
-              organizationCode: remembered.organizationCode || snapshot?.organizationCode,
-              appLockEnabled: Boolean(remembered.appLockEnabled),
-            }),
-          });
-          if (restoreRes.ok) {
-            const restoredData = (await restoreRes.json()) as {
-              authenticated?: boolean;
-              accountKind?: 'public' | 'org';
-              token?: string;
-              user?: PublicAuthSessionPayload['user'] | OrgAuthSessionPayload['user'];
-              stats?: CommunityStats;
-            };
-            if (applyPayload(restoredData)) {
-              setRestoringSession(false);
-              return;
-            }
-          }
-        } catch {
-          // Preserve local session if network is temporarily unreachable
-        }
-      }
-
-      if (!cancelled) {
-        if (remembered && !remembered.appLockEnabled && snapshot) {
-          if (persistedToken) {
-            setAuthSessionToken(persistedToken);
-            authSessionTokenRef.current = persistedToken;
-          }
-          currentUserIdRef.current = snapshot.id;
-          setDirectoryUsers((prev) =>
-            prev.some((u) => u.id === snapshot.id) ? prev : [snapshot, ...prev]
-          );
-          setCurrentUserId(snapshot.id);
-          setIsAuthenticated(true);
-          setActiveTab('chats');
-          navigate('/chats', true);
-          setRestoringSession(false);
-          return;
-        }
-        if (remembered && remembered.appLockEnabled) {
-          setIsAuthenticated(false);
-          setRestoringSession(false);
-          return;
-        }
+        clearAllUserLocalStorage(previousId || undefined);
+        void clearSwAuthSession();
+        setRememberedDevice(null);
+        setAuthSessionToken(null);
+        authSessionTokenRef.current = null;
+        setCurrentUserId('');
+        currentUserIdRef.current = '';
+        setSavedFriends([]);
+        setRemovedFriendIds([]);
+        recentlyRemovedFriendIdsRef.current.clear();
         setIsAuthenticated(false);
         setRestoringSession(false);
+        firebaseAutoRestoreAttemptedRef.current = false;
+        backgroundSessionCheckedRef.current = true;
       }
-    };
-
-    void restoreSession();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [restoringSession]);
+      return;
+    }
+    backgroundSessionCheckedRef.current = true;
+  }, [cloudAuthState.authReady, cloudAuthState.firebaseUser, isAuthenticated]);
 
   // Automatic silent phone contact matching on startup / sign-in (cached + native Capacitor READ_CONTACTS)
   useEffect(() => {
@@ -3227,18 +3068,11 @@ useEffect(() => {
     showToast(`Firebase Cloud Sync connected (${res.user.email || 'Verified'})!`);
   };
 
-  // Case A fallback via Firebase Auth persistence: if localStorage keys were cleared
-  // but Firebase Auth still holds a verified user session (never explicitly logged out),
-  // restore their saved profile from Cloud Firestore and open directly to Chats.
+  // Restore authenticated session strictly from Firebase onAuthStateChanged.
   useEffect(() => {
     const fbUser = cloudAuthState.firebaseUser;
-    if (
-      isAuthenticated ||
-      rememberedDevice ||
-      !cloudAuthState.authReady ||
-      !fbUser?.emailVerified ||
-      firebaseAutoRestoreAttemptedRef.current
-    ) {
+    if (!cloudAuthState.authReady) return;
+    if (!fbUser || fbUser.isAnonymous || isAuthenticated || firebaseAutoRestoreAttemptedRef.current) {
       return;
     }
     firebaseAutoRestoreAttemptedRef.current = true;
@@ -3246,7 +3080,27 @@ useEffect(() => {
 
     const restoreFromFirebasePersistence = async () => {
       const cloudProfile = await fetchCloudOwnAccountProfile(fbUser);
-      if (cancelled || !cloudProfile) return;
+      if (cancelled) return;
+
+      if (!cloudProfile) {
+        setIsAuthenticated(false);
+        setRestoringSession(false);
+        return;
+      }
+
+      if (
+        isLegacyPlaceholderName(cloudProfile.name) ||
+        isLegacyPlaceholderName(cloudProfile.fullName)
+      ) {
+        clearAllUserLocalStorage(fbUser.uid);
+        void clearSwAuthSession();
+        void signOutGoogleCloudSync();
+        setRememberedDevice(null);
+        setIsAuthenticated(false);
+        setRestoringSession(false);
+        navigate('/login', true);
+        return;
+      }
 
       const resolvedId = cloudProfile.schoolStageId || fbUser.uid;
       try {
@@ -3300,6 +3154,7 @@ useEffect(() => {
                 stats: data.stats,
               });
             }
+            setRestoringSession(false);
             return;
           }
         }
@@ -3308,6 +3163,10 @@ useEffect(() => {
       }
 
       if (cancelled) return;
+      const savedDevice = readRememberedDevice();
+      const respectAppLock = Boolean(
+        savedDevice && savedDevice.userId === resolvedId && savedDevice.appLockEnabled
+      );
       const fallbackDevice: RememberedDeviceSession = {
         userId: resolvedId,
         userName: cloudProfile.name,
@@ -3322,9 +3181,9 @@ useEffect(() => {
         graduationYear: cloudProfile.graduationYear,
         educationHistory: cloudProfile.educationHistory,
         avatarKey: cloudProfile.photoUrl || cloudProfile.avatarKey || 'avatar-parent',
-        hasFingerprint: false,
+        hasFingerprint: Boolean(savedDevice?.userId === resolvedId && savedDevice.hasFingerprint),
         pinEnabled: true,
-        appLockEnabled: false,
+        appLockEnabled: respectAppLock,
       };
       const localProfile: UserProfile = {
         ...buildProfileFromRememberedDevice(fallbackDevice),
@@ -3341,9 +3200,23 @@ useEffect(() => {
       );
       currentUserIdRef.current = localProfile.id;
       setCurrentUserId(localProfile.id);
+      if (respectAppLock) {
+        setIsAuthenticated(false);
+        setRestoringSession(false);
+        return;
+      }
+      setSavedFriends(readSavedFriends(localProfile.id));
+      const removedList = readRemovedFriendIds(localProfile.id);
+      recentlyRemovedFriendIdsRef.current = new Set(removedList);
+      setRemovedFriendIds(removedList);
+      const cachedChats = readCachedPrivateChats(localProfile.id);
+      if (cachedChats.length > 0) setPrivateChats(cachedChats);
+      const cachedGroups = readCachedGroups(localProfile.id);
+      if (cachedGroups.length > 0) setGroups(cachedGroups);
       setIsAuthenticated(true);
       setActiveTab('chats');
       navigate('/chats', true);
+      setRestoringSession(false);
     };
 
     void restoreFromFirebasePersistence();
@@ -3965,7 +3838,13 @@ useEffect(() => {
           const blockedSet = new Set(u.blockedUserIds);
           const mergedAccepted = Array.from(
             new Set([...u.acceptedContactIds, ...acceptedPeerIds])
-          ).filter((id) => id && id !== myLocalId && !blockedSet.has(id));
+          ).filter(
+            (id) =>
+              id &&
+              id !== myLocalId &&
+              !blockedSet.has(id) &&
+              !recentlyRemovedFriendIdsRef.current.has(id)
+          );
           if (mergedAccepted.length === u.acceptedContactIds.length) return u;
           return {
             ...u,
@@ -5844,7 +5723,7 @@ useEffect(() => {
       (combinedAuthName && !combinedAuthName.includes('@') ? combinedAuthName : '') ||
       (rawUserName && !rawUserName.includes('@') ? rawUserName : '') ||
       rawUserName ||
-      'SchoolStage Member';
+      '';
     const newProfile: UserProfile = {
       id: resolvedId,
       name: fullName,
@@ -5895,7 +5774,7 @@ useEffect(() => {
       acceptedContactIds: [],
       blockedUserIds: [],
       inviteCode: `SS-${(payload.user.firstName || fullName || 'USER').toUpperCase().slice(0, 5)}`,
-      bio: payload.user.bio ?? 'SchoolStage Member · Chats, Calls & 24h Status.',
+      bio: payload.user.bio ?? '',
     };
 
     setDirectoryUsers((prev) => {
@@ -6124,6 +6003,7 @@ useEffect(() => {
     stopAllCallTones();
     stopIncomingCallRingtone();
     const token = authSessionTokenRef.current;
+    const prevUserId = currentUserIdRef.current;
     fetch('/api/auth/logout', {
       method: 'POST',
       credentials: 'include',
@@ -6133,23 +6013,29 @@ useEffect(() => {
       },
       keepalive: true,
     }).catch(() => {});
-    // Only sign out local session state — never delete permanent Firestore or server chat history
+    // Sign out of Firebase Auth and wipe all user-specific localStorage + SW IndexedDB keys
     void signOutGoogleCloudSync();
-    if (currentUserIdRef.current) {
-      clearOfflineChatCachesForUser(currentUserIdRef.current);
+    void clearSwAuthSession();
+    if (prevUserId) {
+      clearOfflineChatCachesForUser(prevUserId);
     }
-    clearRememberedDevice();
+    clearAllUserLocalStorage(prevUserId || undefined);
     setRememberedDevice(null);
     setRestoringSession(false);
+    firebaseAutoRestoreAttemptedRef.current = false;
     cleanupCallMedia();
     setCallSession(null);
     openPrivateChatIdRef.current = null;
     setOpenCloudThreadId(null);
     authSessionTokenRef.current = null;
     currentUserIdRef.current = '';
+    firebaseUidRef.current = null;
     matchedSyncAttemptedRef.current = false;
     requestedCloudPeerUidsRef.current.clear();
     cloudDirectoryIdsRef.current.clear();
+    recentlyRemovedFriendIdsRef.current.clear();
+    setRemovedFriendIds([]);
+    setSeenCloudPagePostIds([]);
     setAuthSessionToken(null);
     setIsAuthenticated(false);
     setRedirectedFromProtected(false);
@@ -9565,36 +9451,51 @@ useEffect(() => {
     const friendProfile = directoryUsers.find((u) => u.id === userId);
     const friendName = friendProfile?.fullName || friendProfile?.name || 'Member';
     const myFbUid = cloudAuthState.firebaseUser?.uid || firebaseUidRef.current || '';
+    const targetCloudUid =
+      (friendProfile as (UserProfile & { firebaseUid?: string; uid?: string }) | undefined)
+        ?.firebaseUid ||
+      (friendProfile as (UserProfile & { firebaseUid?: string; uid?: string }) | undefined)?.uid ||
+      userId;
+    const idsToRemove = Array.from(new Set([userId, targetCloudUid].filter(Boolean)));
+    const idsToRemoveSet = new Set(idsToRemove);
 
     // Persist immediately in ref, state, and localStorage so reloads never re-hydrate
-    recentlyRemovedFriendIdsRef.current.add(userId);
-    const nextRemovedIds = addRemovedFriendId(currentUser.id, userId);
+    let nextRemovedIds = removedFriendIds;
+    let updatedSaved = savedFriends;
+    for (const rid of idsToRemove) {
+      recentlyRemovedFriendIdsRef.current.add(rid);
+      nextRemovedIds = addRemovedFriendId(currentUser.id, rid);
+      updatedSaved = removeSavedFriend(currentUser.id, rid);
+    }
     setRemovedFriendIds(nextRemovedIds);
-    const updatedSaved = removeSavedFriend(currentUser.id, userId);
     setSavedFriends(updatedSaved);
     updateCurrentUser((u) => ({
       ...u,
-      acceptedContactIds: u.acceptedContactIds.filter((id) => id !== userId),
-      friends: (u.friends || []).filter((id) => id !== userId),
+      acceptedContactIds: u.acceptedContactIds.filter((id) => !idsToRemoveSet.has(id)),
+      friends: (u.friends || []).filter((id) => !idsToRemoveSet.has(id)),
     }));
     setContactRequests((prev) =>
       prev.filter((r) => {
-        if (r.status !== 'accepted') return true;
         const isMeFrom = r.fromUserId === currentUser.id || (Boolean(myFbUid) && r.fromUserId === myFbUid);
         const isMeTo = r.toUserId === currentUser.id || (Boolean(myFbUid) && r.toUserId === myFbUid);
-        return !((isMeFrom && r.toUserId === userId) || (isMeTo && r.fromUserId === userId));
+        return !(
+          (isMeFrom && idsToRemoveSet.has(r.toUserId)) ||
+          (isMeTo && idsToRemoveSet.has(r.fromUserId))
+        );
       })
     );
 
     if (cloudAuthState.firebaseUser && !cloudAuthState.firebaseUser.isAnonymous) {
-      const res = await removeCloudFriend(userId);
-      if (!res.ok) {
-        showToast(res.error || 'Removed locally; could not finish syncing removal to cloud.');
+      const results = await Promise.all(idsToRemove.map((rid) => removeCloudFriend(rid)));
+      const anyOk = results.some((r) => r.ok);
+      if (!anyOk) {
+        const firstErr = results.find((r) => !r.ok)?.error;
+        showToast(firstErr || 'Removed locally; could not finish syncing removal to cloud.');
         return;
       }
     }
 
-    showToast(`${friendName} removed from your friends list. Chat history was kept.`);
+    showToast(`${friendName} removed from your friends list.`);
   };
 
   const handleBlockUser = async (userId: string) => {
@@ -10075,7 +9976,7 @@ useEffect(() => {
     return (
       <div className="min-h-screen bg-[#F8FAFC] flex flex-col items-center justify-center p-6 gap-3">
         <div className="w-10 h-10 rounded-full border-2 border-[#0E1F3D] border-t-[#D4AF37] animate-spin" />
-        <p className="text-xs font-semibold text-[#0E1F3D]">Loading your Chats…</p>
+        <p className="text-xs font-semibold text-[#0E1F3D]">Loading SchoolStage…</p>
       </div>
     );
   }
@@ -10235,7 +10136,7 @@ useEffect(() => {
   );
   const friendRequestAlerts: AppAlert[] = pendingIncomingFriendRequests.map((req) => {
     const sender = directoryUsers.find((u) => u.id === req.fromUserId);
-    const displayName = req.senderName || sender?.name || 'SchoolStage Member';
+    const displayName = req.senderName || sender?.name || 'Member';
     const displaySchool = req.senderSchool || sender?.schoolName || '';
     return {
       id: `freq-alert-${req.id}`,

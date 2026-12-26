@@ -268,7 +268,7 @@ export function deduplicateCanonicalPeople<T extends CanonicalPersonLike>(
       ? primary.name
       : isGoodDisplayName(secondary.name)
       ? secondary.name
-      : primary.fullName || primary.name || secondary.fullName || secondary.name || 'SchoolStage Member';
+      : primary.fullName || primary.name || secondary.fullName || secondary.name || '';
 
     const bestAvatar =
       primary.photoUrl ||

@@ -9,6 +9,7 @@ import {browserLocalPersistence,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
+  updateProfile,
   User,
 } from 'firebase/auth';
 import { getMessaging, getToken, isSupported } from 'firebase/messaging';
@@ -41,7 +42,6 @@ import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import {
   auth,
   db,
-  ensureAnonymousFirebaseAuth,
   firebaseWebPushVapidKey,
   googleProvider,
   handleFirestoreError,
@@ -54,6 +54,14 @@ import {
   type SavedFriendRecord,
   sortSavedFriendsNewestFirst,
 } from '../utils/savedFriends';
+import {
+  clearAllUserLocalStorage,
+  detectAndWipeLegacyOrAnonymousCache,
+} from '../utils/deviceSession';
+import {
+  clearSwAuthSession,
+  clearSwAuthSessionIfLegacyOrAnonymous,
+} from '../utils/swAuthBridge';
 
 export async function autoConnectUserCloudSync(localProfile?: {
   id?: string;
@@ -63,12 +71,8 @@ export async function autoConnectUserCloudSync(localProfile?: {
 }) {
   if (!isFirebaseConfigured) return null;
 
-  let firebaseUser: User | null = auth.currentUser;
-  if (!firebaseUser) {
-    const anonRes = await ensureAnonymousFirebaseAuth();
-    firebaseUser = anonRes.user;
-    if (!firebaseUser) return null;
-  }
+  const firebaseUser: User | null = auth.currentUser;
+  if (!firebaseUser || firebaseUser.isAnonymous) return null;
 
   const uid = firebaseUser.uid;
 
@@ -388,7 +392,7 @@ function resolveNameParts(
     (candidate) => candidate && !isEmailLike(candidate)
   );
   const fullName = clampStr(
-    nonEmailCandidate || cleanRawName || combinedFromParts || cleanFallback || 'SchoolStage Member',
+    nonEmailCandidate || cleanRawName || combinedFromParts || cleanFallback || '',
     80
   );
   const parts = fullName.split(/\s+/).filter(Boolean);
@@ -437,7 +441,7 @@ function mapDocToCloudPublicProfile(
     typeof data.name === 'string' ? data.name.trim() : '',
   ].filter(Boolean);
   const rawName =
-    nameCandidates.find((c) => !isEmailLike(c)) || nameCandidates[0] || 'SchoolStage Member';
+    nameCandidates.find((c) => !isEmailLike(c)) || nameCandidates[0] || '';
   const resolved = resolveNameParts(
     rawName,
     firstRaw || undefined,
@@ -592,11 +596,25 @@ export async function hashPhoneE164(e164: string): Promise<string> {
 }
 
 export function subscribeCloudAuth(cb: (state: CloudAuthState) => void): Unsubscribe {
+  detectAndWipeLegacyOrAnonymousCache();
+  void clearSwAuthSessionIfLegacyOrAnonymous();
   if (!isFirebaseConfigured) {
+    clearAllUserLocalStorage();
+    void clearSwAuthSession();
     cb({ authReady: true, firebaseUser: null });
     return () => {};
   }
   return onAuthStateChanged(auth, (firebaseUser) => {
+    if (firebaseUser?.isAnonymous) {
+      clearAllUserLocalStorage();
+      void clearSwAuthSession();
+      void signOut(auth)
+        .catch(() => {})
+        .finally(() => {
+          cb({ authReady: true, firebaseUser: null });
+        });
+      return;
+    }
     cb({ authReady: true, firebaseUser });
   });
 }
@@ -631,7 +649,7 @@ export async function signInGoogleCloudSync(): Promise<{
 }
 
 export async function signOutGoogleCloudSync(): Promise<void> {
-  if (!isFirebaseConfigured || !auth.currentUser) return;
+  if (!isFirebaseConfigured) return;
   try {
     await signOut(auth);
   } catch {
@@ -1226,7 +1244,7 @@ function readPendingCloudProfile(uid: string): UserProfile | null {
         ? parsed.fullName.trim()
         : typeof parsed.name === 'string' && parsed.name.trim()
         ? parsed.name.trim()
-        : `${firstName} ${surname}`.trim() || 'SchoolStage Member';
+        : `${firstName} ${surname}`.trim();
     return {
       id: typeof parsed.id === 'string' && parsed.id.trim() ? parsed.id.trim() : uid,
       name: fullName,
@@ -1368,16 +1386,10 @@ export async function registerCloudAccountWithPhoneAndPassword(input: {
   const recoveryEmail = (input.recoveryEmail || '').trim().toLowerCase();
   const realRecoveryEmail =
     recoveryEmail && !recoveryEmail.endsWith('@schoolstages.org') ? recoveryEmail : '';
-  if (realRecoveryEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(realRecoveryEmail)) {
+  if (!realRecoveryEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(realRecoveryEmail)) {
     return {
       ok: false,
       error: 'Please enter a valid email address.',
-    };
-  }
-  if (!realRecoveryEmail && !hasValidPhone) {
-    return {
-      ok: false,
-      error: 'Please enter a valid email address or South African phone number.',
     };
   }
 
@@ -1386,7 +1398,7 @@ export async function registerCloudAccountWithPhoneAndPassword(input: {
     return { ok: false, error: 'Password must be at least 6 characters.' };
   }
 
-  const authEmail = realRecoveryEmail || buildSyntheticPhoneAuthEmail(normalizedPhone);
+  const authEmail = realRecoveryEmail;
 
   // 1a. If already signed in, pre-check Firestore `users` collection directly before creating account
   if (auth.currentUser) {
@@ -1439,7 +1451,14 @@ export async function registerCloudAccountWithPhoneAndPassword(input: {
       // Proceed safely if query fails transiently
     }
 
-    // 3. Automatically trigger Firebase email verification for real emails
+    // 3. Save real name directly to Firebase Auth displayName
+    const uid = sanitizeSafeId(fbUser.uid);
+    const fullName = clampStr(`${trimmedFirst} ${trimmedSurname}`.trim(), 80);
+    if (fullName) {
+      await updateProfile(fbUser, { displayName: fullName }).catch(() => {});
+    }
+
+    // 4. Automatically trigger Firebase email verification for real emails
     let verificationEmailSent = false;
     if (realRecoveryEmail) {
       try {
@@ -1450,9 +1469,7 @@ export async function registerCloudAccountWithPhoneAndPassword(input: {
       }
     }
 
-    // 4. Always save pending profile locally first so nothing is lost before email verification
-    const uid = sanitizeSafeId(fbUser.uid);
-    const fullName = clampStr(`${trimmedFirst} ${trimmedSurname}`.trim(), 80);
+    // 5. Save pending profile locally first so nothing is lost if cloud write is retried
     const educationHistory = sanitizeEducationHistory(input.educationHistory);
     const primaryEdu = educationHistory[0];
     const educationLevel = normalizeEduLevel(input.educationLevel || primaryEdu?.level) || undefined;
@@ -1508,12 +1525,10 @@ export async function registerCloudAccountWithPhoneAndPassword(input: {
     };
     savePendingCloudProfile(uid, pendingProfile);
 
-    // Only write to Firestore once email_verified is true (live rules require email_verified == true)
-    if (fbUser.emailVerified) {
-      const syncRes = await syncMemberProfileToCloud(pendingProfile, fbUser);
-      if (!syncRes.error && !syncRes.phoneConflict) {
-        clearPendingCloudProfile(uid);
-      }
+    // 6. Immediately persist the real profile to users/{uid} and public_profiles/{uid}
+    const syncRes = await syncMemberProfileToCloud(pendingProfile, fbUser);
+    if (!syncRes.error && !syncRes.phoneConflict && !syncRes.deferred && fbUser.emailVerified) {
+      clearPendingCloudProfile(uid);
     }
 
     const idToken = await fbUser.getIdToken(true);
@@ -1695,8 +1710,13 @@ export async function updateCloudMemberNameFields(input: {
   };
   savePendingCloudProfile(uid, mergedPending);
 
-  if (activeUser.isAnonymous || !activeUser.emailVerified) {
-    return { ok: true, fullName };
+  if (activeUser.isAnonymous) {
+    return { ok: false, error: 'Please sign in with a real account to update your name.' };
+  }
+
+  // Keep Firebase Auth displayName synchronized with real First Name + Surname
+  if (fullName) {
+    await updateProfile(activeUser, { displayName: fullName }).catch(() => {});
   }
 
   const userRef = doc(db, 'users', uid);
@@ -1910,57 +1930,81 @@ export async function signInCloudWithPhoneOrEmail(
 
 export async function sendCloudFreePasswordReset(
   identifier: string
-): Promise<{ ok: boolean; message: string; recoveryEmail?: string }> {
+): Promise<{ ok: boolean; message: string; errorCode?: string; recoveryEmail?: string }> {
   if (!isFirebaseConfigured) {
     return { ok: false, message: 'Firebase Authentication is not configured on this app.' };
   }
   const cleanId = (identifier || '').trim();
   if (!cleanId) {
-    return { ok: false, message: 'Enter your registered phone number or email address.' };
+    return { ok: false, message: 'Please enter your registered email address.' };
   }
 
   let targetEmail = '';
   if (cleanId.includes('@')) {
-    targetEmail = cleanId.toLowerCase();
+    const lowerEmail = cleanId.toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(lowerEmail) || lowerEmail.endsWith('@schoolstages.org')) {
+      return {
+        ok: false,
+        errorCode: 'auth/invalid-email',
+        message: 'Please enter a valid email address (auth/invalid-email).',
+      };
+    }
+    targetEmail = lowerEmail;
   } else {
     const normalizedPhone = normalizePhonePlus27(cleanId) || '';
     if (!normalizedPhone || !isValidStrictE164(normalizedPhone)) {
       return {
         ok: false,
-        message: 'Enter a valid South African phone number (e.g. 0821234567) or email address.',
+        errorCode: 'auth/invalid-email',
+        message: 'Please enter a valid email address or South African phone number (e.g. 0821234567).',
       };
     }
     const lookup = await lookupCloudPhoneAuthRecord(normalizedPhone);
     if (!lookup.exists) {
       return {
         ok: false,
-        message: 'No account was found for that phone number. Please check it or sign up.',
+        message: 'No account was found for that phone number. Please enter your registered email address instead.',
       };
     }
-    if (!lookup.recoveryEmail) {
+    const resolvedRecovery = (lookup.recoveryEmail || '').trim().toLowerCase();
+    if (
+      !resolvedRecovery ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(resolvedRecovery) ||
+      resolvedRecovery.endsWith('@schoolstages.org')
+    ) {
       return {
         ok: false,
         message:
-          'No recovery email is linked to this phone number yet. Add a recovery email in Profile Settings once logged in.',
+          'No valid recovery email is linked to this phone number. Please enter your email address directly.',
       };
     }
-    targetEmail = lookup.recoveryEmail;
+    targetEmail = resolvedRecovery;
   }
 
   try {
-    await sendPasswordResetEmail(auth, targetEmail);
-    const [localPart, domain] = targetEmail.split('@');
-    const masked =
-      localPart && domain
-        ? `${localPart.slice(0, Math.min(2, localPart.length))}***@${domain}`
-        : targetEmail;
+    await sendPasswordResetEmail(auth, targetEmail.trim());
     return {
       ok: true,
-      recoveryEmail: targetEmail,
-      message: `Password reset link sent to ${masked}. Check your inbox (and spam folder).`,
+      recoveryEmail: targetEmail.trim(),
+      message: `Password reset email sent to ${targetEmail.trim()}. Please check your Inbox and Spam/Junk folder.`,
     };
   } catch (err) {
-    return { ok: false, message: formatFirebaseEmailAuthError(err) };
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    const rawMsg =
+      err instanceof Error && err.message
+        ? err.message
+        : 'Could not send password reset email.';
+    const friendly = code ? formatFirebaseEmailAuthError(err) : rawMsg;
+    const messageWithCode =
+      code && !friendly.includes(code) ? `${friendly} (${code})` : friendly;
+    return {
+      ok: false,
+      errorCode: code || 'unknown',
+      message: messageWithCode,
+    };
   }
 }
 
@@ -2136,7 +2180,7 @@ export async function syncMemberProfileToCloud(
   const publicRef = doc(db, 'public_profiles', uid);
   const privateRef = doc(db, 'users', uid);
 
-  const canWritePublicProfile = !activeAuthUser.isAnonymous && Boolean(activeAuthUser.emailVerified);
+  const canWritePublicProfile = !activeAuthUser.isAnonymous;
   const canWriteVerifiedCollections = Boolean(activeAuthUser.emailVerified);
   let existingPublic = false;
   let existingPublicData: Record<string, unknown> | null = null;
@@ -3004,7 +3048,7 @@ export async function fetchCloudOwnAccountProfile(
   firebaseUser?: User | null
 ): Promise<CloudOwnAccountProfile | null> {
   const user = firebaseUser || auth.currentUser;
-  if (!isFirebaseConfigured || !user?.emailVerified) return null;
+  if (!isFirebaseConfigured || !user || user.isAnonymous) return null;
   const uid = sanitizeSafeId(user.uid);
   try {
     const [privateSnap, publicSnap] = await Promise.all([
@@ -3016,7 +3060,7 @@ export async function fetchCloudOwnAccountProfile(
     if (!priv && !pub) return null;
 
     const resolvedName = resolveNameParts(
-      String(priv?.fullName || priv?.name || pub?.fullName || pub?.name || user.displayName || 'SchoolStage Member'),
+      String(priv?.fullName || priv?.name || pub?.fullName || pub?.name || user.displayName || (user.email ? user.email.split('@')[0] : '')),
       typeof (priv?.firstName ?? pub?.firstName) === 'string'
         ? String(priv?.firstName ?? pub?.firstName)
         : undefined,
@@ -3333,7 +3377,7 @@ export async function searchCloudMembers(
         const mapped = mapDocToCloudPublicProfile(profileSnap.id, profileSnap.data());
         return [{ ...mapped, phone: e164 }];
       }
-      const fallbackName = resolveNameParts(String(data.name || 'SchoolStage Member'));
+      const fallbackName = resolveNameParts(String(data.name || ''));
       return [
         {
           id: targetUid,
@@ -3480,7 +3524,7 @@ export async function matchCloudContactsByPhone(
             }
           : {
               id: targetUid,
-              name: String(data.name || contact.name || 'SchoolStage Member'),
+              name: String(data.name || contact.name || e164),
               username: targetUid.slice(0, 8),
               phone: e164,
               accountKind: 'public',
@@ -3613,12 +3657,8 @@ export async function resolveActiveFriendAccount(friend: {
   if (!isFirebaseConfigured) {
     return { uid: candidateUid, matched: false };
   }
-  let user = auth.currentUser;
-  if (!user) {
-    const anonRes = await ensureAnonymousFirebaseAuth();
-    user = anonRes.user;
-    if (!user) return { uid: candidateUid, matched: false };
-  }
+  const user = auth.currentUser;
+  if (!user || user.isAnonymous) return { uid: candidateUid, matched: false };
   const myUid = sanitizeSafeId(user.uid);
 
   const toResolved = (snapId: string, data: Record<string, unknown>): ResolvedActiveFriendAccount => ({
@@ -3780,12 +3820,8 @@ export async function repairCloudChatLink(params: {
   localProfile?: PushTokenProfileMeta;
 }): Promise<string | null> {
   if (!isFirebaseConfigured || !params.activePeerUid) return null;
-  let user = auth.currentUser;
-  if (!user) {
-    const anonRes = await ensureAnonymousFirebaseAuth();
-    user = anonRes.user;
-    if (!user) return null;
-  }
+  const user = auth.currentUser;
+  if (!user || user.isAnonymous) return null;
   const myUid = sanitizeSafeId(user.uid);
   const activePeerUid = sanitizeSafeId(params.activePeerUid);
   const oldPeerId = sanitizeSafeId(params.oldPeerId || '');
@@ -3830,12 +3866,8 @@ export async function removeStaleChatRowFromFirestore(params: {
   chatId?: string;
 }): Promise<void> {
   if (!isFirebaseConfigured) return;
-  let user = auth.currentUser;
-  if (!user) {
-    const anonRes = await ensureAnonymousFirebaseAuth();
-    user = anonRes.user;
-    if (!user) return;
-  }
+  const user = auth.currentUser;
+  if (!user || user.isAnonymous) return;
   const myUid = sanitizeSafeId(user.uid);
   const peerId = params.peerId ? sanitizeSafeId(params.peerId) : '';
   const chatId = params.chatId ? sanitizeSafeId(params.chatId) : '';
@@ -3853,10 +3885,12 @@ export async function removeStaleChatRowFromFirestore(params: {
     } catch {
       // Ignore missing chat doc
     }
-    try {
-      await deleteDoc(doc(db, 'privateThreads', chatId));
-    } catch {
-      // Ignore missing legacy thread doc
+    if (chatId.includes('__')) {
+      try {
+        await deleteDoc(doc(db, 'privateThreads', chatId));
+      } catch {
+        // Ignore missing legacy thread doc
+      }
     }
   }
 }
@@ -3865,13 +3899,8 @@ export async function ensureCloudPrivateThread(
   peerUid: string,
   peerLookup?: { email?: string; phone?: string; displayName?: string }
 ): Promise<string | null> {
-  let user = auth.currentUser;
-  if (!isFirebaseConfigured) return null;
-  if (!user) {
-    const anonRes = await ensureAnonymousFirebaseAuth();
-    user = anonRes.user;
-    if (!user) return null;
-  }
+  const user = auth.currentUser;
+  if (!isFirebaseConfigured || !user || user.isAnonymous) return null;
   const myUid = sanitizeSafeId(user.uid);
   const resolved = await resolveActiveFriendAccount({
     uid: peerUid,
@@ -3921,13 +3950,8 @@ export async function sendCloudPrivateMessage(
   senderProfile: UserProfile,
   clientMessageId?: string
 ): Promise<string | null> {
-  let user = auth.currentUser;
-  if (!isFirebaseConfigured) return null;
-  if (!user) {
-    const anonRes = await ensureAnonymousFirebaseAuth();
-    user = anonRes.user;
-    if (!user) return null;
-  }
+  const user = auth.currentUser;
+  if (!isFirebaseConfigured || !user || user.isAnonymous) return null;
   const myUid = sanitizeSafeId(user.uid);
   const safeChatId = normalizeToCanonicalChatId(threadId, myUid);
   if (!safeChatId) return null;
@@ -4655,7 +4679,7 @@ export function subscribeCloudStatuses(
           id: d.id,
           ownerId: String(data.ownerUid || ''),
           ownerType: data.ownerType === 'school' ? 'school' : 'user',
-          ownerName: String(data.ownerName || 'SchoolStage Member'),
+          ownerName: String(data.ownerName || 'Member'),
           ownerAvatarKey: String(data.ownerAvatarKey || 'avatar-parent'),
           schoolName: data.schoolName ? String(data.schoolName) : undefined,
           kind: (data.kind as StatusUpdate['kind']) || 'text',
@@ -5483,7 +5507,7 @@ export async function toggleCloudFollowOfficialPage(
             publicProfile.fullName ||
             publicProfile.name ||
             user.displayName ||
-            'SchoolStage Member'
+            (user.email ? user.email.split('@')[0] : 'Member')
         ),
         80
       ),
@@ -5675,7 +5699,7 @@ export function subscribeCloudYoungStarPages(
             province: String(data.province || ''),
             areaOrTownship: String(data.areaOrTownship || ''),
             creatorUid: String(data.creatorUid || ''),
-            creatorName: String(data.creatorName || 'SchoolStage Member'),
+            creatorName: String(data.creatorName || 'Member'),
             creatorRelation: (data.creatorRelation ||
               'Parent / Guardian') as YoungStarCreatorRelation,
             guardianSchoolConsentConfirmed: Boolean(data.guardianSchoolConsentConfirmed),
@@ -5735,7 +5759,7 @@ export async function createCloudYoungStarPage(input: {
   const safeSchoolName = clampStr(input.schoolName, 120);
   const safeProvince = clampStr(input.province, 60);
   const safeArea = clampStr(input.areaOrTownship, 100);
-  const safeCreatorName = clampStr(input.creatorName || user.displayName || 'SchoolStage Member', 80) || 'SchoolStage Member';
+  const safeCreatorName = clampStr(input.creatorName || user.displayName || 'Member', 80) || 'Member';
   if (safeLearnerName.length < 2 || safeSchoolName.length < 2) return null;
   const path = 'youngStarPages';
   try {
@@ -6521,16 +6545,12 @@ export async function saveCloudUserFcmTokenDetailed(
     return { ok: false, error: 'Generated FCM push token was empty or invalid.' };
   }
 
-  let user = auth.currentUser;
-  if (!user) {
-    const anonRes = await ensureAnonymousFirebaseAuth();
-    user = anonRes.user;
-    if (!user) {
-      return {
-        ok: false,
-        error: anonRes.error || 'Could not initialize background push session.',
-      };
-    }
+  const user = auth.currentUser;
+  if (!user || user.isAnonymous) {
+    return {
+      ok: false,
+      error: 'Please sign in to enable background push notifications.',
+    };
   }
 
   const uid = sanitizeSafeId(user.uid);
@@ -6608,16 +6628,9 @@ export async function hasCloudFcmTokenSaved(localProfileId?: string): Promise<{
   if (!isFirebaseConfigured) {
     return { saved: false, error: 'Firebase is not configured.' };
   }
-  let user = auth.currentUser;
-  if (!user) {
-    const anonRes = await ensureAnonymousFirebaseAuth();
-    user = anonRes.user;
-    if (!user) {
-      return {
-        saved: false,
-        error: anonRes.error,
-      };
-    }
+  const user = auth.currentUser;
+  if (!user || user.isAnonymous) {
+    return { saved: false, error: 'Please sign in first.' };
   }
   const uid = sanitizeSafeId(user.uid);
   const candidateIds = [uid];
@@ -6851,7 +6864,7 @@ function parseCloudFriendRequestSnap(
   return {
     id: docId,
     senderId,
-    senderName: clampStr(typeof data.senderName === 'string' ? data.senderName : 'SchoolStage Member', 100) || 'SchoolStage Member',
+    senderName: clampStr(typeof data.senderName === 'string' ? data.senderName : 'Member', 100) || 'Member',
     senderSchool: clampStr(typeof data.senderSchool === 'string' ? data.senderSchool : '', 140),
     receiverId,
     status,
@@ -6895,7 +6908,7 @@ export async function sendCloudFriendRequest(input: {
   const targetEmailKey = canonicalEmailKey(input.receiverEmail);
   const targetPhoneKey = canonicalPhoneMatchKey(input.receiverPhone);
   const targetPhoneE164 = input.receiverPhone ? normalizePhonePlus27(input.receiverPhone) : '';
-  const senderName = clampStr(input.senderName || 'SchoolStage Member', 100) || 'SchoolStage Member';
+  const senderName = clampStr(input.senderName || fbUser.displayName || 'Member', 100) || 'Member';
   const senderSchool = clampStr(input.senderSchool || '', 140);
   const requestId = buildFriendRequestDocId(senderId, receiverId);
   const reverseRequestId = buildFriendRequestDocId(receiverId, senderId);
@@ -7093,6 +7106,12 @@ export async function sendCloudFriendRequest(input: {
         createdAt: serverTimestamp(),
       });
     }
+
+    // Clear any prior unfriend tombstone on the sender's doc so re-adding starts cleanly
+    void updateDoc(doc(db, 'users', senderId), {
+      removedFriendIds: arrayRemove(receiverId),
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
 
     const nowMs = Date.now();
     const request: CloudFriendRequestDoc = {
@@ -7564,12 +7583,8 @@ export async function saveCloudSavedFriend(
 ): Promise<boolean> {
   if (!isFirebaseConfigured || !friend?.id) return false;
 
-  let user = auth.currentUser;
-  if (!user) {
-    const anonRes = await ensureAnonymousFirebaseAuth();
-    user = anonRes.user;
-    if (!user) return false;
-  }
+  const user = auth.currentUser;
+  if (!user || user.isAnonymous) return false;
 
   const uid = sanitizeSafeId(user.uid);
   const safeFriendId = sanitizeSafeId(friend.id);
@@ -8199,8 +8214,9 @@ export async function removeCloudFriend(
     deleteDoc(doc(db, FRIEND_REQUESTS_COLLECTION, buildFriendRequestDocId(safeFriend, myUid))),
     // Remove own contacts subcollection edge (accepted) for all non-anonymous users
     deleteDoc(doc(db, 'users', myUid, 'contacts', safeFriend)),
-    // Remove any legacy/non-standard friend_requests and contactRequests docs between both users
+    // Remove any legacy/non-standard friend_requests, friendRequests, and contactRequests docs between both users
     deleteMatchingQueries(FRIEND_REQUESTS_COLLECTION, 'senderId', 'receiverId'),
+    deleteMatchingQueries('friendRequests', 'senderId', 'receiverId'),
     deleteMatchingQueries('contactRequests', 'fromUid', 'toUid'),
   ];
 

@@ -5,7 +5,6 @@ import {
   getAuth,
   GoogleAuthProvider,
   setPersistence,
-  signInAnonymously,
   type User,
 } from 'firebase/auth';
 import {
@@ -138,12 +137,9 @@ export const storage: FirebaseStorage = getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
-let anonSignInInFlight: Promise<{ user: User | null; error?: string }> | null = null;
-
 /**
- * Silently signs the browser into Firebase Anonymous Auth when no Firebase Auth
- * session is active so members can register FCM push tokens automatically
- * without seeing any Cloud Sync login prompts.
+ * Anonymous sign-in is disabled: users must sign in or sign up with real credentials.
+ * Returns the currently signed-in non-anonymous Firebase user, or null.
  */
 export async function ensureAnonymousFirebaseAuth(): Promise<{
   user: User | null;
@@ -152,32 +148,10 @@ export async function ensureAnonymousFirebaseAuth(): Promise<{
   if (!isFirebaseConfigured) {
     return { user: null, error: 'Firebase is not configured in this build.' };
   }
-  if (auth.currentUser) {
+  if (auth.currentUser && !auth.currentUser.isAnonymous) {
     return { user: auth.currentUser };
   }
-  if (!anonSignInInFlight) {
-    anonSignInInFlight = signInAnonymously(auth)
-      .then((cred) => ({ user: cred.user }))
-      .catch((err: unknown) => {
-        const code =
-          typeof err === 'object' && err !== null && 'code' in err
-            ? String((err as { code?: unknown }).code || '')
-            : '';
-        if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
-          return {
-            user: null,
-            error:
-              'Anonymous sign-in is disabled in Firebase Console. Enable Authentication → Sign-in method → Anonymous to save push tokens automatically.',
-          };
-        }
-        const message = err instanceof Error ? err.message : String(err);
-        return { user: null, error: message };
-      })
-      .finally(() => {
-        anonSignInInFlight = null;
-      });
-  }
-  return anonSignInInFlight;
+  return { user: null, error: 'Please sign in or create an account to continue.' };
 }
 
 let messagingPromise: Promise<Messaging | null> | null = null;

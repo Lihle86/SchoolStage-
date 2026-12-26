@@ -1,6 +1,5 @@
 import { getToken, onMessage, type MessagePayload } from 'firebase/messaging';
 import {
-  ensureAnonymousFirebaseAuth,
   FIREBASE_VAPID_KEY,
   getFirebaseMessagingSafe,
 } from '../firebase';
@@ -257,9 +256,6 @@ export async function requestPushNotificationPermission(options?: {
           : 'Notification permission was not granted yet.',
     };
   }
-
-  // Silently establish a Firebase Auth session (Anonymous Auth) if needed so token saving never blocks
-  void ensureAnonymousFirebaseAuth();
 
   await ensureRootAppServiceWorker();
   const swReg = await ensurePushServiceWorker();

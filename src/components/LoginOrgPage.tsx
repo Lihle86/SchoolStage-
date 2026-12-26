@@ -410,8 +410,8 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
       setPubPhoneError(null);
     }
 
-    if (!realRecoveryEmail && !normalizedPhone) {
-      setErrorMsg('Please enter a valid Email Address or South African Phone Number.');
+    if (!realRecoveryEmail) {
+      setErrorMsg('Please enter a valid Email Address.');
       return;
     }
 
@@ -752,7 +752,11 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
     setSuccessMsg(null);
     const idValue = forgotIdentifier.trim();
     if (!idValue) {
-      setErrorMsg('Enter your registered phone number or email address.');
+      setErrorMsg('Please enter your registered email address.');
+      return;
+    }
+    if (idValue.includes('@') && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(idValue)) {
+      setErrorMsg('Please enter a valid email address (auth/invalid-email).');
       return;
     }
     setSubmitting(true);
@@ -763,9 +767,13 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
         return;
       }
       setSuccessMsg(result.message);
-      onToast('Password reset email sent.');
-    } catch {
-      setErrorMsg('Could not send password reset email. Please try again.');
+      onToast('Password reset email sent. Check your Inbox and Spam/Junk folder.');
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not send password reset email. Please try again.';
+      setErrorMsg(msg);
     } finally {
       setSubmitting(false);
     }
@@ -937,8 +945,8 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
             accountKind: 'public',
             firstName: loadedFirst,
             surname: loadedSurname,
-            name: loadedFullName || 'SchoolStage Member',
-            fullName: loadedFullName || 'SchoolStage Member',
+            name: loadedFullName || '',
+            fullName: loadedFullName || '',
             username:
               typeof pd.username === 'string' && !pd.username.includes('@')
                 ? pd.username
@@ -1542,11 +1550,7 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
 
                     <StrictPhoneInput
                       id="public-phone-digits"
-                      label={
-                        hasValidSignupEmail
-                          ? 'South African Phone Number (Optional if email provided)'
-                          : 'South African Phone Number'
-                      }
+                      label="South African Phone Number (Optional)"
                       countryCode={pubCountryCode}
                       onCountryCodeChange={(code) => {
                         setPubCountryCode(code);
@@ -1565,28 +1569,28 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
                         }
                       }}
                       error={pubPhoneDigits.trim() ? pubPhoneError : null}
-                      required={!hasValidSignupEmail}
+                      required={false}
                       ariaLabel="South African Phone Number (automatically saved as +27)"
                     />
 
                     <div>
                       <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1">
-                        Email Address {!hasValidSignupPhone && <span className="text-rose-600">*</span>}{' '}
+                        Email Address <span className="text-rose-600">*</span>{' '}
                         <span className="font-normal normal-case text-slate-500">
-                          (For email verification and logging in on another phone)
+                          (Used to sign in and verify your account)
                         </span>
                       </label>
                       <div className="relative">
                         <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                         <input
                           type="email"
-                          required={!hasValidSignupPhone}
+                          required
                           value={pubEmail}
                           onChange={(e) => {
                             setPubEmail(e.target.value);
                             setSignupTouched(true);
                           }}
-                          placeholder="you@email.com (recommended for email verification)"
+                          placeholder="you@email.com"
                           className="w-full min-h-[46px] pl-10 pr-3.5 rounded-2xl border border-slate-300 focus:border-[#0E1F3D] focus:outline-none text-sm font-medium text-[#0E1F3D]"
                         />
                       </div>
@@ -1791,8 +1795,9 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
                           Reset Password via Email
                         </p>
                         <p className="text-xs text-slate-600 leading-relaxed">
-                          Enter your registered phone number or email address and we will email you
-                          a free password reset link.
+                          Enter your registered email address (or linked phone number) and we will
+                          send a real password reset link via Firebase. Check both your Inbox and
+                          Spam/Junk folder.
                         </p>
                       </div>
                     </div>
@@ -1802,7 +1807,7 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
                         htmlFor="forgot-password-identifier"
                         className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1"
                       >
-                        Phone Number or Email Address
+                        Email Address (or Linked Phone Number)
                       </label>
                       <div className="relative">
                         <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -1812,7 +1817,7 @@ export const LoginOrgPage: React.FC<LoginOrgPageProps> = ({
                           required
                           value={forgotIdentifier}
                           onChange={(e) => setForgotIdentifier(e.target.value)}
-                          placeholder="0821234567 or you@email.com"
+                          placeholder="you@email.com"
                           className="w-full min-h-[48px] pl-10 pr-4 rounded-2xl border border-slate-300 bg-white focus:border-[#0E1F3D] focus:outline-none text-sm font-medium text-[#0E1F3D]"
                         />
                       </div>

@@ -1811,7 +1811,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
         id: targetId,
         uid: targetId,
         isCloudUser: true,
-        name: d.fullName || d.displayName || d.name || 'SchoolStage Member',
+        name: d.fullName || d.displayName || d.name || '',
         fullName: d.fullName || d.displayName || d.name,
         displayName: d.displayName || d.fullName || d.name,
         avatarKey: d.photoUrl || d.avatarKey || 'avatar-parent',
@@ -3194,7 +3194,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     if (school && year) return `${school} (${year})`;
     if (school) return school;
     if (year) return `Class of ${year}`;
-    return 'SchoolStage Member';
+    return '';
   };
 
   const matchFormattedContacts = async (
@@ -6156,7 +6156,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                             name:
                               chat.messages.find((m) => m.senderId !== currentUser.id)?.senderName ||
                               savedFriendsById.get(otherId)?.name ||
-                              'SchoolStage Member',
+                              'Member',
                             role: 'Public / Parent / Elder',
                             phone: '',
                             avatarKey:
@@ -7333,7 +7333,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                   {pendingIncomingRequests.map((req) => {
                     const sender = registeredMembers.find((u) => u.id === req.fromUserId);
                     const senderDisplayName =
-                      req.senderName || sender?.name || 'SchoolStage Member';
+                      req.senderName || sender?.name || 'Member';
                     const senderDisplaySchool = req.senderSchool || sender?.schoolName || '';
                     const activeDecision = respondingRequestIds[req.id];
                     return (
@@ -7352,7 +7352,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                               {senderDisplayName}
                             </p>
                             <p className="text-xs text-slate-600 truncate">
-                              {senderDisplaySchool || 'SchoolStage Member'}
+                              {senderDisplaySchool || 'Member'}
                               {req.createdAt ? ` · ${req.createdAt}` : ''}
                             </p>
                           </div>

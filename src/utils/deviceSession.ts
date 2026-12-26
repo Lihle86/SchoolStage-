@@ -578,6 +578,155 @@ export function clearRememberedDevice(): void {
   }
 }
 
+const LEGACY_PLACEHOLDER_NAMES = new Set([
+  'schoolstage member',
+  'schoolstage friend',
+  'guest',
+  'anonymous',
+]);
+
+const USER_SCOPED_STORAGE_KEYS = [
+  'schoolstage_user',
+  DEVICE_STORAGE_KEYS.cachedContacts,
+  'schoolstage_seen_cloud_page_posts_v1',
+  'schoolstage_cleared_missed_calls_v1',
+  'schoolstage_last_offline_at_v1',
+  'schoolstage_fcm_token_v1',
+  'schoolstage_pending_push_token_v1',
+];
+
+const USER_SCOPED_STORAGE_PREFIXES = [
+  'schoolstage_cached_chats_v1_',
+  'schoolstage_cached_groups_v1_',
+  'schoolstage_offline_outbox_v1_',
+  'schoolstage_saved_friends_',
+  'schoolstage_removed_friends_',
+  'schoolstage_pending_profile_',
+  DEVICE_STORAGE_KEYS.recentSearchesPrefix,
+  DEVICE_STORAGE_KEYS.dismissedSuggestionsPrefix,
+];
+
+export function isLegacyPlaceholderName(name: unknown): boolean {
+  if (typeof name !== 'string') return false;
+  const normalized = name.trim().toLowerCase();
+  return LEGACY_PLACEHOLDER_NAMES.has(normalized);
+}
+
+export function isLegacyPlaceholderOrAnonymousProfile(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object') return false;
+  const obj = raw as Record<string, unknown>;
+  if (obj.isAnonymous === true) return true;
+  if (typeof obj.userId === 'string' && obj.userId.trim().toLowerCase().startsWith('anon-')) {
+    return true;
+  }
+  if (typeof obj.id === 'string' && obj.id.trim().toLowerCase().startsWith('anon-')) {
+    return true;
+  }
+  const candidates = [obj.name, obj.fullName, obj.displayName, obj.userName];
+  return candidates.some((val) => isLegacyPlaceholderName(val));
+}
+
+/**
+ * Clears all user-specific session, profile, chat cache, friend cache, and push token
+ * keys from localStorage while leaving device-level UI preferences (language/sound/auto-save) intact.
+ */
+export function clearAllUserLocalStorage(explicitUserId?: string): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    clearRememberedDevice();
+    for (const key of USER_SCOPED_STORAGE_KEYS) {
+      window.localStorage.removeItem(key);
+    }
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i);
+      if (!k) continue;
+      if (USER_SCOPED_STORAGE_PREFIXES.some((prefix) => k.startsWith(prefix))) {
+        keysToRemove.push(k);
+      } else if (explicitUserId && k.includes(explicitUserId) && k.startsWith('schoolstage_')) {
+        keysToRemove.push(k);
+      }
+    }
+    for (const k of keysToRemove) {
+      window.localStorage.removeItem(k);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+/**
+ * Inspects cached localStorage profile/session keys on startup and wipes all user-specific
+ * localStorage data if any legacy "SchoolStage Member" / "SchoolStage Friend" or anonymous
+ * profile is detected.
+ */
+export function detectAndWipeLegacyOrAnonymousCache(): boolean {
+  if (typeof window === 'undefined' || !window.localStorage) return false;
+  let foundLegacy = false;
+  try {
+    const legacyName = window.localStorage.getItem(DEVICE_STORAGE_KEYS.legacyUserName);
+    if (isLegacyPlaceholderName(legacyName)) {
+      foundLegacy = true;
+    }
+
+    const keysToInspect = [
+      DEVICE_STORAGE_KEYS.sessionUser,
+      DEVICE_STORAGE_KEYS.profileSnapshot,
+      'schoolstage_user',
+    ];
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith('schoolstage_pending_profile_')) {
+        keysToInspect.push(k);
+      }
+    }
+
+    for (const key of keysToInspect) {
+      if (foundLegacy) break;
+      const raw = window.localStorage.getItem(key);
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (isLegacyPlaceholderOrAnonymousProfile(parsed)) {
+          foundLegacy = true;
+        }
+      } catch {
+        // Ignore malformed JSON entries
+      }
+    }
+
+    const localAccountsRaw = window.localStorage.getItem(DEVICE_STORAGE_KEYS.localAccounts);
+    if (localAccountsRaw) {
+      try {
+        const parsed = JSON.parse(localAccountsRaw) as unknown;
+        if (Array.isArray(parsed)) {
+          const cleaned = parsed.filter((item) => !isLegacyPlaceholderOrAnonymousProfile(item));
+          if (cleaned.length !== parsed.length) {
+            foundLegacy = true;
+            if (cleaned.length > 0) {
+              window.localStorage.setItem(
+                DEVICE_STORAGE_KEYS.localAccounts,
+                JSON.stringify(cleaned)
+              );
+            } else {
+              window.localStorage.removeItem(DEVICE_STORAGE_KEYS.localAccounts);
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed local accounts JSON
+      }
+    }
+
+    if (foundLegacy) {
+      clearAllUserLocalStorage();
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return foundLegacy;
+}
+
 export interface LocalMemberAccountRecord {
   id: string;
   firstName: string;

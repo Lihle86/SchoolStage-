@@ -93,3 +93,44 @@ export async function clearSwAuthSession(): Promise<void> {
     }
   });
 }
+
+export async function clearSwAuthSessionIfLegacyOrAnonymous(): Promise<boolean> {
+  const db = await openSwAuthDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      const getReq = store.get(SESSION_KEY);
+      let cleared = false;
+      getReq.onsuccess = () => {
+        const rec = getReq.result as Partial<SwAuthSessionRecord> | undefined;
+        if (!rec) return;
+        const nameLower = String(rec.name || '').trim().toLowerCase();
+        const uidLower = String(rec.uid || '').trim().toLowerCase();
+        if (
+          !uidLower ||
+          uidLower.startsWith('anon-') ||
+          nameLower === 'schoolstage member' ||
+          nameLower === 'schoolstage friend' ||
+          nameLower === 'anonymous' ||
+          nameLower === 'guest'
+        ) {
+          store.delete(SESSION_KEY);
+          cleared = true;
+        }
+      };
+      tx.oncomplete = () => {
+        db.close();
+        resolve(cleared);
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve(false);
+      };
+    } catch {
+      db.close();
+      resolve(false);
+    }
+  });
+}
