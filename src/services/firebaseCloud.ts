@@ -42,6 +42,7 @@ import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import {
   auth,
   db,
+  ensureAnonymousFirebaseAuth,
   firebaseWebPushVapidKey,
   googleProvider,
   handleFirestoreError,
@@ -57,6 +58,7 @@ import {
 import {
   clearAllUserLocalStorage,
   detectAndWipeLegacyOrAnonymousCache,
+  isLegacyPlaceholderName,
 } from '../utils/deviceSession';
 import {
   clearSwAuthSession,
@@ -605,16 +607,6 @@ export function subscribeCloudAuth(cb: (state: CloudAuthState) => void): Unsubsc
     return () => {};
   }
   return onAuthStateChanged(auth, (firebaseUser) => {
-    if (firebaseUser?.isAnonymous) {
-      clearAllUserLocalStorage();
-      void clearSwAuthSession();
-      void signOut(auth)
-        .catch(() => {})
-        .finally(() => {
-          cb({ authReady: true, firebaseUser: null });
-        });
-      return;
-    }
     cb({ authReady: true, firebaseUser });
   });
 }
@@ -1758,29 +1750,28 @@ export async function updateCloudMemberNameFields(input: {
       await setDoc(userRef, stripUndefinedFields(namePatch), { merge: true });
     }
     const pubRef = doc(db, 'public_profiles', uid);
-    const pubSnap = await getDoc(pubRef).catch(() => null);
-    if (pubSnap?.exists()) {
-      await updateDoc(
-        pubRef,
-        stripUndefinedFields({
-          name: fullName,
-          fullName,
-          firstName: trimmedFirst,
-          surname: trimmedSurname,
-          nameLower: fullName.toLowerCase(),
-          searchName: fullName.toLowerCase(),
-          searchFirstName: trimmedFirst.toLowerCase(),
-          searchSurname: trimmedSurname.toLowerCase(),
-          ...(trimmedSchool
-            ? {
-                schoolName: trimmedSchool,
-                schoolLower: normalizeSchoolToken(trimmedSchool).slice(0, 120),
-              }
-            : {}),
-          updatedAt: serverTimestamp(),
-        })
-      ).catch(() => {});
-    }
+    await setDoc(
+      pubRef,
+      stripUndefinedFields({
+        uid,
+        name: fullName,
+        fullName,
+        firstName: trimmedFirst,
+        surname: trimmedSurname,
+        nameLower: fullName.toLowerCase(),
+        searchName: fullName.toLowerCase(),
+        searchFirstName: trimmedFirst.toLowerCase(),
+        searchSurname: trimmedSurname.toLowerCase(),
+        ...(trimmedSchool
+          ? {
+              schoolName: trimmedSchool,
+              schoolLower: normalizeSchoolToken(trimmedSchool).slice(0, 120),
+            }
+          : {}),
+        updatedAt: serverTimestamp(),
+      }),
+      { merge: true }
+    ).catch(() => {});
     clearPendingCloudProfile(uid);
     return { ok: true, fullName };
   } catch {
@@ -2349,7 +2340,7 @@ export async function syncMemberProfileToCloud(
 
   const batch = writeBatch(db);
 
-  if (canWritePublicProfile && !existingPublic) {
+  if (canWritePublicProfile) {
     batch.set(
       publicRef,
       stripUndefinedFields({
@@ -2389,36 +2380,10 @@ export async function syncMemberProfileToCloud(
         lastSeen,
         hideOnlineStatus: Boolean(profile.hideOnlineStatus),
         visibility: 'directory',
-        createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
-      })
-    );
-  } else if (canWritePublicProfile) {
-    batch.update(
-      publicRef,
-      stripUndefinedFields({
-        name: effectiveName,
-        fullName: effectiveNameMeta.fullName,
-        firstName: effectiveNameMeta.firstName,
-        surname: effectiveNameMeta.surname,
-        nameLower: effectiveNameLower,
-        searchName: effectiveNameMeta.searchName,
-        searchFirstName: effectiveNameMeta.searchFirstName,
-        searchSurname: effectiveNameMeta.searchSurname,
-        username: effectiveUsername,
-        schoolName: effectiveSchoolName,
-        schoolLower: effectiveSchoolLower,
-        institutionLowers: effectiveInstitutionLowers,
-        educationLevel: effectiveEducationLevel,
-        graduationYear: effectiveGraduationYear,
-        educationHistory: effectiveEducationHistory,
-        schoolsAttended: effectiveSchoolsAttended,
-        avatarKey: effectiveAvatarKey,
-        ...(sanitizedPhotoUrl ? { photoUrl: sanitizedPhotoUrl } : {}),
-        ...(sanitizedCoverPhotoUrl ? { coverPhotoUrl: sanitizedCoverPhotoUrl } : {}),
-        ...(sanitizedBio !== undefined ? { bio: sanitizedBio } : {}),
-        updatedAt: serverTimestamp(),
-      })
+        ...(!existingPublic ? { createdAt: serverTimestamp() } : {}),
+      }),
+      { merge: true }
     );
   }
 
@@ -2878,12 +2843,15 @@ function isFirestorePermissionError(err: unknown): boolean {
  * without strict `.where()` filters so newly registered accounts on any phone always appear.
  */
 export async function fetchAllCloudUsersDirect(): Promise<DirectCloudUsersResult> {
-  if (!isFirebaseConfigured || !auth.currentUser) {
+  if (!isFirebaseConfigured) {
     return { users: [], permissionError: false, errorMessage: null };
   }
-  const myUid = auth.currentUser.uid;
-  const myEmail = (auth.currentUser.email || '').trim().toLowerCase();
-  const myPhoneNorm = auth.currentUser.phoneNumber
+  if (!auth.currentUser) {
+    await ensureAnonymousFirebaseAuth().catch(() => {});
+  }
+  const myUid = auth.currentUser?.uid || '';
+  const myEmail = (auth.currentUser?.email || '').trim().toLowerCase();
+  const myPhoneNorm = auth.currentUser?.phoneNumber
     ? normalizePhonePlus27(auth.currentUser.phoneNumber)
     : '';
   const isSelfMapped = (mapped: CloudPublicProfile): boolean => {
@@ -3044,6 +3012,107 @@ export interface CloudOwnAccountProfile {
   accountKind?: 'public' | 'org';
 }
 
+/**
+ * Automatically backfills and synchronizes any account into public_profiles using setDoc(..., { merge: true }).
+ * Can safely be called on app startup, session restore, or profile update.
+ */
+export async function syncPublicProfile(
+  uid: string,
+  profileData?: Partial<CloudPublicProfile | CloudOwnAccountProfile> | Record<string, unknown> | null
+): Promise<void> {
+  const cleanUid = sanitizeSafeId(uid);
+  if (!isFirebaseConfigured || !cleanUid) return;
+
+  await ensureAnonymousFirebaseAuth().catch(() => {});
+  const currentFbUser = auth.currentUser;
+  if (!currentFbUser || currentFbUser.uid !== cleanUid) {
+    return;
+  }
+
+  try {
+    const raw = (profileData || {}) as Record<string, unknown>;
+    const rawName = String(
+      raw.fullName || raw.name || raw.displayName || currentFbUser.displayName || (currentFbUser.email ? currentFbUser.email.split('@')[0] : '') || ''
+    ).trim();
+    const resolvedName = resolveNameParts(
+      rawName || 'Member',
+      typeof raw.firstName === 'string' ? raw.firstName : undefined,
+      typeof (raw.surname ?? raw.lastName) === 'string' ? String(raw.surname ?? raw.lastName) : undefined,
+      typeof raw.displayName === 'string' ? raw.displayName : undefined
+    );
+
+    const schoolName = String(raw.schoolName || raw.school || '').trim();
+    const eduHistory = sanitizeEducationHistory(raw.educationHistory as EducationEntry[]);
+    const eduLevel = normalizeEduLevel(typeof raw.educationLevel === 'string' ? raw.educationLevel : undefined) || '';
+    const gradYear = raw.graduationYear ? String(raw.graduationYear) : '';
+    const schoolsAttended = sanitizeSchoolsAttended(
+      eduHistory,
+      raw.schoolsAttended as SchoolAttendedEntry[],
+      schoolName,
+      eduLevel,
+      gradYear
+    );
+    const institutionLowers = Array.isArray(raw.institutionLowers) && raw.institutionLowers.length > 0
+      ? (raw.institutionLowers as string[]).map((s) => normalizeSchoolToken(s))
+      : Array.from(
+          new Set([
+            ...buildInstitutionLowers(schoolName, eduHistory),
+            ...schoolsAttended.map((s) => s.schoolNameLower),
+          ])
+        ).slice(0, 10);
+
+    const pubPayload: Record<string, unknown> = {
+      uid: cleanUid,
+      schoolStageId: String(raw.schoolStageId || cleanUid),
+      name: resolvedName.fullName,
+      fullName: resolvedName.fullName,
+      firstName: resolvedName.firstName,
+      surname: resolvedName.surname,
+      nameLower: resolvedName.searchName,
+      searchName: resolvedName.searchName,
+      searchFirstName: resolvedName.searchFirstName,
+      searchSurname: resolvedName.searchSurname,
+      username: clampStr(
+        String(raw.username || resolvedName.fullName.toLowerCase().replace(/[^a-z0-9_]/g, '') || cleanUid.slice(0, 12)),
+        60
+      ) || cleanUid.slice(0, 12),
+      schoolName,
+      schoolLower: normalizeSchoolToken(schoolName),
+      institutionLowers,
+      educationLevel: eduLevel,
+      graduationYear: gradYear,
+      educationHistory: eduHistory,
+      schoolsAttended,
+      avatarKey: sanitizeAvatarKey(String(raw.avatarKey || 'avatar-parent')),
+      role: toCloudRole(typeof raw.role === 'string' ? raw.role : undefined),
+      accountKind: raw.accountKind === 'org' ? 'org' : 'public',
+      isOnline: Boolean(raw.isOnline !== false),
+      lastSeen: String(raw.lastSeen || 'Online'),
+      hideOnlineStatus: Boolean(raw.hideOnlineStatus),
+      visibility: 'directory',
+      updatedAt: serverTimestamp(),
+    };
+
+    if (raw.photoUrl && typeof raw.photoUrl === 'string') {
+      pubPayload.photoUrl = raw.photoUrl;
+    }
+    if (raw.coverPhotoUrl && typeof raw.coverPhotoUrl === 'string') {
+      pubPayload.coverPhotoUrl = raw.coverPhotoUrl;
+    }
+    if (raw.bio && typeof raw.bio === 'string') {
+      pubPayload.bio = raw.bio;
+    }
+
+    await setDoc(doc(db, 'public_profiles', cleanUid), stripUndefinedFields(pubPayload), {
+      merge: true,
+    });
+  } catch (err) {
+    console.warn('syncPublicProfile background note:', err);
+  }
+}
+
+export const syncAccountToPublicProfile = syncPublicProfile;
+
 export async function fetchCloudOwnAccountProfile(
   firebaseUser?: User | null
 ): Promise<CloudOwnAccountProfile | null> {
@@ -3096,6 +3165,28 @@ export async function fetchCloudOwnAccountProfile(
       resolvedGradYear
     );
 
+    // Always sync every account to public_profiles automatically so existing accounts are backfilled
+    void syncAccountToPublicProfile(uid, {
+      uid,
+      schoolStageId: String(priv?.schoolStageId || pub?.schoolStageId || uid),
+      name: resolvedName.fullName,
+      fullName: resolvedName.fullName,
+      firstName: resolvedName.firstName,
+      surname: resolvedName.surname,
+      username: pub?.username ? String(pub.username) : undefined,
+      schoolName: resolvedSchoolName,
+      educationLevel: resolvedLevel,
+      graduationYear: resolvedGradYear,
+      educationHistory: resolvedHistory,
+      schoolsAttended: resolvedSchoolsAttended,
+      avatarKey: pub?.avatarKey ? String(pub.avatarKey) : priv?.avatarKey ? String(priv.avatarKey) : 'avatar-parent',
+      role: pub?.role ? String(pub.role) : priv?.role ? String(priv.role) : undefined,
+      accountKind: pub?.accountKind === 'org' || priv?.accountKind === 'org' ? 'org' : 'public',
+      hideOnlineStatus: Boolean(pub?.hideOnlineStatus ?? priv?.hideOnlineStatus),
+      isOnline: true,
+      lastSeen: 'Online',
+    });
+
     // Silent background migration for existing users missing searchName/searchFirstName/searchSurname/normalizedPhone/schoolsAttended/institutionLowers
     const needsPublicMigration =
       Boolean(pub) &&
@@ -3121,25 +3212,29 @@ export async function fetchCloudOwnAccountProfile(
     if (needsPublicMigration || needsPrivateMigration) {
       const migrateBatch = writeBatch(db);
       if (needsPublicMigration && publicSnap?.exists()) {
-        migrateBatch.update(doc(db, 'public_profiles', uid), {
-          name: resolvedName.fullName,
-          fullName: resolvedName.fullName,
-          firstName: resolvedName.firstName,
-          surname: resolvedName.surname,
-          nameLower: resolvedName.searchName,
-          searchName: resolvedName.searchName,
-          searchFirstName: resolvedName.searchFirstName,
-          searchSurname: resolvedName.searchSurname,
-          institutionLowers: Array.from(
-            new Set([
-              ...buildInstitutionLowers(resolvedSchoolName || '', resolvedHistory),
-              ...resolvedSchoolsAttended.map((s) => s.schoolNameLower),
-            ])
-          ).slice(0, 10),
-          educationHistory: resolvedHistory,
-          schoolsAttended: resolvedSchoolsAttended,
-          updatedAt: serverTimestamp(),
-        });
+        migrateBatch.set(
+          doc(db, 'public_profiles', uid),
+          stripUndefinedFields({
+            name: resolvedName.fullName,
+            fullName: resolvedName.fullName,
+            firstName: resolvedName.firstName,
+            surname: resolvedName.surname,
+            nameLower: resolvedName.searchName,
+            searchName: resolvedName.searchName,
+            searchFirstName: resolvedName.searchFirstName,
+            searchSurname: resolvedName.searchSurname,
+            institutionLowers: Array.from(
+              new Set([
+                ...buildInstitutionLowers(resolvedSchoolName || '', resolvedHistory),
+                ...resolvedSchoolsAttended.map((s) => s.schoolNameLower),
+              ])
+            ).slice(0, 10),
+            educationHistory: resolvedHistory,
+            schoolsAttended: resolvedSchoolsAttended,
+            updatedAt: serverTimestamp(),
+          }),
+          { merge: true }
+        );
       }
       if (needsPrivateMigration && privateSnap?.exists()) {
         const privPatch: Record<string, unknown> = {
@@ -3157,7 +3252,7 @@ export async function fetchCloudOwnAccountProfile(
         if (normalizedPhone && isValidStrictE164(normalizedPhone)) {
           privPatch.normalizedPhone = normalizedPhone;
         }
-        migrateBatch.update(doc(db, 'users', uid), privPatch);
+        migrateBatch.set(doc(db, 'users', uid), privPatch, { merge: true });
       }
       void migrateBatch.commit().catch(() => {});
     }
@@ -3355,13 +3450,19 @@ export async function searchCloudMembers(
   mode: 'name' | 'phone',
   rawQuery: string
 ): Promise<CloudPublicProfile[]> {
-  const user = auth.currentUser;
-  if (!isFirebaseConfigured || !user) return [];
+  if (!isFirebaseConfigured) return [];
   const trimmed = rawQuery.trim();
   if (!trimmed) return [];
 
+  // 1. Silent background session auth whenever auth.currentUser is null
+  await ensureAnonymousFirebaseAuth().catch(() => {});
+  const user = auth.currentUser;
+  const myUid = (user?.uid || '').trim();
+  const myEmailLower = (user?.email || '').trim().toLowerCase();
+  const myPhoneNorm = user?.phoneNumber ? normalizePhonePlus27(user.phoneNumber) : '';
+
   if (mode === 'phone') {
-    if (!user.emailVerified) return [];
+    if (!user || !user.emailVerified) return [];
     const e164 = normalizePhonePlus27(trimmed);
     if (!e164 || !isValidStrictE164(e164)) return [];
     const phoneHash = await hashPhoneE164(e164);
@@ -3371,7 +3472,7 @@ export async function searchCloudMembers(
       if (!lookupSnap.exists()) return [];
       const data = lookupSnap.data();
       const targetUid = String(data.uid || '');
-      if (!targetUid || targetUid === user.uid) return [];
+      if (!targetUid || targetUid === myUid) return [];
       const profileSnap = await getDoc(doc(db, 'public_profiles', targetUid));
       if (profileSnap.exists()) {
         const mapped = mapDocToCloudPublicProfile(profileSnap.id, profileSnap.data());
@@ -3406,53 +3507,118 @@ export async function searchCloudMembers(
     } catch (error) {
       handleFirestoreError(error, OperationType.GET, lookupPath);
     }
+    return [];
   }
 
+  // 2. Search both public_profiles and users collections
   const qLower = trimmed.toLowerCase();
   const tokens = qLower.split(/\s+/).filter(Boolean);
-  const myEmailLower = (user.email || '').trim().toLowerCase();
-  const myPhoneNorm = user.phoneNumber ? normalizePhonePlus27(user.phoneNumber) : '';
-  const directResult = await fetchAllCloudUsersDirect();
-  const directory = directResult.users;
-  const scored = directory
-    .filter((entry) => {
-      if (entry.uid === user.uid || entry.firebaseUid === user.uid || entry.id === user.uid) {
-        return false;
+  const rawMap = new Map<string, Record<string, unknown>>();
+
+  // Query public_profiles
+  try {
+    const pubSnap = await getDocs(collection(db, 'public_profiles'));
+    pubSnap.docs.forEach((d) => {
+      rawMap.set(d.id, { id: d.id, ...d.data() });
+    });
+  } catch (err) {
+    console.warn('public_profiles search query note:', err);
+  }
+
+  // Query users
+  try {
+    const usersSnap = await getDocs(collection(db, 'users'));
+    usersSnap.docs.forEach((d) => {
+      const existing = rawMap.get(d.id);
+      if (existing) {
+        rawMap.set(d.id, { ...d.data(), ...existing });
+      } else {
+        rawMap.set(d.id, { id: d.id, ...d.data() });
       }
-      const entryEmail = (entry.email || '').trim().toLowerCase();
-      if (myEmailLower && entryEmail && entryEmail === myEmailLower) {
-        return false;
-      }
-      if (myPhoneNorm && entry.phone && normalizePhonePlus27(entry.phone) === myPhoneNorm) {
-        return false;
-      }
-      const personName = `${entry.firstName || ''} ${entry.surname || ''} ${entry.lastName || ''} ${entry.fullName || ''} ${entry.fullNameLowercase || ''} ${entry.displayName || ''} ${entry.name || ''}`
-        .trim()
-        .toLowerCase();
-      return tokens.length > 0 && tokens.every((tok) => personName.includes(tok));
-    })
-    .map((entry) => {
-      const personName = `${entry.firstName || ''} ${entry.surname || ''} ${entry.lastName || ''} ${entry.fullName || ''} ${entry.fullNameLowercase || ''} ${entry.displayName || ''} ${entry.name || ''}`
-        .trim()
-        .toLowerCase();
-      const parts = personName.split(/\s+/).filter(Boolean);
-      const first = (entry.searchFirstName || parts[0] || '').toLowerCase();
-      const surname = (
-        entry.searchSurname ||
-        (parts.length > 1 ? parts[parts.length - 1] : '')
-      ).toLowerCase();
-      let score = 1;
-      if (personName === qLower || (entry.fullName || entry.name).toLowerCase() === qLower) score = 100;
-      else if ((entry.fullName || entry.name).toLowerCase().startsWith(qLower)) score = 80;
-      else if (first.startsWith(qLower) || surname.startsWith(qLower)) score = 65;
-      else if (tokens.length > 0 && tokens.every((tok) => personName.includes(tok))) score = 50;
-      return { entry, score };
-    })
-    .sort((a, b) => b.score - a.score || a.entry.name.localeCompare(b.entry.name));
+    });
+  } catch (err) {
+    console.warn('users search query note:', err);
+  }
+
+  const scored: Array<{ profile: CloudPublicProfile; score: number }> = [];
+
+  for (const [docId, rawData] of rawMap.entries()) {
+    const targetUid = String(rawData.uid || rawData.id || docId).trim();
+    if (!targetUid) continue;
+
+    // Exclude current signed-in user
+    if (myUid && (targetUid === myUid || docId === myUid)) {
+      continue;
+    }
+    const entryEmail = typeof rawData.email === 'string' ? rawData.email.trim().toLowerCase() : '';
+    if (myEmailLower && entryEmail && entryEmail === myEmailLower) {
+      continue;
+    }
+    const entryPhone = typeof (rawData.phoneNumber ?? rawData.normalizedPhone ?? rawData.phone) === 'string'
+      ? String(rawData.phoneNumber ?? rawData.normalizedPhone ?? rawData.phone).trim()
+      : '';
+    if (myPhoneNorm && entryPhone && normalizePhonePlus27(entryPhone) === myPhoneNorm) {
+      continue;
+    }
+
+    const mapped = mapDocToCloudPublicProfile(docId, rawData);
+
+    // CRITICAL: Strip private email and phone fields
+    const sanitized: CloudPublicProfile = {
+      ...mapped,
+      email: undefined,
+      phone: undefined,
+    };
+
+    if (isLegacyPlaceholderName(sanitized.name) || isLegacyPlaceholderName(sanitized.fullName)) {
+      continue;
+    }
+
+    const firstName = (sanitized.firstName || '').toLowerCase();
+    const surname = (sanitized.surname || sanitized.lastName || '').toLowerCase();
+    const lastName = (sanitized.lastName || sanitized.surname || '').toLowerCase();
+    const fullName = (sanitized.fullName || sanitized.name || '').toLowerCase();
+    const name = (sanitized.name || '').toLowerCase();
+    const username = (sanitized.username || '').toLowerCase();
+    const school = (sanitized.schoolName || '').toLowerCase();
+    const schoolLower = (sanitized.schoolLower || normalizeSchoolToken(sanitized.schoolName || '')).toLowerCase();
+
+    const candidateText = `${name} ${fullName} ${firstName} ${surname} ${lastName} ${username} ${school} ${schoolLower}`.trim();
+
+    // Partial case-insensitive substring match across name, fullName, firstName, lastName, username, and school
+    const isMatch = tokens.length === 0 || tokens.every((tok) => {
+      return (
+        name.includes(tok) ||
+        fullName.includes(tok) ||
+        firstName.includes(tok) ||
+        surname.includes(tok) ||
+        lastName.includes(tok) ||
+        username.includes(tok) ||
+        school.includes(tok) ||
+        schoolLower.includes(tok) ||
+        candidateText.includes(tok)
+      );
+    });
+
+    if (!isMatch) continue;
+
+    let score = 1;
+    if (fullName === qLower || name === qLower) score = 100;
+    else if (fullName.startsWith(qLower) || name.startsWith(qLower)) score = 80;
+    else if (firstName.startsWith(qLower) || surname.startsWith(qLower) || lastName.startsWith(qLower)) score = 70;
+    else if (username === qLower || username.startsWith(qLower)) score = 65;
+    else if (school.includes(qLower) || schoolLower.includes(qLower)) score = 60;
+    else if (tokens.length > 0 && tokens.every((tok) => candidateText.includes(tok))) score = 50;
+
+    scored.push({ profile: sanitized, score });
+  }
+
+  scored.sort((a, b) => b.score - a.score || a.profile.name.localeCompare(b.profile.name));
 
   return deduplicateSearchUsers(
-    scored.map((item) => item.entry),
-    user.uid
+    scored.map((item) => item.profile),
+    myUid,
+    { email: myEmailLower, phone: myPhoneNorm }
   );
 }
 

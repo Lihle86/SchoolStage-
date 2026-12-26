@@ -1459,64 +1459,15 @@ service cloud.firestore {
     // Public Directory Profiles (No Phone / Email PII)
     // -------------------------------------------------------------------------
     match /public_profiles/{profileId} {
-      allow read: if isSignedIn();
+      allow read: if true;
 
-      allow create: if request.auth != null
+      allow create, update: if request.auth != null
         && isValidId(profileId)
         && profileId == request.auth.uid
-        && isValidPublicProfile(incoming())
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && (!('name' in incoming()) || (incoming().name is string && incoming().name.size() >= 1 && incoming().name.size() <= 80))
+        && (!('fullName' in incoming()) || (incoming().fullName is string && incoming().fullName.size() <= 80));
 
-      allow update: if request.auth != null
-        && isValidId(profileId)
-        && profileId == request.auth.uid
-        && isValidPublicProfile(incoming())
-        && incoming().uid == existing().uid
-        && incoming().schoolStageId == existing().schoolStageId
-        && incoming().accountKind == existing().accountKind
-        && incoming().role == existing().role
-        && incoming().visibility == existing().visibility
-        && (!('organizationCode' in existing()) || incoming().organizationCode == existing().organizationCode)
-        && (!('organizationType' in existing()) || incoming().organizationType == existing().organizationType)
-        && (!('organizationName' in existing()) || incoming().organizationName == existing().organizationName)
-        && (!('verifiedDomain' in existing()) || incoming().verifiedDomain == existing().verifiedDomain)
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && (
-          // Action: Update Presence
-          incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'lastSeen', 'hideOnlineStatus', 'updatedAt']) ||
-          // Action: Update Profile Info
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'name',
-            'fullName',
-            'firstName',
-            'surname',
-            'nameLower',
-            'searchName',
-            'searchFirstName',
-            'searchSurname',
-            'username',
-            'schoolName',
-            'schoolLower',
-            'institutionLowers',
-            'educationLevel',
-            'graduationYear',
-            'educationHistory',
-            'schoolsAttended',
-            'avatarKey',
-            'photoUrl',
-            'coverPhotoUrl',
-            'bio',
-            'organizationCode',
-            'organizationType',
-            'organizationName',
-            'verifiedDomain',
-            'updatedAt'
-          ])
-        );
-
-      allow delete: if isOwner(profileId) && isValidId(profileId);
+      allow delete: if request.auth != null && request.auth.uid == profileId && isValidId(profileId);
     }
 
     // -------------------------------------------------------------------------

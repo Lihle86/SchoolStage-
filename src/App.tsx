@@ -100,7 +100,8 @@ import { StatusTab } from './components/StatusTab';
 import { getTranslations } from './i18n/translations';
 import { getLanguageByCode } from './i18n/worldLanguages';
 import { onIdTokenChanged, type User as FirebaseUser } from 'firebase/auth';
-import { auth } from './firebase';
+import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { auth, db, ensureAnonymousFirebaseAuth, isFirebaseConfigured } from './firebase';
 import {
   clearSwAuthSession,
   clearSwAuthSessionIfLegacyOrAnonymous,
@@ -233,6 +234,7 @@ import {
   sendCloudPrivateMessage,
   signInGoogleCloudSync,
   signOutGoogleCloudSync,
+  syncAccountToPublicProfile,
   subscribeCloudAcceptedFriends,
   subscribeCloudAuth,
   subscribeCloudBlockedUsers,
@@ -3044,7 +3046,13 @@ useEffect(() => {
       setCloudAuthState(next);
       firebaseUidRef.current =
         next.firebaseUser && !next.firebaseUser.isAnonymous ? next.firebaseUser.uid : null;
+      if (isFirebaseConfigured && !next.firebaseUser) {
+        void ensureAnonymousFirebaseAuth();
+      }
     });
+    if (isFirebaseConfigured && !auth.currentUser) {
+      void ensureAnonymousFirebaseAuth();
+    }
     return unsub;
   }, []);
 
@@ -3087,6 +3095,35 @@ useEffect(() => {
         setRestoringSession(false);
         return;
       }
+
+      // Sync every account to public_profiles automatically so existing accounts are backfilled
+      void setDoc(
+        doc(db, 'public_profiles', fbUser.uid),
+        {
+          uid: fbUser.uid,
+          schoolStageId: cloudProfile.schoolStageId || fbUser.uid,
+          name: cloudProfile.name,
+          fullName: cloudProfile.fullName || cloudProfile.name,
+          firstName: cloudProfile.firstName || '',
+          surname: cloudProfile.surname || '',
+          nameLower: (cloudProfile.searchName || cloudProfile.name).toLowerCase(),
+          searchName: (cloudProfile.searchName || cloudProfile.name).toLowerCase(),
+          searchFirstName: (cloudProfile.searchFirstName || cloudProfile.firstName || '').toLowerCase(),
+          searchSurname: (cloudProfile.searchSurname || cloudProfile.surname || '').toLowerCase(),
+          username: cloudProfile.username || fbUser.uid.slice(0, 12),
+          schoolName: cloudProfile.schoolName || '',
+          schoolLower: (cloudProfile.schoolName || '').trim().toLowerCase().replace(/['’.,]/g, '').replace(/\s+/g, ' '),
+          avatarKey: cloudProfile.photoUrl || cloudProfile.avatarKey || 'avatar-parent',
+          role: cloudProfile.role || 'Public / Parent / Elder',
+          accountKind: cloudProfile.accountKind || 'public',
+          isOnline: true,
+          lastSeen: 'Online',
+          hideOnlineStatus: false,
+          visibility: 'directory',
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      ).catch(() => {});
 
       if (
         isLegacyPlaceholderName(cloudProfile.name) ||

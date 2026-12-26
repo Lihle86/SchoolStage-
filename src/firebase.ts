@@ -5,6 +5,7 @@ import {
   getAuth,
   GoogleAuthProvider,
   setPersistence,
+  signInAnonymously,
   type User,
 } from 'firebase/auth';
 import {
@@ -137,9 +138,12 @@ export const storage: FirebaseStorage = getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
+let anonAuthPromise: Promise<{ user: User | null; error?: string }> | null = null;
+
 /**
- * Anonymous sign-in is disabled: users must sign in or sign up with real credentials.
- * Returns the currently signed-in non-anonymous Firebase user, or null.
+ * Restores a silent background session via signInAnonymously(auth) whenever auth.currentUser is null.
+ * This guarantees a valid request.auth.uid for background Firestore operations (member search, public profiles),
+ * while keeping the main app authentication UI strictly email-and-password only.
  */
 export async function ensureAnonymousFirebaseAuth(): Promise<{
   user: User | null;
@@ -148,10 +152,30 @@ export async function ensureAnonymousFirebaseAuth(): Promise<{
   if (!isFirebaseConfigured) {
     return { user: null, error: 'Firebase is not configured in this build.' };
   }
-  if (auth.currentUser && !auth.currentUser.isAnonymous) {
+  if (auth.currentUser) {
     return { user: auth.currentUser };
   }
-  return { user: null, error: 'Please sign in or create an account to continue.' };
+  if (anonAuthPromise) {
+    return anonAuthPromise;
+  }
+  anonAuthPromise = (async () => {
+    try {
+      const cred = await signInAnonymously(auth);
+      return { user: cred.user };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn('Silent anonymous auth fallback note:', msg);
+      return { user: auth.currentUser, error: msg };
+    } finally {
+      anonAuthPromise = null;
+    }
+  })();
+  return anonAuthPromise;
+}
+
+// Automatically initiate silent background auth on app load whenever currentUser is null
+if (typeof window !== 'undefined') {
+  void ensureAnonymousFirebaseAuth();
 }
 
 let messagingPromise: Promise<Messaging | null> | null = null;

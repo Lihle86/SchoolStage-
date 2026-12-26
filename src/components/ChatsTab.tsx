@@ -1760,7 +1760,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   const matchesUniversalNameFilter = (user: DiscoveryUser, queryText: string): boolean => {
     const words = queryText.trim().toLowerCase().split(/\s+/).filter(Boolean);
     if (words.length === 0) return true;
-    const personName = `${user.firstName || ''} ${user.surname || ''} ${user.lastName || ''} ${user.fullName || ''} ${user.fullNameLowercase || ''} ${user.displayName || ''} ${user.name || ''}`
+    const personName = `${user.firstName || ''} ${user.surname || ''} ${user.lastName || ''} ${user.fullName || ''} ${user.fullNameLowercase || ''} ${user.displayName || ''} ${user.name || ''} ${user.username || ''} ${user.schoolName || ''}`
       .trim()
       .toLowerCase();
     return words.every((word) => personName.includes(word));
@@ -2828,7 +2828,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                 })
                 .catch(() => [] as DiscoveryUser[])
             : Promise.resolve([] as DiscoveryUser[]),
-          rawQuery && auth.currentUser
+          rawQuery
             ? searchCloudMembers('name', rawQuery).catch(() => [] as DiscoveryUser[])
             : Promise.resolve([] as DiscoveryUser[]),
         ]);
