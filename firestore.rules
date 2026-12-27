@@ -313,6 +313,7 @@ service cloud.firestore {
           'bio',
           'fcmToken',
           'fcmTokens',
+          'searchKeywords',
           'createdAt',
           'updatedAt'
         ])
@@ -377,6 +378,7 @@ service cloud.firestore {
         && (!('bio' in data) || (data.bio is string && data.bio.size() <= 1500))
         && (!('fcmToken' in data) || (data.fcmToken is string && data.fcmToken.size() >= 20 && data.fcmToken.size() <= 512))
         && (!('fcmTokens' in data) || isValidFcmTokensList(data.fcmTokens))
+        && (!('searchKeywords' in data) || (data.searchKeywords is list && data.searchKeywords.size() <= 400))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -1474,7 +1476,7 @@ service cloud.firestore {
     // Registered User Records (Direct Authenticated Search + Owner-Only Writes)
     // -------------------------------------------------------------------------
     match /users/{userId} {
-      allow read: if request.auth != null;
+      allow get, list: if request.auth != null;
 
       allow create: if request.auth != null
         && request.auth.uid == userId
@@ -1520,7 +1522,7 @@ service cloud.firestore {
           )
         )
         && (
-          // Action: Update Name / Phone / Email / School / Education History
+          // Action: Update Name / Phone / Email / School / Education History / Search Keywords
           incoming().diff(existing()).affectedKeys().hasOnly([
             'name',
             'fullName',
@@ -1554,6 +1556,7 @@ service cloud.firestore {
             'photoUrl',
             'coverPhotoUrl',
             'bio',
+            'searchKeywords',
             'updatedAt'
           ])
           ||
@@ -1569,6 +1572,12 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly(['fcmToken', 'fcmTokens', 'updatedAt'])
         )
       )
+        || (
+          // Action: Admin searchKeywords migration
+          request.auth != null
+          && request.auth.token.email in ['dudalihle9@gmail.com', 'admin@schoolstage.co.za']
+          && incoming().diff(existing()).affectedKeys().hasOnly(['searchKeywords', 'updatedAt'])
+        )
         || (
           // Action: Receiver accepting a friend_requests doc appends ONLY their own UID to sender's friends array
           // and optionally removes ONLY their own UID from sender's removedFriendIds list

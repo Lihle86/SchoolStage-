@@ -41,6 +41,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Smartphone,
+  Sparkles,
   Trash2,
   UserCheck,
   UserMinus,
@@ -101,6 +102,7 @@ import {
   fetchAllCloudUsersDirect,
   fetchCloudSameSchoolProfiles,
   matchCloudContactsByPhone,
+  migrateAllUsersSearchKeywords,
   deduplicateSearchUsers,
   removeStaleChatRowFromFirestore,
   repairCloudChatLink,
@@ -111,6 +113,7 @@ import {
   uploadMediaToFirebaseStorage,
   uploadVoiceNoteToFirebaseStorage,
 } from '../services/firebaseCloud';
+import { normalizeSearchToken } from '../utils/searchKeywords';
 import { saveMediaToPhone } from '../utils/mediaSave';
 import { readCachedPrivateChats, saveCachedPrivateChats } from '../utils/offlineMessageStore';
 import {

@@ -64,6 +64,10 @@ import {
   clearSwAuthSession,
   clearSwAuthSessionIfLegacyOrAnonymous,
 } from '../utils/swAuthBridge';
+import {
+  buildSearchKeywords,
+  normalizeSearchToken,
+} from '../utils/searchKeywords';
 
 export async function autoConnectUserCloudSync(localProfile?: {
   id?: string;
@@ -1714,6 +1718,11 @@ export async function updateCloudMemberNameFields(input: {
   const userRef = doc(db, 'users', uid);
   try {
     const existingSnap = await getDoc(userRef);
+    const searchKeywords = buildSearchKeywords(
+      trimmedFirst,
+      trimmedSurname,
+      activeUser.displayName || uid.slice(0, 8)
+    );
     const namePatch: Record<string, unknown> = {
       firstName: trimmedFirst,
       surname: trimmedSurname,
@@ -1725,6 +1734,7 @@ export async function updateCloudMemberNameFields(input: {
       searchFirstName: trimmedFirst.toLowerCase(),
       searchSurname: trimmedSurname.toLowerCase(),
       fullNameLowercase: fullName.toLowerCase().slice(0, 120),
+      searchKeywords,
       ...(trimmedSchool ? { schoolName: trimmedSchool } : {}),
       updatedAt: serverTimestamp(),
     };
@@ -2338,6 +2348,12 @@ export async function syncMemberProfileToCloud(
     120
   );
 
+  const searchKeywords = buildSearchKeywords(
+    effectiveNameMeta.firstName,
+    effectiveNameMeta.surname,
+    effectiveUsername
+  );
+
   const batch = writeBatch(db);
 
   if (canWritePublicProfile) {
@@ -2506,6 +2522,7 @@ export async function syncMemberProfileToCloud(
             schoolsAttended: effectiveSchoolsAttended,
             avatarKey: effectiveAvatarKey,
             username: effectiveUsername,
+            searchKeywords,
             ...(sanitizedPhotoUrl ? { photoUrl: sanitizedPhotoUrl } : {}),
             ...(sanitizedCoverPhotoUrl ? { coverPhotoUrl: sanitizedCoverPhotoUrl } : {}),
             ...(sanitizedBio !== undefined ? { bio: sanitizedBio } : {}),
@@ -2546,6 +2563,7 @@ export async function syncMemberProfileToCloud(
             schoolsAttended: effectiveSchoolsAttended,
             avatarKey: effectiveAvatarKey,
             username: effectiveUsername,
+            searchKeywords,
             ...(sanitizedPhotoUrl ? { photoUrl: sanitizedPhotoUrl } : {}),
             ...(sanitizedCoverPhotoUrl ? { coverPhotoUrl: sanitizedCoverPhotoUrl } : {}),
             ...(sanitizedBio !== undefined ? { bio: sanitizedBio } : {}),
@@ -2682,6 +2700,7 @@ export async function syncMemberProfileToCloud(
           schoolsAttended: effectiveSchoolsAttended,
           avatarKey: effectiveAvatarKey,
           username: effectiveUsername,
+          searchKeywords,
           ...(sanitizedPhotoUrl ? { photoUrl: sanitizedPhotoUrl } : {}),
           ...(sanitizedCoverPhotoUrl ? { coverPhotoUrl: sanitizedCoverPhotoUrl } : {}),
           ...(sanitizedBio !== undefined ? { bio: sanitizedBio } : {}),
@@ -2728,6 +2747,7 @@ export async function syncMemberProfileToCloud(
           schoolsAttended: effectiveSchoolsAttended,
           avatarKey: effectiveAvatarKey,
           username: effectiveUsername,
+          searchKeywords,
           ...(sanitizedPhotoUrl ? { photoUrl: sanitizedPhotoUrl } : {}),
           ...(sanitizedCoverPhotoUrl ? { coverPhotoUrl: sanitizedCoverPhotoUrl } : {}),
           ...(sanitizedBio !== undefined ? { bio: sanitizedBio } : {}),
@@ -3207,6 +3227,8 @@ export async function fetchCloudOwnAccountProfile(
         !priv?.firstName ||
         !('surname' in (priv || {})) ||
         !Array.isArray(priv?.schoolsAttended) ||
+        !Array.isArray(priv?.searchKeywords) ||
+        (Array.isArray(priv?.searchKeywords) && priv.searchKeywords.length === 0) ||
         (Boolean(normalizedPhone) && !priv?.normalizedPhone));
 
     if (needsPublicMigration || needsPrivateMigration) {
@@ -3245,6 +3267,11 @@ export async function fetchCloudOwnAccountProfile(
           searchName: resolvedName.searchName,
           searchFirstName: resolvedName.searchFirstName,
           searchSurname: resolvedName.searchSurname,
+          searchKeywords: buildSearchKeywords(
+            resolvedName.firstName,
+            resolvedName.surname,
+            pub?.username ? String(pub.username) : priv?.username ? String(priv.username) : undefined
+          ),
           educationHistory: resolvedHistory,
           schoolsAttended: resolvedSchoolsAttended,
           updatedAt: serverTimestamp(),
@@ -3510,44 +3537,36 @@ export async function searchCloudMembers(
     return [];
   }
 
-  // 2. Search both public_profiles and users collections
-  const qLower = trimmed.toLowerCase();
-  const tokens = qLower.split(/\s+/).filter(Boolean);
-  const rawMap = new Map<string, Record<string, unknown>>();
+  // 2. Facebook-Style People Search on `users` collection via searchKeywords
+  const normQuery = normalizeSearchToken(trimmed);
+  if (!normQuery) return [];
 
-  // Query public_profiles
-  try {
-    const pubSnap = await getDocs(collection(db, 'public_profiles'));
-    pubSnap.docs.forEach((d) => {
-      rawMap.set(d.id, { id: d.id, ...d.data() });
-    });
-  } catch (err) {
-    console.warn('public_profiles search query note:', err);
-  }
+  const words = normQuery.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [];
 
-  // Query users
-  try {
-    const usersSnap = await getDocs(collection(db, 'users'));
-    usersSnap.docs.forEach((d) => {
-      const existing = rawMap.get(d.id);
-      if (existing) {
-        rawMap.set(d.id, { ...d.data(), ...existing });
-      } else {
-        rawMap.set(d.id, { id: d.id, ...d.data() });
-      }
-    });
-  } catch (err) {
-    console.warn('users search query note:', err);
-  }
+  const firstWordLowercase = words[0].slice(0, 20);
+  const remainingWords = words.slice(1).map((w) => w.slice(0, 20));
 
-  const scored: Array<{ profile: CloudPublicProfile; score: number }> = [];
+  // Query users collection with searchKeywords array-contains
+  // Note: Firestore errors (like permission-denied) are thrown directly
+  // so the caller can display the real Firestore error code on screen!
+  const usersQuery = query(
+    collection(db, 'users'),
+    where('searchKeywords', 'array-contains', firstWordLowercase),
+    limit(30)
+  );
 
-  for (const [docId, rawData] of rawMap.entries()) {
-    const targetUid = String(rawData.uid || rawData.id || docId).trim();
+  const usersSnap = await getDocs(usersQuery);
+
+  const matchedProfiles: CloudPublicProfile[] = [];
+
+  for (const docSnap of usersSnap.docs) {
+    const rawData = docSnap.data();
+    const targetUid = String(rawData.uid || rawData.id || docSnap.id).trim();
     if (!targetUid) continue;
 
-    // Exclude current signed-in user
-    if (myUid && (targetUid === myUid || docId === myUid)) {
+    // Never show the signed-in user in their own results
+    if (myUid && (targetUid === myUid || docSnap.id === myUid)) {
       continue;
     }
     const entryEmail = typeof rawData.email === 'string' ? rawData.email.trim().toLowerCase() : '';
@@ -3561,7 +3580,17 @@ export async function searchCloudMembers(
       continue;
     }
 
-    const mapped = mapDocToCloudPublicProfile(docId, rawData);
+    // If more than one word typed, filter remaining words on client so every word must match a keyword
+    const docKeywords: string[] = Array.isArray(rawData.searchKeywords)
+      ? (rawData.searchKeywords as string[])
+      : [];
+
+    if (remainingWords.length > 0) {
+      const allRemainingMatch = remainingWords.every((rw) => docKeywords.includes(rw));
+      if (!allRemainingMatch) continue;
+    }
+
+    const mapped = mapDocToCloudPublicProfile(docSnap.id, rawData);
 
     // CRITICAL: Strip private email and phone fields
     const sanitized: CloudPublicProfile = {
@@ -3574,52 +3603,118 @@ export async function searchCloudMembers(
       continue;
     }
 
-    const firstName = (sanitized.firstName || '').toLowerCase();
-    const surname = (sanitized.surname || sanitized.lastName || '').toLowerCase();
-    const lastName = (sanitized.lastName || sanitized.surname || '').toLowerCase();
-    const fullName = (sanitized.fullName || sanitized.name || '').toLowerCase();
-    const name = (sanitized.name || '').toLowerCase();
-    const username = (sanitized.username || '').toLowerCase();
-    const school = (sanitized.schoolName || '').toLowerCase();
-    const schoolLower = (sanitized.schoolLower || normalizeSchoolToken(sanitized.schoolName || '')).toLowerCase();
-
-    const candidateText = `${name} ${fullName} ${firstName} ${surname} ${lastName} ${username} ${school} ${schoolLower}`.trim();
-
-    // Partial case-insensitive substring match across name, fullName, firstName, lastName, username, and school
-    const isMatch = tokens.length === 0 || tokens.every((tok) => {
-      return (
-        name.includes(tok) ||
-        fullName.includes(tok) ||
-        firstName.includes(tok) ||
-        surname.includes(tok) ||
-        lastName.includes(tok) ||
-        username.includes(tok) ||
-        school.includes(tok) ||
-        schoolLower.includes(tok) ||
-        candidateText.includes(tok)
-      );
-    });
-
-    if (!isMatch) continue;
-
-    let score = 1;
-    if (fullName === qLower || name === qLower) score = 100;
-    else if (fullName.startsWith(qLower) || name.startsWith(qLower)) score = 80;
-    else if (firstName.startsWith(qLower) || surname.startsWith(qLower) || lastName.startsWith(qLower)) score = 70;
-    else if (username === qLower || username.startsWith(qLower)) score = 65;
-    else if (school.includes(qLower) || schoolLower.includes(qLower)) score = 60;
-    else if (tokens.length > 0 && tokens.every((tok) => candidateText.includes(tok))) score = 50;
-
-    scored.push({ profile: sanitized, score });
+    matchedProfiles.push(sanitized);
   }
 
-  scored.sort((a, b) => b.score - a.score || a.profile.name.localeCompare(b.profile.name));
+  // Sort: Show friends first, then relevance, then alphabetical
+  const savedFriendIds = options?.savedFriendIds;
+  matchedProfiles.sort((a, b) => {
+    const isFriendA = Boolean(
+      savedFriendIds && (savedFriendIds.has(a.id) || (a.firebaseUid && savedFriendIds.has(a.firebaseUid)))
+    );
+    const isFriendB = Boolean(
+      savedFriendIds && (savedFriendIds.has(b.id) || (b.firebaseUid && savedFriendIds.has(b.firebaseUid)))
+    );
+    if (isFriendA && !isFriendB) return -1;
+    if (!isFriendA && isFriendB) return 1;
+
+    const normA = normalizeSearchToken(a.fullName || a.name);
+    const normB = normalizeSearchToken(b.fullName || b.name);
+    if (normA === normQuery && normB !== normQuery) return -1;
+    if (normA !== normQuery && normB === normQuery) return 1;
+
+    if (normA.startsWith(normQuery) && !normB.startsWith(normQuery)) return -1;
+    if (!normA.startsWith(normQuery) && normB.startsWith(normQuery)) return 1;
+
+    return (a.fullName || a.name || '').localeCompare(b.fullName || b.name || '');
+  });
 
   return deduplicateSearchUsers(
-    scored.map((item) => item.profile),
+    matchedProfiles.slice(0, 30),
     myUid,
     { email: myEmailLower, phone: myPhoneNorm }
   );
+}
+
+/**
+ * Admin One-Time Migration:
+ * Loops over all registered users in the `users` collection and adds or refreshes `searchKeywords`.
+ * Safe to run repeatedly (only updates documents that need keyword generation/updates).
+ */
+export async function migrateAllUsersSearchKeywords(): Promise<{
+  ok: boolean;
+  total: number;
+  updated: number;
+  error?: string;
+}> {
+  if (!isFirebaseConfigured) {
+    return { ok: false, total: 0, updated: 0, error: 'Firebase not configured' };
+  }
+  const user = auth.currentUser;
+  if (!user) {
+    return { ok: false, total: 0, updated: 0, error: 'Not authenticated with Firebase' };
+  }
+
+  try {
+    const snap = await getDocs(collection(db, 'users'));
+    let updated = 0;
+    const total = snap.docs.length;
+    let batch = writeBatch(db);
+    let batchCount = 0;
+
+    for (const docSnap of snap.docs) {
+      const data = docSnap.data();
+      const existingKeywords: string[] = Array.isArray(data.searchKeywords)
+        ? (data.searchKeywords as string[])
+        : [];
+
+      const rawFullName = String(data.fullName || data.name || data.displayName || '').trim();
+      const resolved = resolveNameParts(
+        rawFullName,
+        typeof data.firstName === 'string' ? data.firstName : undefined,
+        typeof (data.surname ?? data.lastName) === 'string'
+          ? String(data.surname ?? data.lastName)
+          : undefined
+      );
+
+      const username = String(data.username || data.handle || docSnap.id.slice(0, 8)).trim();
+      const newKeywords = buildSearchKeywords(resolved.firstName, resolved.surname, username);
+
+      // Safe to run more than once: only write if keywords changed or are missing
+      const isSame =
+        existingKeywords.length === newKeywords.length &&
+        existingKeywords.every((kw, idx) => kw === newKeywords[idx]);
+
+      if (!isSame) {
+        batch.update(docSnap.ref, {
+          searchKeywords: newKeywords,
+          updatedAt: serverTimestamp(),
+        });
+        updated++;
+        batchCount++;
+
+        if (batchCount >= 450) {
+          await batch.commit();
+          batch = writeBatch(db);
+          batchCount = 0;
+        }
+      }
+    }
+
+    if (batchCount > 0) {
+      await batch.commit();
+    }
+
+    return { ok: true, total, updated };
+  } catch (err: unknown) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code: unknown }).code)
+        : err instanceof Error
+        ? err.message
+        : 'unknown-error';
+    return { ok: false, total: 0, updated: 0, error: code };
+  }
 }
 
 export async function matchCloudContactsByPhone(
