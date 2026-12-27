@@ -133,7 +133,6 @@ service cloud.firestore {
           'uid',
           'schoolStageId',
           'name',
-          'phone',
           'email',
           'schoolName',
           'createdAt',
@@ -143,12 +142,40 @@ service cloud.firestore {
           'uid',
           'schoolStageId',
           'name',
+          'fullName',
+          'displayName',
+          'firstName',
+          'surname',
+          'lastName',
+          'searchName',
+          'searchFirstName',
+          'searchSurname',
+          'fullNameLowercase',
           'phone',
+          'normalizedPhone',
+          'phoneNumber',
+          'phoneVerified',
+          'verified',
+          'friends',
+          'removedFriendIds',
+          'blockedUsers',
           'email',
+          'authEmail',
+          'recoveryEmail',
           'schoolName',
           'educationLevel',
           'graduationYear',
           'educationHistory',
+          'schoolsAttended',
+          'avatarKey',
+          'username',
+          'handle',
+          'photoUrl',
+          'coverPhotoUrl',
+          'bio',
+          'fcmToken',
+          'fcmTokens',
+          'searchKeywords',
           'createdAt',
           'updatedAt'
         ])
@@ -156,16 +183,64 @@ service cloud.firestore {
         && data.uid == request.auth.uid
         && isValidId(data.schoolStageId)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
-        && data.phone is string
-        && data.phone.size() >= 8
-        && data.phone.size() <= 18
-        && data.phone.matches('^\\+[1-9][0-9]{7,14}$')
-        && (!data.phone.matches('^\\+27.*$') || data.phone.matches('^\\+27[1-9][0-9]{8}$'))
+        && (!('fullName' in data) || (data.fullName is string && data.fullName.size() <= 80))
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 80))
+        && (!('firstName' in data) || (data.firstName is string && data.firstName.size() <= 60))
+        && (!('surname' in data) || (data.surname is string && data.surname.size() <= 60))
+        && (!('lastName' in data) || (data.lastName is string && data.lastName.size() <= 60))
+        && (!('searchName' in data) || (data.searchName is string && data.searchName.size() <= 80))
+        && (!('searchFirstName' in data) || (data.searchFirstName is string && data.searchFirstName.size() <= 60))
+        && (!('searchSurname' in data) || (data.searchSurname is string && data.searchSurname.size() <= 60))
+        && (!('fullNameLowercase' in data) || (data.fullNameLowercase is string && data.fullNameLowercase.size() <= 120))
+        && (!('phone' in data) || (
+          data.phone is string
+          && data.phone.size() <= 18
+          && (data.phone == '' || (
+            data.phone.size() >= 8
+            && data.phone.matches('^\\+[1-9][0-9]{7,14}$')
+            && (!data.phone.matches('^\\+27.*$') || data.phone.matches('^\\+27[1-9][0-9]{8}$'))
+          ))
+        ))
+        && (!('normalizedPhone' in data) || (
+          data.normalizedPhone is string
+          && data.normalizedPhone.size() <= 18
+          && (data.normalizedPhone == '' || (
+            data.normalizedPhone.size() >= 8
+            && data.normalizedPhone.matches('^\\+[1-9][0-9]{7,14}$')
+            && (!data.normalizedPhone.matches('^\\+27.*$') || data.normalizedPhone.matches('^\\+27[1-9][0-9]{8}$'))
+          ))
+        ))
+        && (!('phoneNumber' in data) || (
+          data.phoneNumber is string
+          && data.phoneNumber.size() <= 18
+          && (data.phoneNumber == '' || (
+            data.phoneNumber.size() >= 8
+            && data.phoneNumber.matches('^\\+[1-9][0-9]{7,14}$')
+            && (!data.phoneNumber.matches('^\\+27.*$') || data.phoneNumber.matches('^\\+27[1-9][0-9]{8}$'))
+          ))
+        ))
+        && (!('phoneVerified' in data) || data.phoneVerified is bool)
+        && (!('verified' in data) || data.verified is bool)
+        && (!('friends' in data) || (data.friends is list && data.friends.size() <= 500))
+        && (!('removedFriendIds' in data) || (data.removedFriendIds is list && data.removedFriendIds.size() <= 500))
+        && (!('blockedUsers' in data) || (data.blockedUsers is list && data.blockedUsers.size() <= 500))
         && data.email is string && data.email.size() <= 120
+        && (!('authEmail' in data) || (data.authEmail is string && data.authEmail.size() <= 160))
+        && (!('recoveryEmail' in data) || (data.recoveryEmail is string && data.recoveryEmail.size() <= 160))
         && data.schoolName is string && data.schoolName.size() <= 120
-        && (!('educationLevel' in data) || (data.educationLevel is string && data.educationLevel.size() <= 32 && data.educationLevel in ['', 'Primary School', 'High School', 'College', 'University / Graduates']))
+        && (!('educationLevel' in data) || (data.educationLevel is string && data.educationLevel.size() <= 32 && data.educationLevel in ['', 'Primary', 'Primary School', 'High School', 'Special Needs', 'TVET', 'College', 'University', 'University / Graduates']))
         && (!('graduationYear' in data) || (data.graduationYear is string && data.graduationYear.size() <= 8))
         && (!('educationHistory' in data) || isValidEducationHistory(data.educationHistory))
+        && (!('schoolsAttended' in data) || (data.schoolsAttended is list && data.schoolsAttended.size() <= 20))
+        && (!('avatarKey' in data) || (data.avatarKey is string && data.avatarKey.size() <= 2048))
+        && (!('username' in data) || (data.username is string && data.username.size() <= 60))
+        && (!('handle' in data) || (data.handle is string && data.handle.size() <= 80))
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 2048))
+        && (!('coverPhotoUrl' in data) || (data.coverPhotoUrl is string && data.coverPhotoUrl.size() <= 2048))
+        && (!('bio' in data) || (data.bio is string && data.bio.size() <= 1500))
+        && (!('fcmToken' in data) || (data.fcmToken is string && data.fcmToken.size() >= 20 && data.fcmToken.size() <= 512))
+        && (!('fcmTokens' in data) || (data.fcmTokens is list && data.fcmTokens.size() <= 20))
+        && (!('searchKeywords' in data) || (data.searchKeywords is list && data.searchKeywords.size() <= 400))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -1103,19 +1178,20 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------------------
-    // Owner-Only Private PII Records, Contacts & Followed Pages
+    // Registered User Records (Signed-in Search Reads + Owner-Only Writes)
     // -------------------------------------------------------------------------
     match /users/{userId} {
-      allow get: if isOwner(userId) && isValidId(userId);
-      allow list: if false;
+      allow get, list: if isSignedIn();
 
-      allow create: if isOwner(userId)
+      allow create: if isSignedIn()
+        && request.auth.uid == userId
         && isValidId(userId)
         && isValidPrivateUser(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if isOwner(userId)
+      allow update: if isSignedIn()
+        && request.auth.uid == userId
         && isValidId(userId)
         && isValidPrivateUser(incoming())
         && incoming().uid == existing().uid
@@ -1123,11 +1199,57 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action: Update Phone / Email / School / Education History
-          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'email', 'schoolName', 'educationLevel', 'graduationYear', 'educationHistory', 'updatedAt'])
+          // Action: Update Profile Info / Phone / Email / School / Education History / Search Keywords
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'fullName',
+            'displayName',
+            'firstName',
+            'surname',
+            'lastName',
+            'searchName',
+            'searchFirstName',
+            'searchSurname',
+            'fullNameLowercase',
+            'phone',
+            'normalizedPhone',
+            'phoneNumber',
+            'phoneVerified',
+            'verified',
+            'friends',
+            'removedFriendIds',
+            'blockedUsers',
+            'email',
+            'authEmail',
+            'recoveryEmail',
+            'schoolName',
+            'educationLevel',
+            'graduationYear',
+            'educationHistory',
+            'schoolsAttended',
+            'avatarKey',
+            'username',
+            'handle',
+            'photoUrl',
+            'coverPhotoUrl',
+            'bio',
+            'searchKeywords',
+            'updatedAt'
+          ])
+          ||
+          // Action: Update Friends / Removed Friends List
+          incoming().diff(existing()).affectedKeys().hasOnly(['friends', 'removedFriendIds', 'updatedAt'])
+          ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['removedFriendIds', 'updatedAt'])
+          ||
+          // Action: Update Blocked Members List
+          incoming().diff(existing()).affectedKeys().hasOnly(['blockedUsers', 'updatedAt'])
+          ||
+          // Action: Register or Refresh FCM Web Push Device Tokens
+          incoming().diff(existing()).affectedKeys().hasOnly(['fcmToken', 'fcmTokens', 'updatedAt'])
         );
 
-      allow delete: if isOwner(userId) && isValidId(userId);
+      allow delete: if isSignedIn() && request.auth.uid == userId && isValidId(userId);
 
       match /contacts/{peerUid} {
         allow get: if isOwner(userId) && isValidId(userId) && isValidId(peerUid);

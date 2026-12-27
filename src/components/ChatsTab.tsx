@@ -41,7 +41,6 @@ import {
   ShieldAlert,
   ShieldCheck,
   Smartphone,
-  Sparkles,
   Trash2,
   UserCheck,
   UserMinus,
@@ -101,8 +100,8 @@ import {
   buildSharedChatId,
   fetchAllCloudUsersDirect,
   fetchCloudSameSchoolProfiles,
+  formatFirestoreErrorMessage,
   matchCloudContactsByPhone,
-  migrateAllUsersSearchKeywords,
   deduplicateSearchUsers,
   removeStaleChatRowFromFirestore,
   repairCloudChatLink,
@@ -767,6 +766,8 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   const [directCloudUsers, setDirectCloudUsers] = useState<DiscoveryUser[]>([]);
   const [loadingDirectUsers, setLoadingDirectUsers] = useState(false);
   const [usersPermissionError, setUsersPermissionError] = useState<string | null>(null);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const combinedSearchError = searchError || usersPermissionError;
   const [sendingFriendIds, setSendingFriendIds] = useState<Record<string, boolean>>({});
   const [respondingRequestIds, setRespondingRequestIds] = useState<
     Record<string, 'accepted' | 'declined'>
@@ -871,7 +872,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     void fetchAllCloudUsersDirect()
       .then((res) => {
         if (cancelled) return;
-        if (res.permissionError && res.errorMessage) {
+        if (res.errorMessage) {
           setUsersPermissionError(res.errorMessage);
         } else {
           setUsersPermissionError(null);
@@ -1761,11 +1762,11 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
   };
 
   const matchesUniversalNameFilter = (user: DiscoveryUser, queryText: string): boolean => {
-    const words = queryText.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const words = normalizeSearchToken(queryText).split(/\s+/).filter(Boolean);
     if (words.length === 0) return true;
-    const personName = `${user.firstName || ''} ${user.surname || ''} ${user.lastName || ''} ${user.fullName || ''} ${user.fullNameLowercase || ''} ${user.displayName || ''} ${user.name || ''} ${user.username || ''} ${user.schoolName || ''}`
-      .trim()
-      .toLowerCase();
+    const personName = normalizeSearchToken(
+      `${user.firstName || ''} ${user.surname || ''} ${user.lastName || ''} ${user.fullName || ''} ${user.fullNameLowercase || ''} ${user.displayName || ''} ${user.name || ''} ${user.username || ''} ${user.schoolName || ''}`
+    );
     return words.every((word) => personName.includes(word));
   };
 
@@ -2802,22 +2803,90 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
 
   const effectiveSearchQuery = userSearchQuery.trim();
 
+  const buildActiveFriendIdSet = (): Set<string> => {
+    const ids = new Set<string>();
+    const addId = (fid?: string) => {
+      const clean = (fid || '').trim();
+      if (!clean || removedFriendIdSet.has(clean) || currentUser.blockedUserIds.includes(clean)) {
+        return;
+      }
+      ids.add(clean);
+    };
+    (currentUser.friends || []).forEach(addId);
+    (currentUser.acceptedContactIds || []).forEach(addId);
+    savedFriends.forEach((f) => addId(f.friendId || f.id));
+    const myIds = new Set<string>(
+      [currentUser.id, liveFirebaseUid].filter((v): v is string => Boolean(v && v.trim()))
+    );
+    contactRequests.forEach((r) => {
+      if (r.status !== 'accepted') return;
+      if (myIds.has(r.fromUserId) && r.toUserId) addId(r.toUserId);
+      if (myIds.has(r.toUserId) && r.fromUserId) addId(r.fromUserId);
+    });
+    return ids;
+  };
+
+  const sortSearchResultsFriendsFirst = (
+    list: DiscoveryUser[],
+    queryText: string,
+    friendIds: Set<string>
+  ): DiscoveryUser[] => {
+    const qNorm = normalizeSearchToken(queryText);
+    const tokens = qNorm.split(/\s+/).filter(Boolean);
+    const isFriendMatch = (u: DiscoveryUser): boolean =>
+      friendIds.has(u.id) || Boolean(u.uid && friendIds.has(u.uid));
+    const scoreResult = (u: DiscoveryUser): number => {
+      const full = normalizeSearchToken(u.searchName || u.fullName || u.name || '');
+      const first = normalizeSearchToken(u.searchFirstName || u.firstName || '');
+      const sur = normalizeSearchToken(u.searchSurname || u.surname || '');
+      if (full === qNorm) return 100;
+      if (first === qNorm || sur === qNorm) return 90;
+      if (full.startsWith(qNorm)) return 80;
+      if (first.startsWith(qNorm) || sur.startsWith(qNorm)) return 75;
+      if (tokens.length >= 2 && tokens.every((t) => first.includes(t) || sur.includes(t))) return 70;
+      if (tokens.every((t) => full.includes(t))) return 60;
+      return 20;
+    };
+    return [...list].sort((a, b) => {
+      const fa = isFriendMatch(a);
+      const fb = isFriendMatch(b);
+      if (fa && !fb) return -1;
+      if (!fa && fb) return 1;
+      if (qNorm) {
+        const scoreDiff = scoreResult(b) - scoreResult(a);
+        if (scoreDiff !== 0) return scoreDiff;
+      }
+      return (a.fullName || a.name || '').localeCompare(b.fullName || b.name || '');
+    });
+  };
+
   useEffect(() => {
     const rawQuery = effectiveSearchQuery.trim();
     if (!authSessionToken && !auth.currentUser) {
       setSearchResults([]);
+      setSearchError(null);
+      setSearchingUsers(false);
+      return;
+    }
+
+    if (!rawQuery) {
+      setSearchResults([]);
+      setSearchError(null);
       setSearchingUsers(false);
       return;
     }
 
     let cancelled = false;
     setSearchingUsers(true);
+    setSearchError(null);
     const timer = window.setTimeout(async () => {
       try {
         const params = new URLSearchParams({
           mode: 'name',
           q: rawQuery,
         });
+        const savedFriendIds = buildActiveFriendIdSet();
+        let cloudSearchErr: string | null = null;
 
         const [apiUsers, cloudUsers] = await Promise.all([
           authSessionToken
@@ -2831,27 +2900,36 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                 })
                 .catch(() => [] as DiscoveryUser[])
             : Promise.resolve([] as DiscoveryUser[]),
-          rawQuery
-            ? searchCloudMembers('name', rawQuery).catch(() => [] as DiscoveryUser[])
-            : Promise.resolve([] as DiscoveryUser[]),
+          searchCloudMembers('name', rawQuery, { savedFriendIds }).catch((err: unknown) => {
+            cloudSearchErr = formatFirestoreErrorMessage(err, 'search users');
+            console.error(cloudSearchErr, err);
+            return [] as DiscoveryUser[];
+          }),
         ]);
 
         if (!cancelled) {
+          setSearchError(cloudSearchErr);
           const candidates = [...cloudUsers, ...apiUsers].filter(
             (u) =>
               !isSelfUser(u.uid, u.id, u.phone, u.email) &&
               !currentUser.blockedUserIds.includes(u.id) &&
               matchesUniversalNameFilter(u, rawQuery)
           );
-          setSearchResults(
-            deduplicateSearchUsers(candidates, auth.currentUser?.uid || currentUser.id, {
+          const deduped = deduplicateSearchUsers(
+            candidates,
+            auth.currentUser?.uid || currentUser.id,
+            {
               email: currentUser.email,
               phone: currentUser.phone,
-            })
+            }
           );
+          setSearchResults(sortSearchResultsFriendsFirst(deduped, rawQuery, savedFriendIds).slice(0, 30));
         }
-      } catch {
+      } catch (err) {
         if (!cancelled) {
+          const msg = formatFirestoreErrorMessage(err, 'search users');
+          console.error(msg, err);
+          setSearchError(msg);
           setSearchResults([]);
         }
       } finally {
@@ -2859,7 +2937,7 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
           setSearchingUsers(false);
         }
       }
-    }, 150);
+    }, 300);
 
     return () => {
       cancelled = true;
@@ -2873,6 +2951,8 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     currentUser.blockedUserIds.length,
     directoryUsers.length,
     directCloudUsers.length,
+    savedFriends.length,
+    contactRequests.length,
   ]);
 
   // Remember recent Name & Surname searches so matching members appear in Friend Suggestions
@@ -2892,25 +2972,33 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     const raw = chatListSearch.trim();
     if (!raw) {
       setChatsBarFriendMatches([]);
+      setSearchError(null);
       setSearchingChatsBarFriends(false);
       return;
     }
 
     let cancelled = false;
     setSearchingChatsBarFriends(true);
+    setSearchError(null);
 
-    const localMatches = deduplicateSearchUsers(
-      registeredMembers.filter(
-        (u) => !isSelfUser(u.uid, u.id, u.phone, u.email) && matchesUniversalNameFilter(u, raw)
+    const savedFriendIds = buildActiveFriendIdSet();
+    const localMatches = sortSearchResultsFriendsFirst(
+      deduplicateSearchUsers(
+        registeredMembers.filter(
+          (u) => !isSelfUser(u.uid, u.id, u.phone, u.email) && matchesUniversalNameFilter(u, raw)
+        ),
+        auth.currentUser?.uid || currentUser.id,
+        { email: currentUser.email, phone: currentUser.phone }
       ),
-      auth.currentUser?.uid || currentUser.id,
-      { email: currentUser.email, phone: currentUser.phone }
-    );
+      raw,
+      savedFriendIds
+    ).slice(0, 30);
     setChatsBarFriendMatches(localMatches);
 
     const timer = window.setTimeout(async () => {
       try {
         const params = new URLSearchParams({ mode: 'name', q: raw });
+        let cloudSearchErr: string | null = null;
         const [apiUsers, cloudUsers] = await Promise.all([
           authSessionToken
             ? fetch(`/api/users/search?${params.toString()}`, {
@@ -2924,34 +3012,50 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                 .catch(() => [] as DiscoveryUser[])
             : Promise.resolve([] as DiscoveryUser[]),
           auth.currentUser
-            ? searchCloudMembers('name', raw).catch(() => [] as DiscoveryUser[])
+            ? searchCloudMembers('name', raw, { savedFriendIds }).catch((err: unknown) => {
+                cloudSearchErr = formatFirestoreErrorMessage(err, 'search users');
+                console.error(cloudSearchErr, err);
+                return [] as DiscoveryUser[];
+              })
             : Promise.resolve([] as DiscoveryUser[]),
         ]);
 
         if (!cancelled) {
+          setSearchError(cloudSearchErr);
           const candidates = [...cloudUsers, ...apiUsers, ...localMatches].filter(
             (u) =>
               !isSelfUser(u.uid, u.id, u.phone, u.email) &&
               !currentUser.blockedUserIds.includes(u.id) &&
               matchesUniversalNameFilter(u, raw)
           );
-          setChatsBarFriendMatches(
-            deduplicateSearchUsers(candidates, auth.currentUser?.uid || currentUser.id, {
+          const deduped = deduplicateSearchUsers(
+            candidates,
+            auth.currentUser?.uid || currentUser.id,
+            {
               email: currentUser.email,
               phone: currentUser.phone,
-            })
+            }
+          );
+          setChatsBarFriendMatches(
+            sortSearchResultsFriendsFirst(deduped, raw, savedFriendIds).slice(0, 30)
           );
           if (raw.length >= 2 && !/^[+\d\s()-]+$/.test(raw)) {
             const updated = recordRecentFriendSearch(currentUser.id, raw);
             setRecentSearches(updated);
           }
         }
+      } catch (err) {
+        if (!cancelled) {
+          const msg = formatFirestoreErrorMessage(err, 'search users');
+          console.error(msg, err);
+          setSearchError(msg);
+        }
       } finally {
         if (!cancelled) {
           setSearchingChatsBarFriends(false);
         }
       }
-    }, 180);
+    }, 300);
 
     return () => {
       cancelled = true;
@@ -2967,6 +3071,8 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
     directoryUsers.length,
     directCloudUsers,
     liveFirebaseUid,
+    savedFriends.length,
+    contactRequests.length,
   ]);
 
   const isPopiaBlockedDiscovery = (user: DiscoveryUser) => {
@@ -5743,25 +5849,19 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
         merged.set(u.id, u);
       }
     }
-    const qLower = effectiveSearchQuery.trim().toLowerCase();
-    const tokens = qLower.split(/\s+/).filter(Boolean);
-    const list = Array.from(merged.values());
-    if (qLower) {
-      const scoreResult = (u: DiscoveryUser): number => {
-        const full = (u.searchName || u.fullName || u.name || '').toLowerCase();
-        const first = (u.searchFirstName || u.firstName || '').toLowerCase();
-        const sur = (u.searchSurname || u.surname || '').toLowerCase();
-        if (full === qLower) return 100;
-        if (first === qLower || sur === qLower) return 90;
-        if (full.startsWith(qLower)) return 80;
-        if (first.startsWith(qLower) || sur.startsWith(qLower)) return 75;
-        if (tokens.length >= 2 && tokens.every((t) => first.includes(t) || sur.includes(t))) return 70;
-        if (tokens.every((t) => full.includes(t))) return 60;
-        return 20;
-      };
-      list.sort((a, b) => scoreResult(b) - scoreResult(a) || a.name.localeCompare(b.name));
-    }
-    return list;
+    const deduped = deduplicateSearchUsers(
+      Array.from(merged.values()),
+      auth.currentUser?.uid || currentUser.id,
+      {
+        email: currentUser.email,
+        phone: currentUser.phone,
+      }
+    );
+    return sortSearchResultsFriendsFirst(
+      deduped,
+      effectiveSearchQuery,
+      friendIdentityIndex.ids
+    ).slice(0, 30);
   })();
 
   const openNewChatFinder = (prefillQuery?: string, initialTab: 'search' | 'contacts' | 'classmates' = 'search') => {
@@ -5810,13 +5910,13 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
             {/* Live Search Results (Name & Surname Only) */}
             {normalizedChatSearch ? (
               <section className="bg-white rounded-2xl border border-slate-200 divide-y divide-slate-100 shadow-sm overflow-hidden">
-                {usersPermissionError && (
+                {combinedSearchError && (
                   <div
                     role="alert"
                     className="bg-red-50 text-red-800 px-4 py-2.5 text-xs font-bold flex items-center gap-2"
                   >
                     <ShieldAlert className="w-4 h-4 text-red-600 shrink-0" />
-                    <span>{usersPermissionError}</span>
+                    <span className="break-words">{combinedSearchError}</span>
                   </div>
                 )}
 
@@ -5825,9 +5925,21 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                     Searching for &ldquo;{chatListSearch.trim()}&rdquo;…
                   </p>
                 ) : chatsBarFriendMatches.length === 0 ? (
-                  <p className="px-4 py-6 text-xs text-slate-500 text-center">
-                    No SchoolStage members found matching &ldquo;{chatListSearch.trim()}&rdquo;.
-                  </p>
+                  combinedSearchError ? null : (
+                    <div className="px-4 py-5 text-center space-y-2.5">
+                      <p className="text-xs font-semibold text-slate-600">
+                        No registered member matched &ldquo;{chatListSearch.trim()}&rdquo;.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={handleShareInviteGroups}
+                        className="min-h-[40px] px-4 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
+                      >
+                        <Share2 className="w-4 h-4" />
+                        <span>Invite Friend via WhatsApp</span>
+                      </button>
+                    </div>
+                  )
                 ) : (
                   chatsBarFriendMatches.map((person) => {
                     const restricted = isPopiaBlockedDiscovery(person);
@@ -6541,32 +6653,34 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                 </div>
               </div>
 
-              {usersPermissionError && (
+              {combinedSearchError && (
                 <div
                   role="alert"
                   className="rounded-xl bg-red-50 border-2 border-red-400 text-red-800 px-4 py-3 text-xs sm:text-sm font-bold flex items-center gap-2.5 shadow-sm"
                 >
                   <ShieldAlert className="w-5 h-5 text-red-600 shrink-0" />
-                  <span>{usersPermissionError}</span>
+                  <span className="break-words">{combinedSearchError}</span>
                 </div>
               )}
 
               {displayedFindResults.length === 0 && !searchingUsers && !loadingDirectUsers ? (
-                <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-5 text-center space-y-2.5">
-                  <p className="text-xs sm:text-sm font-semibold text-slate-700">
-                    {isSearchingNow
-                      ? `No registered member matched “${effectiveSearchQuery}”.`
-                      : `No other members have registered yet. Share ${INVITE_URL} to invite old friends!`}
-                  </p>
-                  <button
-                    type="button"
-                    onClick={handleShareInviteGroups}
-                    className="min-h-[44px] px-4 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
-                  >
-                    <Share2 className="w-4 h-4" />
-                    <span>Invite Friend via WhatsApp</span>
-                  </button>
-                </div>
+                combinedSearchError ? null : (
+                  <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-5 text-center space-y-2.5">
+                    <p className="text-xs sm:text-sm font-semibold text-slate-700">
+                      {isSearchingNow
+                        ? `No registered member matched “${effectiveSearchQuery}”.`
+                        : `No other members have registered yet. Share ${INVITE_URL} to invite old friends!`}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleShareInviteGroups}
+                      className="min-h-[44px] px-4 rounded-xl bg-[#D4AF37] hover:bg-[#e1be49] text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Share2 className="w-4 h-4" />
+                      <span>Invite Friend via WhatsApp</span>
+                    </button>
+                  </div>
+                )
               ) : (
                 <div className="space-y-2.5">
                   {displayedFindResults.map((person) => {
@@ -7479,13 +7593,13 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                   )}
                 </div>
 
-                {usersPermissionError && (
+                {combinedSearchError && (
                   <div
                     role="alert"
                     className="rounded-xl bg-red-50 border-2 border-red-400 text-red-800 px-4 py-3 text-xs sm:text-sm font-bold flex items-center gap-2.5 shadow-sm"
                   >
                     <ShieldAlert className="w-5 h-5 text-red-600 shrink-0" />
-                    <span>{usersPermissionError}</span>
+                    <span className="break-words">{combinedSearchError}</span>
                   </div>
                 )}
 
@@ -7949,13 +8063,13 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
 
                   {/* Search Results or Registered Members */}
                   <div className="space-y-2">
-                    {usersPermissionError && (
+                    {combinedSearchError && (
                       <div
                         role="alert"
                         className="rounded-xl bg-red-50 border-2 border-red-400 text-red-800 px-3 py-2.5 text-xs font-bold flex items-center gap-2"
                       >
                         <ShieldAlert className="w-4 h-4 text-red-600 shrink-0" />
-                        <span>{usersPermissionError}</span>
+                        <span className="break-words">{combinedSearchError}</span>
                       </div>
                     )}
                     <div className="flex items-center justify-between">
@@ -7970,27 +8084,29 @@ export const ChatsTab: React.FC<ChatsTabProps> = ({
                     </div>
 
                     {displayedFindResults.length === 0 ? (
-                      <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-4 text-center space-y-2">
-                        <p className="text-xs font-bold text-[#0E1F3D]">
-                          {effectiveSearchQuery
-                            ? 'No registered member found for that search yet.'
-                            : 'No other registered members found yet.'}
-                        </p>
-                        <p className="text-[11px] text-slate-600">
-                          Try another spelling, or invite them to join SchoolStage.
-                        </p>
-                        <button
-                          type="button"
-                          onClick={handleShareInviteGroups}
-                          className="min-h-[40px] px-3.5 rounded-xl bg-[#D4AF37] text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5"
-                        >
-                          <Share2 className="w-3.5 h-3.5" />
-                          <span>Invite Friend to SchoolStage</span>
-                        </button>
-                      </div>
+                      combinedSearchError ? null : (
+                        <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-4 text-center space-y-2">
+                          <p className="text-xs font-bold text-[#0E1F3D]">
+                            {effectiveSearchQuery
+                              ? `No registered member matched “${effectiveSearchQuery}”.`
+                              : 'No other registered members found yet.'}
+                          </p>
+                          <p className="text-[11px] text-slate-600">
+                            Try another spelling, or invite them to join SchoolStage.
+                          </p>
+                          <button
+                            type="button"
+                            onClick={handleShareInviteGroups}
+                            className="min-h-[40px] px-3.5 rounded-xl bg-[#D4AF37] text-[#0E1F3D] text-xs font-bold inline-flex items-center gap-1.5"
+                          >
+                            <Share2 className="w-3.5 h-3.5" />
+                            <span>Invite Friend via WhatsApp</span>
+                          </button>
+                        </div>
+                      )
                     ) : (
                       <div className="space-y-1.5">
-                        {displayedFindResults.slice(0, 20).map((member) => {
+                        {displayedFindResults.slice(0, 30).map((member) => {
                           const restricted = isPopiaBlockedDiscovery(member);
                           const displayFullName = member.fullName || member.displayName || member.name;
                           const schoolSubtitle = getPersonSchoolAndYearLabel(member);
