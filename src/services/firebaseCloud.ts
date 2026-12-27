@@ -98,6 +98,22 @@ export async function autoConnectUserCloudSync(localProfile?: {
           patch.handle = nextHandle;
         }
         if (Object.keys(patch).length > 0) {
+          const resolvedForKeywords = resolveNameParts(
+            nextName ||
+              String(existingData.fullName || existingData.name || existingData.displayName || ''),
+            typeof existingData.firstName === 'string' ? existingData.firstName : undefined,
+            typeof (existingData.surname ?? existingData.lastName) === 'string'
+              ? String(existingData.surname ?? existingData.lastName)
+              : undefined
+          );
+          const keywordUsername =
+            nextHandle ||
+            String(existingData.username || existingData.handle || uid.slice(0, 8)).trim();
+          patch.searchKeywords = buildSearchKeywords(
+            resolvedForKeywords.firstName,
+            resolvedForKeywords.surname,
+            keywordUsername
+          );
           patch.updatedAt = serverTimestamp();
           await updateDoc(userRef, patch);
         }
@@ -1718,10 +1734,16 @@ export async function updateCloudMemberNameFields(input: {
   const userRef = doc(db, 'users', uid);
   try {
     const existingSnap = await getDoc(userRef);
+    const existingData = existingSnap.exists()
+      ? (existingSnap.data() as Record<string, unknown>)
+      : {};
+    const existingUsername = String(
+      existingData.username || existingData.handle || uid.slice(0, 8)
+    ).trim();
     const searchKeywords = buildSearchKeywords(
       trimmedFirst,
       trimmedSurname,
-      activeUser.displayName || uid.slice(0, 8)
+      existingUsername
     );
     const namePatch: Record<string, unknown> = {
       firstName: trimmedFirst,
@@ -2845,6 +2867,26 @@ export interface DirectCloudUsersResult {
   errorMessage: string | null;
 }
 
+export function formatFirestoreErrorMessage(err: unknown, context?: string): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '').trim()
+      : '';
+  const rawMsg =
+    err instanceof Error
+      ? err.message.trim()
+      : typeof err === 'string'
+      ? err.trim()
+      : '';
+  const prefix = context ? `Firestore error (${context})` : 'Firestore error';
+  if (code && rawMsg && !rawMsg.includes(code)) {
+    return `${prefix}: [${code}] ${rawMsg}`;
+  }
+  if (code) return `${prefix}: [${code}]`;
+  if (rawMsg) return `${prefix}: ${rawMsg}`;
+  return `${prefix}: Unknown error`;
+}
+
 function isFirestorePermissionError(err: unknown): boolean {
   const code =
     typeof err === 'object' && err !== null && 'code' in err
@@ -2896,10 +2938,9 @@ export async function fetchAllCloudUsersDirect(): Promise<DirectCloudUsersResult
       }
     });
   } catch (err) {
-    if (isFirestorePermissionError(err)) {
-      permissionError = true;
-      errorMessage = 'Database permission error: check Firestore rules for users collection';
-    }
+    permissionError = isFirestorePermissionError(err);
+    errorMessage = formatFirestoreErrorMessage(err, 'list users');
+    console.error(errorMessage, err);
   }
 
   try {
@@ -2956,19 +2997,15 @@ export function subscribeAllCloudUsersDirect(
         onUsers(deduplicateSearchUsers(list, myUid));
       },
       (err) => {
-        if (isFirestorePermissionError(err)) {
-          onPermissionError?.(
-            'Database permission error: check Firestore rules for users collection'
-          );
-        }
+        const message = formatFirestoreErrorMessage(err, 'subscribe users');
+        console.error(message, err);
+        onPermissionError?.(message);
       }
     );
   } catch (err) {
-    if (isFirestorePermissionError(err)) {
-      onPermissionError?.(
-        'Database permission error: check Firestore rules for users collection'
-      );
-    }
+    const message = formatFirestoreErrorMessage(err, 'subscribe users');
+    console.error(message, err);
+    onPermissionError?.(message);
     return () => {};
   }
 }
@@ -3475,7 +3512,8 @@ export async function fetchCloudSameSchoolProfiles(
 
 export async function searchCloudMembers(
   mode: 'name' | 'phone',
-  rawQuery: string
+  rawQuery: string,
+  options?: { savedFriendIds?: Set<string> }
 ): Promise<CloudPublicProfile[]> {
   if (!isFirebaseConfigured) return [];
   const trimmed = rawQuery.trim();
@@ -3546,14 +3584,17 @@ export async function searchCloudMembers(
 
   const firstWordLowercase = words[0].slice(0, 20);
   const remainingWords = words.slice(1).map((w) => w.slice(0, 20));
+  const fullRemainingWords = words.slice(1);
 
-  // Query users collection with searchKeywords array-contains
+  // Query users collection with searchKeywords array-contains.
+  // Use extra headroom when filtering multiple words client-side or excluding self/duplicates.
   // Note: Firestore errors (like permission-denied) are thrown directly
-  // so the caller can display the real Firestore error code on screen!
+  // so the caller can display the real Firestore error code/message on screen.
+  const fetchLimit = remainingWords.length > 0 ? 100 : 35;
   const usersQuery = query(
     collection(db, 'users'),
     where('searchKeywords', 'array-contains', firstWordLowercase),
-    limit(30)
+    limit(fetchLimit)
   );
 
   const usersSnap = await getDocs(usersQuery);
@@ -3580,13 +3621,33 @@ export async function searchCloudMembers(
       continue;
     }
 
-    // If more than one word typed, filter remaining words on client so every word must match a keyword
+    // If more than one word typed, filter remaining words on client so every word must match
     const docKeywords: string[] = Array.isArray(rawData.searchKeywords)
       ? (rawData.searchKeywords as string[])
       : [];
 
     if (remainingWords.length > 0) {
-      const allRemainingMatch = remainingWords.every((rw) => docKeywords.includes(rw));
+      const normalizedFields = normalizeSearchToken(
+        [
+          rawData.firstName,
+          rawData.surname,
+          rawData.lastName,
+          rawData.fullName,
+          rawData.displayName,
+          rawData.name,
+          rawData.username,
+          rawData.handle,
+        ]
+          .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+          .join(' ')
+      );
+      const fieldWords = normalizedFields.split(/[\s\-_.@,+/]+/).filter(Boolean);
+
+      const allRemainingMatch = remainingWords.every((rw, idx) => {
+        const fullRw = fullRemainingWords[idx] || rw;
+        if (docKeywords.includes(rw)) return true;
+        return fieldWords.some((fw) => fw.startsWith(fullRw)) || normalizedFields.includes(fullRw);
+      });
       if (!allRemainingMatch) continue;
     }
 
@@ -3606,9 +3667,16 @@ export async function searchCloudMembers(
     matchedProfiles.push(sanitized);
   }
 
+  // Deduplicate first so duplicate records don't crowd out unique results before capping at 30
+  const uniqueProfiles = deduplicateSearchUsers(
+    matchedProfiles,
+    myUid,
+    { email: myEmailLower, phone: myPhoneNorm }
+  );
+
   // Sort: Show friends first, then relevance, then alphabetical
   const savedFriendIds = options?.savedFriendIds;
-  matchedProfiles.sort((a, b) => {
+  uniqueProfiles.sort((a, b) => {
     const isFriendA = Boolean(
       savedFriendIds && (savedFriendIds.has(a.id) || (a.firebaseUid && savedFriendIds.has(a.firebaseUid)))
     );
@@ -3629,11 +3697,7 @@ export async function searchCloudMembers(
     return (a.fullName || a.name || '').localeCompare(b.fullName || b.name || '');
   });
 
-  return deduplicateSearchUsers(
-    matchedProfiles.slice(0, 30),
-    myUid,
-    { email: myEmailLower, phone: myPhoneNorm }
-  );
+  return uniqueProfiles.slice(0, 30);
 }
 
 /**
@@ -6784,6 +6848,7 @@ function buildValidTokenOwnerDoc(
     phoneVerified: false,
     email: emailVal,
     schoolName,
+    searchKeywords: buildSearchKeywords(nameMeta.firstName, nameMeta.surname, uid.slice(0, 8)),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };

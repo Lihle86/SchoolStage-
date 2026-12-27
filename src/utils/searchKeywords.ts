@@ -61,18 +61,42 @@ export function buildSearchKeywords(
   surname?: string | null,
   username?: string | null
 ): string[] {
-  const normFirst = normalizeSearchToken(firstName);
-  const normSurname = normalizeSearchToken(surname);
-  const normUsername = normalizeSearchToken(username).replace(/^@+/, '');
+  const rawFirst = typeof firstName === 'string' ? firstName : '';
+  const rawSurname = typeof surname === 'string' ? surname : '';
+  const rawUsername = typeof username === 'string' ? username.trim().replace(/^@+/, '') : '';
+
+  const normFirst = normalizeSearchToken(rawFirst);
+  const normSurname = normalizeSearchToken(rawSurname);
   const normFullName = [normFirst, normSurname].filter(Boolean).join(' ').trim();
   const normReversedName = [normSurname, normFirst].filter(Boolean).join(' ').trim();
 
-  const words = new Set<string>();
+  const primaryWords = new Set<string>();
+  const secondaryWords = new Set<string>();
 
-  // Add all subwords from first name, surname, username
-  extractSubWords(normFirst).forEach((w) => words.add(w));
-  extractSubWords(normSurname).forEach((w) => words.add(w));
-  extractSubWords(normUsername).forEach((w) => words.add(w));
+  // Split raw tokens on whitespace/punctuation first so every word is guaranteed priority
+  const addPrimaryWords = (raw: string) => {
+    const norm = normalizeSearchToken(raw);
+    if (!norm) return;
+    for (const part of norm.split(/[\s\-_.@,+/]+/)) {
+      const clean = part.replace(/[^a-z0-9]/g, '');
+      if (clean) primaryWords.add(clean);
+    }
+  };
+
+  addPrimaryWords(rawFirst);
+  addPrimaryWords(rawSurname);
+  addPrimaryWords(rawUsername);
+
+  // Add camelCase/digit transition and full-token subwords (passing raw strings preserves camelCase)
+  extractSubWords(rawFirst).forEach((w) => {
+    if (!primaryWords.has(w)) secondaryWords.add(w);
+  });
+  extractSubWords(rawSurname).forEach((w) => {
+    if (!primaryWords.has(w)) secondaryWords.add(w);
+  });
+  extractSubWords(rawUsername).forEach((w) => {
+    if (!primaryWords.has(w)) secondaryWords.add(w);
+  });
 
   const prefixes = new Set<string>();
 
@@ -84,10 +108,13 @@ export function buildSearchKeywords(
     }
   };
 
-  // 1. Prefixes of every individual word (e.g. "du", "duda", "lih", "lihle")
-  words.forEach((w) => addPrefixesForWord(w));
+  // 1. Core word prefixes first (e.g. "l", "li", "lih", "lihl", "lihle")
+  primaryWords.forEach((w) => addPrefixesForWord(w));
 
-  // 2. Prefixes of full combined name (e.g. "lihle duda" -> "lihle ", "lihle du", "lihle duda")
+  // 2. Sub-word / camelCase / digit-split prefixes
+  secondaryWords.forEach((w) => addPrefixesForWord(w));
+
+  // 3. Prefixes of full combined name (e.g. "lihle duda" -> "lihle ", "lihle du", "lihle duda")
   if (normFullName && normFullName.includes(' ')) {
     const cleanFull = normFullName.replace(/[^a-z0-9_ -]/g, '');
     const maxFullLen = Math.min(cleanFull.length, 20);
@@ -96,7 +123,7 @@ export function buildSearchKeywords(
     }
   }
 
-  // 3. Prefixes of reversed full name (e.g. "duda lihle")
+  // 4. Prefixes of reversed full name (e.g. "duda lihle")
   if (normReversedName && normReversedName.includes(' ')) {
     const cleanRev = normReversedName.replace(/[^a-z0-9_ -]/g, '');
     const maxRevLen = Math.min(cleanRev.length, 20);
